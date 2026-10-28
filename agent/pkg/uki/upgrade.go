@@ -4,16 +4,23 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"time"
 
 	"github.com/kairos-io/kairos/v4/agent/pkg/action"
 	"github.com/kairos-io/kairos/v4/agent/pkg/constants"
 	"github.com/kairos-io/kairos/v4/agent/pkg/elemental"
 	v1 "github.com/kairos-io/kairos/v4/agent/pkg/implementations/spec"
+	agentState "github.com/kairos-io/kairos/v4/agent/pkg/state"
 	elementalUtils "github.com/kairos-io/kairos/v4/agent/pkg/utils"
+	fsutils "github.com/kairos-io/kairos/v4/agent/pkg/utils/fs"
+	"github.com/kairos-io/kairos/v4/agent/pkg/utils/partitions"
 	events "github.com/kairos-io/kairos/v4/sdk/bus"
+	sdkConstants "github.com/kairos-io/kairos/v4/sdk/constants"
 	"github.com/kairos-io/kairos/v4/sdk/signatures"
 	"github.com/kairos-io/kairos/v4/sdk/state"
 	sdkConfig "github.com/kairos-io/kairos/v4/sdk/types/config"
+	sdkFs "github.com/kairos-io/kairos/v4/sdk/types/fs"
 	"github.com/kairos-io/kairos/v4/sdk/utils"
 	"github.com/rs/zerolog"
 )
@@ -21,6 +28,9 @@ import (
 type UpgradeAction struct {
 	cfg  *sdkConfig.Config
 	spec *v1.UpgradeUkiSpec
+	// efiDir is where the EFI partition is mounted. Empty means
+	// constants.UkiEfiDir.
+	efiDir string
 }
 
 func NewUpgradeAction(cfg *sdkConfig.Config, spec *v1.UpgradeUkiSpec) *UpgradeAction {
@@ -31,6 +41,14 @@ func (i *UpgradeAction) Run() (err error) {
 	e := elemental.NewElemental(i.cfg)
 	cleanup := utils.NewCleanStack()
 	defer func() { err = cleanup.Cleanup(err) }()
+
+	// Two upgrades would share the staging directory and the files they replace.
+	release, err := lockUpgrade(upgradeLockPath)
+	if err != nil {
+		return err
+	}
+	cleanup.Push(release)
+
 	// Run pre-install stage
 	if err = elementalUtils.RunStage(i.cfg, "kairos-uki-upgrade.pre"); err != nil {
 		i.cfg.Logger.Errorf("running kairos-uki-upgrade.pre stage: %s", err.Error())
@@ -57,6 +75,11 @@ func (i *UpgradeAction) Run() (err error) {
 		return err
 	}
 
+	if toFail, err := elementalUtils.CheckFailedUpgrade(constants.FailUpgradeFileSentinel); toFail {
+		i.cfg.Logger.Errorf("aborting upgrade: %s", err)
+		return err
+	}
+
 	if err = i.writeArtifacts(e, cleanup); err != nil {
 		return err
 	}
@@ -65,6 +88,8 @@ func (i *UpgradeAction) Run() (err error) {
 		i.cfg.Logger.Errorf("running after-upgrade hook: %s", err.Error())
 		return err
 	}
+
+	i.recordState()
 
 	// Only for the flavors that are not the active upgrade. An active upgrade
 	// ends inside writeArtifacts in runFinalizeStep, and the target agent's
@@ -85,6 +110,44 @@ func (i *UpgradeAction) Run() (err error) {
 	return nil
 }
 
+// persistentMountPointFn returns where the persistent partition is mounted on
+// the running system, or an empty string when it is not mounted.
+var persistentMountPointFn = func(cfg *sdkConfig.Config) string {
+	parts, _ := partitions.GetAllPartitions(&cfg.Logger)
+	persistent := v1.NewElementalPartitionsFromList(parts).Persistent
+	if persistent == nil {
+		persistent = partitions.GetPartitionViaDM(cfg.Fs, sdkConstants.PersistentLabel)
+	}
+	if persistent == nil {
+		return ""
+	}
+	return persistent.MountPoint
+}
+
+// recordState records an active or a recovery upgrade in the state file on
+// the persistent partition. A single entry upgrade replaces neither, so it is
+// not recorded. A failure is only logged: the upgrade itself is done.
+func (i *UpgradeAction) recordState() {
+	if i.spec.Entry != "" && !i.spec.RecoveryUpgrade() {
+		return
+	}
+	mount := persistentMountPointFn(i.cfg)
+	if mount == "" {
+		i.cfg.Logger.Debug("persistent partition not available, skipping kairos state file update")
+		return
+	}
+	source := i.spec.Active.Source.String()
+	var err error
+	if i.spec.RecoveryUpgrade() {
+		err = agentState.RecordRecoveryUpgrade(i.cfg.Fs, mount, source, time.Now)
+	} else {
+		err = agentState.RecordActiveUpgrade(i.cfg.Fs, mount, source, time.Now)
+	}
+	if err != nil {
+		i.cfg.Logger.Warnf("failed to update kairos state file: %s", err)
+	}
+}
+
 // writeArtifacts puts the new artifact set on the already RW mounted ESP. It
 // returns to Run so the after-upgrade hook runs for every upgrade flavor,
 // including the recovery and single entry ones that used to return straight
@@ -93,6 +156,14 @@ func (i *UpgradeAction) Run() (err error) {
 // agent's RunFinalize runs the stage itself.
 func (i *UpgradeAction) writeArtifacts(e *elemental.Elemental, cleanup *utils.CleanStack) error {
 	var err error
+
+	// The staging directory of an earlier, interrupted upgrade still holds
+	// files. The size check that ran before this counts them as free space, so
+	// every flavor removes them before it uses the partition.
+	stagingDir := filepath.Join(constants.UkiEfiDir, constants.UkiUpgradeStagingDir)
+	if err = i.cfg.Fs.RemoveAll(stagingDir); err != nil {
+		return fmt.Errorf("removing a staging directory left by an earlier upgrade: %w", err)
+	}
 
 	// When upgrading recovery or single entries, we don't want to replace loader.conf or any other
 	// files, thus we take a simpler approach and only install the new efi file
@@ -109,27 +180,34 @@ func (i *UpgradeAction) writeArtifacts(e *elemental.Elemental, cleanup *utils.Cl
 
 	i.cfg.Logger.Infof("installing entry: active")
 
+	// The source is unpacked next to the installed files, not over them. The
+	// image carries the boot loader and loader.conf as well as the artifact set,
+	// and a refused upgrade must not have replaced any of them. Whatever way this
+	// function ends, the staging directory goes away: after a refusal it holds
+	// the refused image, and after a promotion it is empty.
+	cleanup.Push(func() error { return i.cfg.Fs.RemoveAll(stagingDir) })
+	// The image extractor writes into a directory that already exists.
+	if err = fsutils.MkdirAll(i.cfg.Fs, stagingDir, constants.DirPerm); err != nil {
+		return fmt.Errorf("creating the staging directory: %w", err)
+	}
+
 	// We copy first and then rotate, so the sizes that matter are only known
 	// once the new set is on disk. The check runs after the dump below and
 	// before the rotation, in checkSpaceForUpgradeRotation.
 
-	// Dump artifact to efi dir
-	_, err = e.DumpSource(constants.UkiEfiDir, i.spec.Active.Source)
+	// Dump artifact to the staging dir
+	_, err = e.DumpSource(stagingDir, i.spec.Active.Source)
 	if err != nil {
 		i.cfg.Logger.Errorf("dumping the source: %s", err.Error())
 		return err
 	}
 
-	noroleEfi := filepath.Join(constants.UkiEfiDir, "EFI", "Kairos", fmt.Sprintf("%s.efi", UnassignedArtifactRole))
+	noroleEfi := filepath.Join(stagingDir, "EFI", "Kairos", fmt.Sprintf("%s.efi", UnassignedArtifactRole))
 
 	// Check if the upgrade artifact contains the proper signature before copying
 	err = signatures.CheckArtifactSignatureIsValid(i.cfg.Fs, noroleEfi, i.cfg.Logger)
 	if err != nil {
 		i.cfg.Logger.Logger.Error().Err(err).Msg("Checking signature before upgrading")
-		// Remove efi file to not occupy space and leave stuff around
-		cleanup.Push(func() error {
-			return removeArtifactSetWithRole(i.cfg.Fs, constants.UkiEfiDir, UnassignedArtifactRole)
-		})
 		i.cfg.Logger.Logger.Warn().Msg("Upgrade artifact signature does not match, upgrading to this source would result in an unbootable active system.\n" +
 			"Check the upgrade source and confirm that its signed with a valid key, that key is in the machine DB and it has not been blacklisted.")
 		return err
@@ -143,42 +221,46 @@ func (i *UpgradeAction) writeArtifacts(e *elemental.Elemental, cleanup *utils.Cl
 	// same cert that signs the currently-booted one, so an attacker
 	// with a different-but-DB-trusted key cannot substitute a
 	// malicious kairos-agent (which we would then extract from the
-	// .initrd and exec below). Refuse and unwind the norole set on
-	// mismatch.
+	// .initrd and exec below). Refuse on mismatch.
 	if err := requireSameSignerAsBootedFn(i.cfg, noroleEfi); err != nil {
-		cleanup.Push(func() error {
-			return removeArtifactSetWithRole(i.cfg.Fs, constants.UkiEfiDir, UnassignedArtifactRole)
-		})
+		return err
+	}
+
+	// The image also carries the boot loader that starts the machine and any
+	// other EFI binary, and they are about to replace the installed ones. The
+	// firmware rejects a binary it does not trust, and a loader it rejects
+	// leaves nothing to boot, recovery entry included.
+	if err = checkStagedBinariesAreSigned(i.cfg, stagingDir, noroleEfi); err != nil {
 		return err
 	}
 
 	// Extract the target's kairos binary + its kairos-release from the
-	// freshly-dumped norole.efi's .initrd, run the KAIROS_INIT_VERSION
+	// staged norole.efi's .initrd, run the KAIROS_INIT_VERSION
 	// downgrade gate against it, and stage the extracted binary for the
-	// post-rotation handoff. Doing this BEFORE rotation means a refused
-	// upgrade unwinds the norole set and leaves the ESP identical to
-	// how we found it — kairos-io/kairos#4917's "abort before the first
-	// write" line. On any failure below we push a cleanup for the
-	// norole set so the ESP is not left with a half-installed upgrade.
+	// post-rotation handoff. Doing this BEFORE anything leaves the staging
+	// directory means a refused upgrade leaves the ESP identical to
+	// how we found it, which is kairos-io/kairos#4917's "abort before the first
+	// write" line.
 	stage, err := i.prepareFinalize(noroleEfi)
 	if err != nil {
-		cleanup.Push(func() error {
-			return removeArtifactSetWithRole(i.cfg.Fs, constants.UkiEfiDir, UnassignedArtifactRole)
-		})
 		return err
 	}
 	cleanup.Push(func() error { return os.RemoveAll(stage.tempDir) })
 
 	// The rotation deletes passive and then active before it writes anything in
 	// their place, so a copy that runs out of room part way leaves nothing to
-	// boot. Check that both copies fit while both sets are still on disk.
+	// boot. Check that both copies fit while the staged set is still on disk.
 	if err = checkSpaceForUpgradeRotation(i.cfg.Fs, constants.UkiEfiDir, i.cfg.Logger); err != nil {
 		i.cfg.Logger.Errorf("checking space on the EFI partition: %s", err.Error())
-		// Drop the set we just dumped, it is no use to anyone now
-		cleanup.Push(func() error {
-			return removeArtifactSetWithRole(i.cfg.Fs, constants.UkiEfiDir, UnassignedArtifactRole)
-		})
 		return err
+	}
+
+	// Every check has passed, so the unpacked image can take its place on the
+	// partition: the boot loader and loader.conf it carries, and the norole set
+	// the rotation below starts from.
+	if err = promoteStaged(i.cfg.Fs, stagingDir, constants.UkiEfiDir); err != nil {
+		i.cfg.Logger.Errorf("moving the staged upgrade onto the EFI partition: %s", err.Error())
+		return fmt.Errorf("moving the staged upgrade onto the EFI partition: %w", err)
 	}
 
 	// Rotate first
@@ -206,6 +288,25 @@ func (i *UpgradeAction) writeArtifacts(e *elemental.Elemental, cleanup *utils.Cl
 	// staged out of the norole.efi's .initrd above, so a change to any
 	// of those file shapes ships with the image that owns them.
 	return i.runFinalizeStep(stage)
+}
+
+// checkStagedBinariesAreSigned checks that every EFI binary under stagingDir,
+// except the artifact that was checked already, is signed by a key in the
+// machine's db.
+func checkStagedBinariesAreSigned(cfg *sdkConfig.Config, stagingDir, checked string) error {
+	return fsutils.WalkDirFs(cfg.Fs, stagingDir, func(path string, info os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if info.IsDir() || !strings.EqualFold(filepath.Ext(path), ".efi") || path == checked {
+			return nil
+		}
+		if err := signatures.CheckArtifactSignatureIsValid(cfg.Fs, path, cfg.Logger); err != nil {
+			rel, _ := filepath.Rel(stagingDir, path)
+			return fmt.Errorf("the upgrade source carries %s, which the machine would not boot: %w", rel, err)
+		}
+		return nil
+	})
 }
 
 // finalizeStage holds the outputs of prepareFinalize: a temp dir on the
@@ -236,7 +337,7 @@ var requireSameSignerAsBootedFn = requireSameSignerAsBooted
 // from, and comparing to active.efi in that case would enforce the
 // stale slot's key instead of the actually running one.
 func requireSameSignerAsBooted(cfg *sdkConfig.Config, noroleEfi string) error {
-	role, err := currentUkiBootRole(cfg.Logger.Logger)
+	role, err := currentUkiBootRole(cfg.Fs, cfg.Logger.Logger)
 	if err != nil {
 		return fmt.Errorf("cannot identify the current UKI boot role for the signer-match check: %w", err)
 	}
@@ -262,16 +363,15 @@ func requireSameSignerAsBooted(cfg *sdkConfig.Config, noroleEfi string) error {
 	return nil
 }
 
-// currentUkiBootRole returns the UKI loader-entry role name of the .efi
-// this machine is currently booted from ("active", "passive", "recovery").
-// Delegates to kairos-sdk state.DetectBoot, which reads systemd-boot's
-// LoaderEntrySelected from efivarfs — that is the only reliable source
-// under UKI, since the boot role does not appear on the kernel cmdline
-// the way it does with GRUB. Boot states we cannot map to a role we own
-// (LiveCD, AutoReset, Unknown) return an error rather than default to
-// active, so a refusal is preferred over comparing against the wrong
-// slot's key.
-func currentUkiBootRole(logger zerolog.Logger) (string, error) {
+// currentUkiBootRole returns the UKI loader-entry name of the .efi this
+// machine is currently booted from: "active", "passive" or "recovery", or the
+// name of an entry added with --boot-entry. It uses kairos-sdk state.DetectBoot,
+// which reads systemd-boot's LoaderEntrySelected from efivarfs, the only
+// reliable source under UKI because the boot role does not appear on the kernel
+// cmdline the way it does with GRUB. A boot state that is not an installed
+// entry (LiveCD, AutoReset) returns an error rather than default to active, so
+// a refusal is preferred over comparing against the wrong slot's key.
+func currentUkiBootRole(fs sdkFs.KairosFS, logger zerolog.Logger) (string, error) {
 	switch b := state.DetectBoot(logger); b {
 	case state.Active:
 		return "active", nil
@@ -279,9 +379,29 @@ func currentUkiBootRole(logger zerolog.Logger) (string, error) {
 		return "passive", nil
 	case state.Recovery:
 		return "recovery", nil
+	case state.Unknown:
+		// Unknown is what a custom entry looks like. It is accepted only when
+		// the entry has an artifact of its own on the partition.
+		entry, err := state.SelectedUKIEntry(logger)
+		if err != nil {
+			return "", fmt.Errorf("cannot identify the selected boot entry: %w", err)
+		}
+		return installedEntryName(fs, constants.UkiEfiDir, entry)
 	default:
 		return "", fmt.Errorf("cannot pick a signer-reference .efi from boot state %q", b)
 	}
+}
+
+// installedEntryName returns entry when it names an artifact on the EFI
+// partition at efiDir.
+func installedEntryName(fs sdkFs.KairosFS, efiDir, entry string) (string, error) {
+	if entry == "" || entry != filepath.Base(entry) {
+		return "", fmt.Errorf("%q is not the name of a boot entry", entry)
+	}
+	if _, err := fs.Stat(filepath.Join(efiDir, "EFI", "Kairos", entry+".efi")); err != nil {
+		return "", fmt.Errorf("the selected boot entry %q has no artifact on the EFI partition: %w", entry, err)
+	}
+	return entry, nil
 }
 
 // extractFromInitrd is what prepareFinalize uses to pull files out of the
@@ -324,7 +444,7 @@ func (i *UpgradeAction) prepareFinalize(noroleEfi string) (*finalizeStage, error
 		cleanupTempDir()
 		return nil, fmt.Errorf("target %s carries no %s in its .initrd; refusing upgrade (kairos-io/kairos#4917)", noroleEfi, constants.KairosReleaseFile)
 	}
-	current, err := action.ReadKairosInitVersionFromFs(i.cfg.Fs, constants.KairosReleaseFile)
+	current, err := action.ReadKairosInitVersionFromFs(i.cfg.Fs, action.CurrentKairosReleaseFile(i.cfg.Fs))
 	if err != nil {
 		cleanupTempDir()
 		return nil, fmt.Errorf("reading current KAIROS_INIT_VERSION: %w", err)
@@ -400,7 +520,11 @@ func containsPath(paths []string, want string) bool {
 }
 
 func (i *UpgradeAction) installEntry(entry string) error {
-	targetEntryFile := filepath.Join(constants.UkiEfiDir, "EFI", "kairos", fmt.Sprintf("%s.efi", entry))
+	efiDir := i.efiDir
+	if efiDir == "" {
+		efiDir = constants.UkiEfiDir
+	}
+	targetEntryFile := filepath.Join(efiDir, "EFI", "kairos", fmt.Sprintf("%s.efi", entry))
 	if _, err := os.Stat(targetEntryFile); err != nil {
 		return fmt.Errorf("could not stat target efi file for entry %s: %s", entry, err)
 	}
@@ -420,13 +544,24 @@ func (i *UpgradeAction) installEntry(entry string) error {
 		return err
 	}
 
-	err = copyFile(filepath.Join(tmpDir, "EFI", "kairos", UnassignedArtifactRole+".efi"), targetEntryFile)
+	// An entry the machine can boot has to meet the same bar as an active
+	// upgrade, so the artifact is checked before it replaces anything.
+	stagedEfi := filepath.Join(tmpDir, "EFI", "kairos", UnassignedArtifactRole+".efi")
+	if err = signatures.CheckArtifactSignatureIsValid(i.cfg.Fs, stagedEfi, i.cfg.Logger); err != nil {
+		i.cfg.Logger.Errorf("checking the signature of the artifact for entry %s: %s", entry, err.Error())
+		return err
+	}
+	if err = requireSameSignerAsBootedFn(i.cfg, stagedEfi); err != nil {
+		return err
+	}
+
+	err = copyFile(stagedEfi, targetEntryFile)
 	if err != nil {
 		i.cfg.Logger.Errorf("copying efi files: %s", err.Error())
 		return err
 	}
 
-	targetConfPath := filepath.Join(constants.UkiEfiDir, "loader", "entries", fmt.Sprintf("%s.conf", entry))
+	targetConfPath := filepath.Join(efiDir, "loader", "entries", fmt.Sprintf("%s.conf", entry))
 	err = copyFile(
 		filepath.Join(tmpDir, "loader", "entries", UnassignedArtifactRole+".conf"),
 		targetConfPath)
@@ -453,7 +588,11 @@ func (i *UpgradeAction) installRecovery() error {
 		return err
 	}
 
-	targetConfPath := filepath.Join(constants.UkiEfiDir, "loader", "entries", "recovery.conf")
+	efiDir := i.efiDir
+	if efiDir == "" {
+		efiDir = constants.UkiEfiDir
+	}
+	targetConfPath := filepath.Join(efiDir, "loader", "entries", "recovery.conf")
 	err := replaceConfTitle(targetConfPath, "recovery")
 	if err != nil {
 		i.cfg.Logger.Errorf("replacing conf title: %s", err.Error())
