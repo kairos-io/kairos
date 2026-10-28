@@ -33,6 +33,7 @@ import (
 	v1mock "github.com/kairos-io/kairos/v4/agent/tests/mocks"
 	"github.com/kairos-io/kairos/v4/sdk/collector"
 	ghwMock "github.com/kairos-io/kairos/v4/sdk/ghw/mocks"
+	"github.com/kairos-io/kairos/v4/sdk/imagesum"
 	sdkBundles "github.com/kairos-io/kairos/v4/sdk/types/bundles"
 	sdkConfig "github.com/kairos-io/kairos/v4/sdk/types/config"
 	sdkImages "github.com/kairos-io/kairos/v4/sdk/types/images"
@@ -226,6 +227,37 @@ var _ = Describe("Install action tests", func() {
 			Expect(os.RemoveAll(tmpdir)).ToNot(HaveOccurred())
 		})
 
+		It("Records a valid sha256 next to every image and the policy when create is on", Label("imagesum"), func() {
+			yes := true
+			config.ImageChecksum = imagesum.Config{Create: &yes, Verify: imagesum.Warn}
+			spec.Target = device
+			Expect(installer.Run()).To(Succeed())
+			for _, img := range []string{spec.Active.File, spec.Passive.File, spec.Recovery.File} {
+				r, err := imagesum.Check(fs, img)
+				Expect(err).ToNot(HaveOccurred(), img)
+				Expect(r.Result).To(Equal(imagesum.OK), "checksum of %s: %s", img, r.Result)
+			}
+			for _, img := range []string{spec.Active.File, spec.Recovery.File} {
+				p, found, err := imagesum.ReadPolicy(fs, filepath.Dir(img))
+				Expect(err).ToNot(HaveOccurred())
+				Expect(found).To(BeTrue(), filepath.Dir(img))
+				Expect(p.Verify).To(Equal(imagesum.Warn))
+			}
+		})
+
+		It("Writes no checksums and no policy by default", Label("imagesum"), func() {
+			spec.Target = device
+			Expect(installer.Run()).To(Succeed())
+			for _, img := range []string{spec.Active.File, spec.Passive.File, spec.Recovery.File} {
+				_, found, err := imagesum.Read(fs, img)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(found).To(BeFalse(), img)
+			}
+			_, found, err := imagesum.ReadPolicy(fs, filepath.Dir(spec.Active.File))
+			Expect(err).ToNot(HaveOccurred())
+			Expect(found).To(BeFalse())
+		})
+
 		It("Successfully installs", func() {
 			spec.Target = device
 			Expect(installer.Run()).To(BeNil())
@@ -363,7 +395,19 @@ var _ = Describe("Install action tests", func() {
 			Expect(cl.WasGetCalledWith("http://nonexistingiso")).To(BeTrue())
 		})
 
+		// fillIsoRootfs makes the mounted ISO rootfs hold a file of the given
+		// size, as the squashfs of a real ISO would.
+		fillIsoRootfs := func(size int) {
+			mounter.OnMount = func(_ string, target string) error {
+				if filepath.Base(target) != "rootfs" {
+					return nil
+				}
+				return fs.WriteFile(filepath.Join(target, "payload"), make([]byte, size), constants.FilePerm)
+			}
+		}
+
 		It("Fails to install from ISO as rsync can't find the temporary root tree", Label("iso"), func() {
+			fillIsoRootfs(1024)
 			fs.Create("cOS.iso")
 			spec.Iso = "http://cOS.iso"
 			spec.Target = device
@@ -371,6 +415,180 @@ var _ = Describe("Install action tests", func() {
 			Expect(err).To(BeNil())
 			Expect(spec.Active.Source.Value()).To(ContainSubstring("/rootfs"))
 			Expect(spec.Active.Source.IsDir()).To(BeTrue())
+		})
+
+		It("Unmounts the downloaded ISO and its rootfs after installing from ISO", Label("iso"), func() {
+			fillIsoRootfs(1024)
+			fs.Create("cOS.iso")
+			spec.Iso = "http://cOS.iso"
+			spec.Target = device
+			Expect(installer.Run()).To(BeNil())
+			isoDir := filepath.Dir(spec.Active.Source.Value())
+			mnts, err := mounter.List()
+			Expect(err).To(BeNil())
+			for _, m := range mnts {
+				Expect(m.Path).ToNot(HavePrefix(isoDir + "/"))
+			}
+		})
+
+		It("Removes the downloaded ISO temp dir even when unmounting it fails", Label("iso"), func() {
+			fillIsoRootfs(1024)
+			fs.Create("cOS.iso")
+			spec.Iso = "http://cOS.iso"
+			spec.Target = device
+			mounter.ErrorOnUnmount = true
+			Expect(installer.Run()).NotTo(BeNil())
+			isoDir := filepath.Dir(spec.Active.Source.Value())
+			Expect(isoDir).To(ContainSubstring("elemental"))
+			_, err := fs.Stat(isoDir)
+			Expect(err).To(HaveOccurred())
+		})
+
+		It("Sizes the images and partitions from the downloaded ISO before partitioning", Label("iso"), func() {
+			// 5MiB of data in the ISO rootfs is measured as 105MiB.
+			fillIsoRootfs(5 * 1024 * 1024)
+			fs.Create("cOS.iso")
+			spec.Iso = "http://cOS.iso"
+			spec.Target = device
+			// Sizes calculated earlier from the live media, not from the ISO
+			spec.Active.Size = 3072
+			spec.Passive.Size = 3072
+			spec.Recovery.Size = 3072
+			spec.Partitions.State.Size = 10216
+			spec.Partitions.Recovery.Size = 6344
+			Expect(installer.Run()).To(Succeed())
+			Expect(spec.Active.Size).To(Equal(uint(105)))
+			Expect(spec.Passive.Size).To(Equal(uint(105)))
+			Expect(spec.Recovery.Size).To(Equal(uint(105)))
+			Expect(spec.Partitions.State.Size).To(Equal(uint(105*3 + 1000)))
+			Expect(spec.Partitions.Recovery.Size).To(Equal(uint(105*2 + 200)))
+			Expect(memLog.String()).To(ContainSubstring("Setting state partition size to 1315MiB"))
+		})
+
+		It("Keeps the sizes set in the config as minimums when installing from ISO", Label("iso"), func() {
+			fillIsoRootfs(5 * 1024 * 1024)
+			config.Collector = collector.Config{Values: collector.ConfigValues{
+				"install": collector.ConfigValues{
+					"system":     collector.ConfigValues{"size": 150},
+					"partitions": collector.ConfigValues{"recovery": collector.ConfigValues{"size": 450}},
+				},
+			}}
+			fs.Create("cOS.iso")
+			spec.Iso = "http://cOS.iso"
+			spec.Target = device
+			spec.Active.Size = 3072
+			Expect(installer.Run()).To(Succeed())
+			Expect(spec.Active.Size).To(Equal(uint(150)))
+			Expect(spec.Passive.Size).To(Equal(uint(105)))
+			Expect(spec.Recovery.Size).To(Equal(uint(105)))
+			Expect(spec.Partitions.State.Size).To(Equal(uint(150*2 + 105 + 1000)))
+			Expect(spec.Partitions.Recovery.Size).To(Equal(uint(450)))
+		})
+
+		It("Stops before partitioning if the sizes from the downloaded ISO do not fit the disk", Label("iso"), func() {
+			// 5MiB of data in the ISO rootfs is measured as 105MiB, which needs
+			// a state partition of 1315MiB. Present a 1GiB disk.
+			fillIsoRootfs(5 * 1024 * 1024)
+			ghwTest.Clean()
+			ghwTest = ghwMock.GhwMock{}
+			ghwTest.AddDisk(sdkPartitions.Disk{Name: "smalldisk", SizeBytes: 1024 * 1024 * 1024 / 512})
+			ghwTest.CreateDevices()
+			fs.Create("cOS.iso")
+			spec.Iso = "http://cOS.iso"
+			spec.Target = "/dev/smalldisk"
+			err := installer.Run()
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("does not fit in the target disk"))
+			for _, cmd := range runner.Cmds() {
+				Expect(cmd[0]).ToNot(Equal("blkdeactivate"))
+			}
+		})
+
+		It("Stops before partitioning if the downloaded ISO cannot be measured", Label("iso"), func() {
+			// Nothing is put in the ISO rootfs, so there is nothing to measure
+			fs.Create("cOS.iso")
+			spec.Iso = "http://cOS.iso"
+			spec.Target = device
+			spec.Active.Size = 3072
+			spec.Partitions.State.Size = 10216
+			err := installer.Run()
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("sizing the images from the downloaded ISO"))
+			Expect(spec.Active.Size).To(Equal(uint(3072)))
+			Expect(spec.Partitions.State.Size).To(Equal(uint(10216)))
+			for _, cmd := range runner.Cmds() {
+				Expect(cmd[0]).ToNot(Equal("blkdeactivate"))
+			}
+		})
+
+		Describe("Without formatting, the existing partitions are checked against the images", Label("no-format", "disk"), func() {
+			var restore func()
+			var total, available, allocated int64
+			noImagesWritten := func() {
+				for _, cmd := range runner.Cmds() {
+					Expect(cmd[0]).ToNot(HavePrefix("mkfs"))
+					Expect(cmd[0]).ToNot(Equal("blkdeactivate"))
+				}
+			}
+
+			BeforeEach(func() {
+				spec.NoFormat = true
+				spec.Force = true
+				spec.Target = device
+				spec.Active.Size = 1000
+				spec.Passive.Size = 1000
+				spec.Recovery.Size = 1000
+				total, available, allocated = 100*1024*1024*1024, 100*1024*1024*1024, 0
+				restore = action.SetSpaceProbes(
+					func(string) (int64, int64, error) { return total, available, nil },
+					func(string) int64 { return allocated },
+				)
+			})
+			AfterEach(func() { restore() })
+
+			It("installs when the partitions have room", func() {
+				Expect(installer.Run()).To(Succeed())
+			})
+
+			It("stops before writing anything when the state partition is smaller than active and passive", func() {
+				total = 1500 * 1024 * 1024
+				err := installer.Run()
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring("the existing state partition is too small"))
+				noImagesWritten()
+			})
+
+			It("stops when the partitions are big enough but have no free space left", func() {
+				total = 4000 * 1024 * 1024
+				available = 500 * 1024 * 1024
+				err := installer.Run()
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring("the existing state partition has not enough free space"))
+				noImagesWritten()
+			})
+
+			It("counts the images it replaces as free space", func() {
+				total = 4000 * 1024 * 1024
+				available = 500 * 1024 * 1024
+				allocated = 800 * 1024 * 1024
+				Expect(installer.Run()).To(Succeed())
+			})
+
+			It("installs a partition that only fits the current images", func() {
+				total = 2100 * 1024 * 1024
+				available = 2100 * 1024 * 1024
+				Expect(installer.Run()).To(Succeed())
+			})
+
+			It("lets the install go on when a partition cannot be measured", func() {
+				restore()
+				restore = action.SetSpaceProbes(
+					func(string) (int64, int64, error) { return 0, 0, fmt.Errorf("no such device") },
+					func(string) int64 { return 0 },
+				)
+				Expect(installer.Run()).To(Succeed())
+				Expect(memLog.String()).To(ContainSubstring("Not checking the state partition"))
+			})
 		})
 
 		It("Fails to install without formatting if a previous install is detected", Label("no-format", "disk"), func() {

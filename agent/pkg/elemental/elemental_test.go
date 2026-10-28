@@ -19,6 +19,7 @@ package elemental_test
 import (
 	"archive/tar"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -43,7 +44,9 @@ import (
 	cnst "github.com/kairos-io/kairos/v4/agent/pkg/constants"
 	"github.com/kairos-io/kairos/v4/agent/pkg/elemental"
 	v1 "github.com/kairos-io/kairos/v4/agent/pkg/implementations/spec"
+	"github.com/kairos-io/kairos/v4/agent/pkg/p2p"
 	"github.com/kairos-io/kairos/v4/agent/pkg/partitioner"
+	"github.com/kairos-io/kairos/v4/agent/pkg/sshimage"
 	"github.com/kairos-io/kairos/v4/agent/pkg/utils"
 	fsutils "github.com/kairos-io/kairos/v4/agent/pkg/utils/fs"
 	v1mock "github.com/kairos-io/kairos/v4/agent/tests/mocks"
@@ -96,6 +99,9 @@ func countOpenFDsForPath(path string) int {
 	}
 	return count
 }
+
+// noResolveExtractor hides the DigestResolver of the extractor it wraps.
+type noResolveExtractor struct{ sdkImages.ImageExtractor }
 
 var _ = Describe("Elemental", Label("elemental"), func() {
 	var config *sdkConfig.Config
@@ -816,13 +822,112 @@ var _ = Describe("Elemental", Label("elemental"), func() {
 		It("Deploys an image from a directory and leaves it unmounted", func() {
 			Expect(el.DeployImage(img, false)).To(BeNil())
 		})
+		It("Passes the excludes to the image extractor for a docker source", Label("docker"), func() {
+			img.Source = sdkImages.NewDockerSrc("docker/image:latest")
+			_, err := el.DeployImage(img, true, "/var/lib/foo", "/home")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(extractor.WasCalledWithExtractCall(v1mock.ExtractCall{
+				ImageRef:    "docker/image:latest",
+				Destination: img.MountPoint,
+				PlatformRef: config.Platform.String(),
+				Excludes:    []string{"/var/lib/foo", "/home"},
+			})).To(BeTrue(), fmt.Sprintf("%+v", extractor.ClientCalls))
+		})
 		It("Deploys an squashfs image from a directory", func() {
 			img.FS = cnst.SquashFs
-			Expect(el.DeployImage(img, true)).To(BeNil())
+			Expect(el.DeployImage(img, false)).To(BeNil())
 			// The source is a temp directory with a random suffix, so assert
 			// the arguments that are fixed. There is no -comp: Sanitize drops
 			// the compression options unless squash-no-compression is off.
 			Expect(squashfsArgs(runner)).To(Equal([]string{img.File, "-b", "1024k"}))
+		})
+		It("Keeps the squashfs tree until UnmountImage when left mounted", func() {
+			img.FS = cnst.SquashFs
+			mountPoint := img.MountPoint
+			_, err := el.DeployImage(img, true)
+			Expect(err).To(BeNil())
+			Expect(squashfsArgs(runner)).To(BeNil())
+
+			tree := img.MountPoint
+			Expect(tree).ToNot(Equal(mountPoint))
+			Expect(fsutils.Exists(fs, filepath.Join(tree, "tmp"))).To(BeTrue())
+			Expect(fs.WriteFile(filepath.Join(tree, "added.file"), []byte("x"), cnst.FilePerm)).To(Succeed())
+
+			runner.SideEffect = func(cmd string, args ...string) ([]byte, error) {
+				if cmd == "mksquashfs" {
+					Expect(args[0]).To(Equal(tree))
+					Expect(fsutils.Exists(fs, filepath.Join(tree, "added.file"))).To(BeTrue())
+				}
+				return []byte{}, nil
+			}
+			Expect(el.UnmountImage(img)).To(Succeed())
+			Expect(squashfsArgs(runner)).To(Equal([]string{img.File, "-b", "1024k"}))
+			Expect(fsutils.Exists(fs, tree)).To(BeFalse())
+			Expect(img.MountPoint).To(Equal(mountPoint))
+
+			runner.ClearCmds()
+			Expect(el.UnmountImage(img)).To(Succeed())
+			Expect(squashfsArgs(runner)).To(BeNil())
+		})
+		It("Drops the squashfs tree without building it on DiscardImage", func() {
+			img.FS = cnst.SquashFs
+			mountPoint := img.MountPoint
+			_, err := el.DeployImage(img, true)
+			Expect(err).To(BeNil())
+			tree := img.MountPoint
+			Expect(tree).ToNot(Equal(mountPoint))
+			Expect(fsutils.Exists(fs, tree)).To(BeTrue())
+
+			Expect(el.DiscardImage(img)).To(Succeed())
+			Expect(squashfsArgs(runner)).To(BeNil())
+			Expect(fsutils.Exists(fs, tree)).To(BeFalse())
+			Expect(fsutils.Exists(fs, img.File)).To(BeFalse())
+			Expect(img.MountPoint).To(Equal(mountPoint))
+
+			Expect(el.UnmountImage(img)).To(Succeed())
+			Expect(squashfsArgs(runner)).To(BeNil())
+		})
+		It("Unmounts a mounted image on DiscardImage", func() {
+			_, err := el.DeployImage(img, true)
+			Expect(err).To(BeNil())
+			Expect(img.LoopDevice).ToNot(BeEmpty())
+			notMnt, _ := mounter.IsLikelyNotMountPoint(img.MountPoint)
+			Expect(notMnt).To(BeFalse())
+
+			Expect(el.DiscardImage(img)).To(Succeed())
+			Expect(img.LoopDevice).To(BeEmpty())
+			notMnt, _ = mounter.IsLikelyNotMountPoint(img.MountPoint)
+			Expect(notMnt).To(BeTrue())
+		})
+		It("Removes the squashfs tree when building it on UnmountImage fails", func() {
+			img.FS = cnst.SquashFs
+			_, err := el.DeployImage(img, true)
+			Expect(err).To(BeNil())
+			tree := img.MountPoint
+
+			cmdFail = "mksquashfs"
+			Expect(el.UnmountImage(img)).ToNot(Succeed())
+			Expect(fsutils.Exists(fs, tree)).To(BeFalse())
+		})
+		It("Removes the squashfs tree when deploying it fails", func() {
+			staging := "/staging"
+			Expect(fsutils.MkdirAll(fs, staging, cnst.DirPerm)).To(Succeed())
+			if old, ok := os.LookupEnv("TMPDIR"); ok {
+				DeferCleanup(os.Setenv, "TMPDIR", old)
+			} else {
+				DeferCleanup(os.Unsetenv, "TMPDIR")
+			}
+			Expect(os.Setenv("TMPDIR", staging)).To(Succeed())
+
+			img.FS = cnst.SquashFs
+			mountPoint := img.MountPoint
+			cmdFail = "rsync"
+			_, err := el.DeployImage(img, true)
+			Expect(err).NotTo(BeNil())
+			Expect(img.MountPoint).To(Equal(mountPoint))
+			entries, err := fs.ReadDir(staging)
+			Expect(err).To(BeNil())
+			Expect(entries).To(BeEmpty())
 		})
 		It("Deploys a file image and mounts it", func() {
 			sourceImg := "/source.img"
@@ -858,10 +963,59 @@ var _ = Describe("Elemental", Label("elemental"), func() {
 			_, err = el.DeployImage(img, true)
 			Expect(err).NotTo(BeNil())
 		})
+		Describe("with an ssh source", Label("ssh"), func() {
+			var sshSrc *sdkImages.ImageSource
+			var fetched []string
+			BeforeEach(func() {
+				var err error
+				sshSrc, err = sdkImages.NewSrcFromURI("ssh://root@node1:2222/active")
+				Expect(err).ToNot(HaveOccurred())
+				config.SSHSource = &sdkImages.SSHSourceOptions{IdentityFile: "/k", KnownHostsFile: "/kh"}
+				fetched = nil
+				DeferCleanup(elemental.SetFetchSSH(func(_ context.Context, o sshimage.Options, t sdkImages.SSHTarget, dst *os.File) (sshimage.Header, error) {
+					fetched = append(fetched, t.Addr()+"|"+o.IdentityFile+"|"+o.KnownHostsFile)
+					_, err := dst.WriteString("image")
+					return sshimage.Header{}, err
+				}))
+				destDir, err := fsutils.TempDir(fs, "", "elemental")
+				Expect(err).To(BeNil())
+				img.Source = sshSrc
+				img.MountPoint = destDir
+			})
+			It("downloads straight into the image file, labels and mounts it", func() {
+				_, err := el.DeployImage(img, true)
+				Expect(err).To(BeNil())
+				Expect(fetched).To(Equal([]string{"node1:2222|/k|/kh"}))
+				b, err := fs.ReadFile(img.File)
+				Expect(err).To(BeNil())
+				Expect(string(b)).To(Equal("image"))
+				// a ready made filesystem is not created again
+				for _, c := range runner.Cmds() {
+					Expect(c[0]).ToNot(HavePrefix("mkfs"))
+				}
+				Expect(runner.CmdsMatch([][]string{{"tune2fs", "-L", img.Label, img.File}})).To(BeNil())
+			})
+			It("does not leave a file behind when the download fails", func() {
+				DeferCleanup(elemental.SetFetchSSH(func(_ context.Context, _ sshimage.Options, _ sdkImages.SSHTarget, dst *os.File) (sshimage.Header, error) {
+					_, _ = dst.WriteString("part")
+					return sshimage.Header{}, sshimage.ErrVerification
+				}))
+				_, err := el.DeployImage(img, true)
+				Expect(err).To(MatchError(sshimage.ErrVerification))
+				exists, _ := fsutils.Exists(fs, img.File)
+				Expect(exists).To(BeFalse())
+			})
+			It("fetches with the defaults of ssh when no options were read", func() {
+				config.SSHSource = nil
+				_, err := el.DeployImage(img, true)
+				Expect(err).To(BeNil())
+				Expect(fetched).To(Equal([]string{"node1:2222||"}))
+			})
+		})
 		It("Fails creating the squashfs filesystem", func() {
 			cmdFail = "mksquashfs"
 			img.FS = cnst.SquashFs
-			_, err := el.DeployImage(img, true)
+			_, err := el.DeployImage(img, false)
 			Expect(err).NotTo(BeNil())
 			Expect(squashfsArgs(runner)).To(Equal([]string{img.File, "-b", "1024k"}))
 		})
@@ -869,6 +1023,67 @@ var _ = Describe("Elemental", Label("elemental"), func() {
 			cmdFail = "mkfs.ext2"
 			_, err := el.DeployImage(img, true)
 			Expect(err).NotTo(BeNil())
+		})
+		Describe("with a p2p source", Label("p2p"), func() {
+			var p2pSrc *sdkImages.ImageSource
+			var fetched []p2p.FetchConfig
+			BeforeEach(func() {
+				var err error
+				p2pSrc, err = sdkImages.NewSrcFromURI("p2p://10.0.0.2,10.0.0.3/active")
+				Expect(err).ToNot(HaveOccurred())
+				config.P2PSource = &sdkImages.P2POptions{Experimental: true, Bind: "10.0.0.9", Allow: []string{"10.0.0.0/24"}, UploadLimit: 100}
+				fetched = nil
+				DeferCleanup(elemental.SetFetchP2PForTest(func(_ context.Context, c p2p.FetchConfig) (*p2p.Result, error) {
+					fetched = append(fetched, c)
+					Expect(fs.WriteFile(c.DestPath, []byte("image"), 0o600)).To(Succeed())
+					return &p2p.Result{Size: 5, Peers: []p2p.PeerStat{{Addr: "10.0.0.2", Bytes: 5, Chunks: 1}}}, nil
+				}))
+				destDir, err := fsutils.TempDir(fs, "", "elemental")
+				Expect(err).To(BeNil())
+				img.Source = p2pSrc
+				img.MountPoint = destDir
+			})
+			It("downloads straight into the image file, labels and mounts it", func() {
+				_, err := el.DeployImage(img, true)
+				Expect(err).To(BeNil())
+				Expect(fetched).To(HaveLen(1))
+				Expect(fetched[0].DestPath).To(Equal(img.File))
+				Expect(fetched[0].Target.Peers).To(Equal([]string{"10.0.0.2:42069", "10.0.0.3:42069"}))
+				Expect(fetched[0].Target.Image).To(Equal("active"))
+				Expect(fetched[0].NetConfig.ListenHost).To(Equal("10.0.0.9"))
+				Expect(fetched[0].NetConfig.UploadBytesPerSec).To(Equal(100 * 1024))
+				Expect(fetched[0].NetConfig.Allow).To(HaveLen(1))
+				// the install never offers the image to others: that is the seeding service's job
+				Expect(fetched[0].Serve).To(BeFalse())
+				Expect(fetched[0].Auth.Insecure).To(BeFalse())
+				// a ready made filesystem is not created again
+				for _, c := range runner.Cmds() {
+					Expect(c[0]).ToNot(HavePrefix("mkfs"))
+				}
+				Expect(runner.CmdsMatch([][]string{{"tune2fs", "-L", img.Label, img.File}})).To(BeNil())
+			})
+			It("hands the limits and the insecure opt in of the block to the fetch", func() {
+				config.P2PSource.Insecure = true
+				config.P2PSource.MaxImageSize = 100
+				_, err := el.DeployImage(img, true)
+				Expect(err).To(BeNil())
+				Expect(fetched[0].Auth.Insecure).To(BeTrue())
+				Expect(fetched[0].Auth.MaxImageSize).To(BeEquivalentTo(100 << 20))
+			})
+			It("fetches with the defaults when no options were read", func() {
+				config.P2PSource = nil
+				_, err := el.DeployImage(img, true)
+				Expect(err).To(BeNil())
+				Expect(fetched[0].NetConfig.ListenHost).To(BeEmpty())
+			})
+			It("fails the deployment when the fetch fails, and never labels or mounts", func() {
+				DeferCleanup(elemental.SetFetchP2PForTest(func(context.Context, p2p.FetchConfig) (*p2p.Result, error) {
+					return nil, errors.New("sha256 mismatch")
+				}))
+				_, err := el.DeployImage(img, true)
+				Expect(err).To(MatchError(ContainSubstring("sha256 mismatch")))
+				Expect(runner.CmdsMatch([][]string{{"tune2fs", "-L", img.Label, img.File}})).ToNot(BeNil())
+			})
 		})
 		It("Fails mounting the image", func() {
 			mounter.ErrorOnMount = true
@@ -917,14 +1132,63 @@ var _ = Describe("Elemental", Label("elemental"), func() {
 			config.Cosign = true
 			_, err := e.DumpSource(destDir, sdkImages.NewDockerSrc("docker/image:latest"))
 			Expect(err).To(BeNil())
-			Expect(runner.CmdsMatch([][]string{{"cosign", "verify", "docker/image:latest"}})).To(BeNil())
+			Expect(extractor.ResolveCalls).To(Equal([]string{"docker/image:latest"}))
+		})
+		It("Verifies and extracts the digest the tag resolved to, not the tag", Label("docker", "cosign"), func() {
+			config.Cosign = true
+			_, err := e.DumpSource(destDir, sdkImages.NewDockerSrc("docker/image:latest"))
+			Expect(err).To(BeNil())
+			pinned := "index.docker.io/docker/image@" + v1mock.FakeDigest
+			Expect(runner.CmdsMatch([][]string{{"cosign", "verify", pinned}})).To(BeNil())
+			Expect(extractor.ClientCalls).To(HaveLen(1))
+			Expect(extractor.ClientCalls[0].ImageRef).To(Equal(pinned))
+		})
+		It("Keeps the registry and port of the source when pinning", Label("docker", "cosign"), func() {
+			config.Cosign = true
+			_, err := e.DumpSource(destDir, sdkImages.NewDockerSrc("localhost:5000/a/b:v1"))
+			Expect(err).To(BeNil())
+			pinned := "localhost:5000/a/b@" + v1mock.FakeDigest
+			Expect(runner.CmdsMatch([][]string{{"cosign", "verify", pinned}})).To(BeNil())
+			Expect(extractor.ClientCalls[0].ImageRef).To(Equal(pinned))
+		})
+		It("Does not resolve the tag when cosign is off", Label("docker"), func() {
+			_, err := e.DumpSource(destDir, sdkImages.NewDockerSrc("docker/image:latest"))
+			Expect(err).To(BeNil())
+			Expect(extractor.ResolveCalls).To(BeEmpty())
+			Expect(extractor.ClientCalls[0].ImageRef).To(Equal("docker/image:latest"))
+		})
+		It("Verifies a reference that already is a digest as given", Label("docker", "cosign"), func() {
+			config.Cosign = true
+			ref := "docker.io/docker/image@sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+			_, err := e.DumpSource(destDir, sdkImages.NewDockerSrc(ref))
+			Expect(err).To(BeNil())
+			Expect(extractor.ResolveCalls).To(BeEmpty())
+			Expect(runner.CmdsMatch([][]string{{"cosign", "verify", ref}})).To(BeNil())
+			Expect(extractor.ClientCalls[0].ImageRef).To(Equal(ref))
+		})
+		It("Fails without verifying or extracting when the tag does not resolve", Label("docker", "cosign"), func() {
+			config.Cosign = true
+			extractor.DigestSideEffect = func(string) (string, error) { return "", errors.New("resolve error") }
+			_, err := e.DumpSource(destDir, sdkImages.NewDockerSrc("docker/image:latest"))
+			Expect(err).To(MatchError(ContainSubstring("resolve error")))
+			Expect(runner.Cmds()).To(BeEmpty())
+			Expect(extractor.ClientCalls).To(BeEmpty())
+		})
+		It("Fails when the extractor cannot resolve digests", Label("docker", "cosign"), func() {
+			config.Cosign = true
+			config.ImageExtractor = noResolveExtractor{extractor}
+			_, err := e.DumpSource(destDir, sdkImages.NewDockerSrc("docker/image:latest"))
+			Expect(err).To(HaveOccurred())
+			Expect(runner.Cmds()).To(BeEmpty())
+			Expect(extractor.ClientCalls).To(BeEmpty())
 		})
 		It("Fails cosign validation", Label("cosign"), func() {
 			runner.ReturnError = errors.New("cosign error")
 			config.Cosign = true
 			_, err := e.DumpSource(destDir, sdkImages.NewDockerSrc("docker/image:latest"))
 			Expect(err).NotTo(BeNil())
-			Expect(runner.CmdsMatch([][]string{{"cosign", "verify", "docker/image:latest"}})).To(BeNil())
+			Expect(runner.CmdsMatch([][]string{{"cosign", "verify", "index.docker.io/docker/image@" + v1mock.FakeDigest}})).To(BeNil())
+			Expect(extractor.ClientCalls).To(BeEmpty())
 		})
 		It("Unpacks a docker save archive to target", Label("docker"), func() {
 			runner.ClearCmds()
@@ -934,6 +1198,46 @@ var _ = Describe("Elemental", Label("elemental"), func() {
 			target := GinkgoT().TempDir()
 
 			_, err := e.DumpSource(target, sdkImages.NewOCIFileSrc(archivePath))
+			Expect(err).To(BeNil())
+			Expect(os.ReadFile(filepath.Join(target, "etc", "os-release"))).To(Equal([]byte("NAME=\"Kairos\"\n")))
+		})
+
+		It("Refuses a docker save archive built for another platform, and leaves the target alone", Label("docker"), func() {
+			runner.ClearCmds()
+			runner.SideEffect = realRunner
+
+			dir := GinkgoT().TempDir()
+			img := rootfsImageFor(dir, "linux", "arm64")
+			archivePath := filepath.Join(dir, "docker.tar")
+			Expect(crane.Save(img, "kairos:test", archivePath)).To(Succeed())
+
+			amd64, err := platform.NewPlatform("linux", "amd64")
+			Expect(err).ToNot(HaveOccurred())
+			config.Platform = amd64
+
+			target := GinkgoT().TempDir()
+			_, err = elemental.NewElemental(config).DumpSource(target, sdkImages.NewOCIFileSrc(archivePath))
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("linux/arm64"))
+			Expect(err.Error()).To(ContainSubstring("linux/amd64"))
+			Expect(os.ReadDir(target)).To(BeEmpty())
+		})
+
+		It("Unpacks a docker save archive built for this run's platform", Label("docker"), func() {
+			runner.ClearCmds()
+			runner.SideEffect = realRunner
+
+			dir := GinkgoT().TempDir()
+			img := rootfsImageFor(dir, "linux", "arm64")
+			archivePath := filepath.Join(dir, "docker.tar")
+			Expect(crane.Save(img, "kairos:test", archivePath)).To(Succeed())
+
+			arm64, err := platform.NewPlatform("linux", "arm64")
+			Expect(err).ToNot(HaveOccurred())
+			config.Platform = arm64
+
+			target := GinkgoT().TempDir()
+			_, err = elemental.NewElemental(config).DumpSource(target, sdkImages.NewOCIFileSrc(archivePath))
 			Expect(err).To(BeNil())
 			Expect(os.ReadFile(filepath.Join(target, "etc", "os-release"))).To(Equal([]byte("NAME=\"Kairos\"\n")))
 		})
@@ -948,6 +1252,50 @@ var _ = Describe("Elemental", Label("elemental"), func() {
 			_, err := e.DumpSource(target, sdkImages.NewOCIFileSrc(archivePath))
 			Expect(err).To(BeNil())
 			Expect(os.ReadFile(filepath.Join(target, "etc", "os-release"))).To(Equal([]byte("NAME=\"Kairos\"\n")))
+		})
+
+		DescribeTable("Applies --exclude-path to an OCI archive the same way as to a registry image", Label("docker"),
+			func(exclude string, gone, kept []string) {
+				runner.ClearCmds()
+				runner.SideEffect = realRunner
+
+				archivePath := saveTreeImage(GinkgoT().TempDir(),
+					"etc/", "etc/a.conf", "etc/b.conf",
+					"var/", "var/lib/", "var/lib/foo/", "var/lib/foo/data", "var/lib/bar",
+				)
+				target := GinkgoT().TempDir()
+
+				_, err := e.DumpSource(target, sdkImages.NewOCIFileSrc(archivePath), exclude)
+				Expect(err).To(BeNil())
+				for _, p := range gone {
+					Expect(filepath.Join(target, p)).ToNot(BeAnExistingFile(), "%s should be excluded by %q", p, exclude)
+				}
+				for _, p := range kept {
+					Expect(filepath.Join(target, p)).To(BeAnExistingFile(), "%s should survive %q", p, exclude)
+				}
+			},
+			Entry("/var/lib/foo", "/var/lib/foo",
+				[]string{"var/lib/foo", "var/lib/foo/data"}, []string{"var/lib/bar", "etc/a.conf"}),
+			Entry("var/lib/foo", "var/lib/foo",
+				[]string{"var/lib/foo", "var/lib/foo/data"}, []string{"var/lib/bar", "etc/a.conf"}),
+			Entry("etc/*", "etc/*",
+				[]string{"etc/a.conf", "etc/b.conf"}, []string{"etc", "var/lib/foo/data"}),
+			Entry("/etc/a.conf", "/etc/a.conf",
+				[]string{"etc/a.conf"}, []string{"etc/b.conf", "var/lib/foo/data"}),
+		)
+
+		It("Anchors --exclude-path to the source root for a directory source", func() {
+			var args []string
+			runner.SideEffect = func(cmd string, a ...string) ([]byte, error) {
+				if cmd == cnst.Rsync {
+					args = a
+				}
+				return []byte{}, nil
+			}
+			_, err := e.DumpSource("/dest", sdkImages.NewDirSrc("/source"), "var/lib/foo", "/etc/a.conf", "etc/*/")
+			Expect(err).ShouldNot(HaveOccurred())
+			Expect(args).To(ContainElements("--exclude=/var/lib/foo", "--exclude=/etc/a.conf", "--exclude=/etc/*"))
+			Expect(args).ToNot(ContainElement("--exclude=var/lib/foo"))
 		})
 
 		It("Refuses an archive that holds no image, and leaves the target alone", Label("docker"), func() {
@@ -1348,6 +1696,28 @@ var _ = Describe("Elemental", Label("elemental"), func() {
 			Expect(int(stat.Mode().Perm())).To(Equal(cnst.ConfigPerm))
 
 		})
+		It("names the last cloud config so it sorts last with ten or more entries", func() {
+			var cloudInit []string
+			for i := 0; i < 11; i++ {
+				path := fmt.Sprintf("/config%d.yaml", i)
+				Expect(fs.WriteFile(path, []byte(fmt.Sprintf("entry %d", i)), cnst.FilePerm)).To(Succeed())
+				cloudInit = append(cloudInit, path)
+			}
+			Expect(fsutils.MkdirAll(fs, cnst.OEMDir, cnst.DirPerm)).To(Succeed())
+
+			Expect(e.CopyCloudConfig(cloudInit)).To(Succeed())
+
+			entries, err := fs.ReadDir(cnst.OEMDir)
+			Expect(err).ToNot(HaveOccurred())
+			var inLexicalOrder, inListOrder []string
+			for i, entry := range entries {
+				content, err := fs.ReadFile(filepath.Join(cnst.OEMDir, entry.Name()))
+				Expect(err).ToNot(HaveOccurred())
+				inLexicalOrder = append(inLexicalOrder, string(content))
+				inListOrder = append(inListOrder, fmt.Sprintf("entry %d", i))
+			}
+			Expect(inLexicalOrder).To(Equal(inListOrder))
+		})
 		It("Doesnt do anything if the config file is not set", func() {
 			err := e.CopyCloudConfig([]string{})
 			Expect(err).To(BeNil())
@@ -1484,6 +1854,50 @@ func saveRootfsImage(dir, format string) string {
 	return archivePath
 }
 
+// saveTreeImage writes an OCI layout archive of a one layer image holding
+// paths, owned by the current user. A path ending in "/" is a directory,
+// anything else a file.
+func saveTreeImage(dir string, paths ...string) string {
+	GinkgoHelper()
+
+	layerPath := filepath.Join(dir, "tree.tar")
+	layerFile, err := os.Create(layerPath)
+	Expect(err).ToNot(HaveOccurred())
+	writer := tar.NewWriter(layerFile)
+	for _, p := range paths {
+		hdr := &tar.Header{Name: p, Uid: os.Getuid(), Gid: os.Getgid()}
+		var body []byte
+		if strings.HasSuffix(p, "/") {
+			hdr.Typeflag = tar.TypeDir
+			hdr.Mode = 0755
+		} else {
+			body = []byte(p)
+			hdr.Typeflag = tar.TypeReg
+			hdr.Mode = 0644
+			hdr.Size = int64(len(body))
+		}
+		Expect(writer.WriteHeader(hdr)).To(Succeed())
+		_, err = writer.Write(body)
+		Expect(err).ToNot(HaveOccurred())
+	}
+	Expect(writer.Close()).To(Succeed())
+	Expect(layerFile.Close()).To(Succeed())
+
+	layer, err := tarball.LayerFromFile(layerPath)
+	Expect(err).ToNot(HaveOccurred())
+	img, err := mutate.AppendLayers(empty.Image, layer)
+	Expect(err).ToNot(HaveOccurred())
+
+	layoutDir := filepath.Join(dir, "tree-layout")
+	path, err := layout.Write(layoutDir, empty.Index)
+	Expect(err).ToNot(HaveOccurred())
+	Expect(path.AppendImage(img)).To(Succeed())
+	archivePath := filepath.Join(dir, "tree.tar.oci")
+	Expect(exec.Command("tar", "-cf", archivePath, "-C", layoutDir, ".").Run()).To(Succeed())
+
+	return archivePath
+}
+
 // rootfsImage builds a one layer image whose /etc/os-release holds osRelease,
 // so a spec can tell two images of the same shape apart by what lands in the
 // target.
@@ -1509,6 +1923,23 @@ func rootfsImage(dir, layerName, osRelease string) ggcrv1.Image {
 	layer, err := tarball.LayerFromFile(layerPath)
 	Expect(err).ToNot(HaveOccurred())
 	img, err := mutate.AppendLayers(empty.Image, layer)
+	Expect(err).ToNot(HaveOccurred())
+
+	return img
+}
+
+// rootfsImageFor is rootfsImage with the OS and architecture recorded in the
+// image config, as a build for that platform would.
+func rootfsImageFor(dir, osName, arch string) ggcrv1.Image {
+	GinkgoHelper()
+
+	img := rootfsImage(dir, "layer.tar", "NAME=\"Kairos\"\n")
+	cfg, err := img.ConfigFile()
+	Expect(err).ToNot(HaveOccurred())
+	cfg = cfg.DeepCopy()
+	cfg.OS = osName
+	cfg.Architecture = arch
+	img, err = mutate.ConfigFile(img, cfg)
 	Expect(err).ToNot(HaveOccurred())
 
 	return img
