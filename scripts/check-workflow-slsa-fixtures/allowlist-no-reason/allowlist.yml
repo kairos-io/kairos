@@ -1,0 +1,3 @@
+- workflow: wf.yaml
+  job: login
+  reason: ""

@@ -95,10 +95,6 @@ repository:
       social: https://github.com/mauromorales
       affiliation: Spectro Cloud
       primary: false
-    - name: Rishi Anand
-      social: https://github.com/rishi-anand
-      affiliation: Spectro Cloud
-      primary: false
     - name: William Rizzo
       social: https://github.com/wrkode
       affiliation: Mirantis
