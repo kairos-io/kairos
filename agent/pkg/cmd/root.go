@@ -28,7 +28,6 @@ import (
 	"github.com/kairos-io/kairos/v4/sdk/bundles"
 	events "github.com/kairos-io/kairos/v4/sdk/bus"
 	"github.com/kairos-io/kairos/v4/sdk/collector"
-	"github.com/kairos-io/kairos/v4/sdk/diffupgrade"
 	"github.com/kairos-io/kairos/v4/sdk/kcrypt"
 	"github.com/kairos-io/kairos/v4/sdk/machine"
 	"github.com/kairos-io/kairos/v4/sdk/schema"
@@ -1128,37 +1127,43 @@ func newPullImageCmd() *cobra.Command {
 	return cmd
 }
 
-func newDiffGenerateCmd() *cobra.Command {
-	var tag string
+func newGenerateDiffCmd() *cobra.Command {
+	var output, push, platform, workDir string
 
 	cmd := &cobra.Command{
-		Use:   "diff-generate [--tag REF] BASE TARGET OUTPUT",
+		Use:   "generate-diff [--output FILE] [--push REF] BASE TARGET",
 		Short: "Experimental: generate the diff a diff upgrade applies",
 		Long: `
-Generate the diff that turns the root filesystem in BASE into the one in TARGET, and write it to OUTPUT as an image archive.
+Generate the diff that turns the BASE release into the TARGET release, for "upgrade --diff".
 
-BASE and TARGET are directories, for example two images unpacked with pull-image. Run it as root, so ownership and extended attributes are read in full.
+BASE and TARGET are each an image reference (pulled from a registry, or from the local daemon), an image archive as docker save writes, a root filesystem tarball (.tar, .tar.gz or .tar.zst), or a directory. Prefix with oci:, ocifile: or dir: to force the kind. Run it as root, so ownership and extended attributes are kept.
 
-The archive can be applied directly with "upgrade --diff-source ocifile:OUTPUT", or pushed to a registry next to the full image, at its tag with ".diff" appended, where "upgrade --diff" finds it.
+Both releases are unpacked under --work-dir, which needs room for two root filesystems.
+
+Pass --push to push the diff to a registry, at the tag of the target with ".diff" appended, where "upgrade --diff" finds it. Otherwise it is written to --output as an image archive, which "upgrade --diff-source ocifile:FILE" applies directly.
+
+$ kairos-agent generate-diff --push quay.io/kairos/hadron:v1.2.0.diff quay.io/kairos/hadron:v1.1.0 quay.io/kairos/hadron:v1.2.0
 `,
 		PreRunE: func(cmd *cobra.Command, args []string) error {
-			if len(args) != 3 {
-				return usageError(cmd, "BASE, TARGET and OUTPUT are required")
+			if len(args) != 2 {
+				return usageError(cmd, "BASE and TARGET are required")
 			}
 			return nil
 		},
 		RunE: func(_ *cobra.Command, args []string) error {
-			base, target, output := args[0], args[1], args[2]
-			m, err := diffupgrade.GenerateImage(base, target, output, tag)
-			if err != nil {
-				return err
+			if output == "" && push == "" {
+				output = "diff.tar"
 			}
-			fmt.Printf("Diff written to %s\n  Base: %s\n  Deleted paths: %d\n", output, m.Base, len(m.Deleted))
-			return nil
+			cfg := agentConfig.NewConfig(agentConfig.WithPlatform(platform))
+			return agent.GenerateDiff(cfg, args[0], args[1], output, push, workDir)
 		},
 	}
 
-	cmd.Flags().StringVar(&tag, "tag", "kairos/diff:latest", "Image reference recorded in the archive")
+	flags := cmd.Flags()
+	flags.StringVar(&output, "output", "", "Write the diff to this image archive. Defaults to diff.tar when --push is not set")
+	flags.StringVar(&push, "push", "", "Push the diff to this image reference")
+	flags.StringVar(&platform, "platform", fmt.Sprintf("%s/%s", runtime.GOOS, runtime.GOARCH), "Platform to pull image references for")
+	flags.StringVar(&workDir, "work-dir", os.TempDir(), "Directory to unpack both releases in")
 	return cmd
 }
 
@@ -2070,7 +2075,7 @@ The kairos agent is a component to abstract away node ops, providing a common fe
 		newPrintSchemaCmd(),
 		newRunStageCmd(&global),
 		newPullImageCmd(),
-		newDiffGenerateCmd(),
+		newGenerateDiffCmd(),
 		newVersionCmd(),
 		newVersioneerCmd(),
 		newBootentryCmd(),
