@@ -1,0 +1,40 @@
+name: fixture
+on: push
+jobs:
+  sign-with-cosign:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - run: cosign sign example/image@sha256:0
+  attest:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: file
+  attest-generic:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/attest@v4
+  caller:
+    permissions:
+      id-token: write
+    uses: ./.github/workflows/callee.yaml
+  no-token:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - run: make build
+  token-with-reason:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - run: login-to-cloud

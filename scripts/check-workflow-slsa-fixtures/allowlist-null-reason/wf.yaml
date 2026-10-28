@@ -1,0 +1,9 @@
+name: fixture
+on: push
+jobs:
+  login:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - run: login-to-cloud
