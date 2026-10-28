@@ -28,6 +28,7 @@ import (
 	"github.com/kairos-io/kairos/v4/sdk/bundles"
 	events "github.com/kairos-io/kairos/v4/sdk/bus"
 	"github.com/kairos-io/kairos/v4/sdk/collector"
+	"github.com/kairos-io/kairos/v4/sdk/diffupgrade"
 	"github.com/kairos-io/kairos/v4/sdk/kcrypt"
 	"github.com/kairos-io/kairos/v4/sdk/machine"
 	"github.com/kairos-io/kairos/v4/sdk/schema"
@@ -251,7 +252,8 @@ func newUpgradeCmd(global *globalFlags) *cobra.Command {
 		image, source, bootEntry string
 		p2pFlagsSet              func()
 		recovery, insecure       bool
-		dryRun                   bool
+		dryRun, diff             bool
+		diffSource               string
 		excludePaths             []string
 	)
 
@@ -267,6 +269,10 @@ as a value for the --source flag. Flags go before it: anything after the positio
 You can also specify the upgrade image by setting "upgrade.system.uri" for the active image or "upgrade.recovery-system.uri" for the recovery image, in the cloud config.
 
 To pull from a registry served over plain HTTP or presenting an untrusted/self-signed TLS certificate, pass the --allow-insecure-registries flag (or set "upgrade.allow-insecure-registries: true" in the cloud config).
+
+To fetch only what changed since the running release, pass the --diff flag (or set "upgrade.diff: true" in the cloud config). This is experimental. The diff is looked for at the tag of the source image with ".diff" appended, or wherever --diff-source (or "upgrade.diff-source") points. It is applied onto a copy of the booted image, and when there is no diff, it was made for another release, or it does not apply, the full image is used instead. Diff upgrades are not supported for the recovery system or on Trusted Boot.
+
+To fetch only what changed since the running release, pass the --diff flag (or set "upgrade.diff: true" in the cloud config). This is experimental. The diff is looked for at the tag of the source image with ".diff" appended, or wherever --diff-source (or "upgrade.diff-source") points. It is applied onto a copy of the booted image, and when there is no diff, it was made for another release, or it does not apply, the full image is used instead. Diff upgrades are not supported for the recovery system or on Trusted Boot.
 
 To check what an upgrade would do before running it, pass the --dry-run flag. It resolves the source (including the cloud config), the image size and where the transition image would be written, checks that the image manifest can be fetched from the registry, prints a summary and exits without changing the system.
 
@@ -312,7 +318,7 @@ See https://kairos.io/docs/upgrade/manual/ for documentation.
 			}
 
 			return agent.Upgrade(upgradeSource, global.strictValidation, constants.GetUserConfigDirs(),
-				upgradeEntry, insecure, dryRun, excludePaths...,
+				upgradeEntry, insecure, dryRun, diff, diffSource, excludePaths...,
 			)
 		},
 	}
@@ -325,6 +331,8 @@ See https://kairos.io/docs/upgrade/manual/ for documentation.
 	flags.StringSliceVar(&excludePaths, "exclude-path", nil, "Path in the new image to leave out of the upgrade, from the image root, e.g. /var/lib/foo or etc/*.conf. A leading / is optional, an excluded directory drops its contents, and * and ? are globs that do not cross /. Can be specified multiple times.")
 	addAllowInsecureRegistriesFlag(flags, &insecure)
 	flags.BoolVar(&dryRun, "dry-run", false, "Resolve the upgrade and print a summary of what would be done, without changing the system")
+	flags.BoolVar(&diff, "diff", false, "Experimental. Apply only the changes from the running release, fetched from the source tag with .diff appended. Falls back to the full image")
+	flags.StringVar(&diffSource, "diff-source", "", "Experimental. The diff to apply, as an image source (oci:, ocifile:, dir:). Implies --diff")
 	var p2pFlags agent.ExtraConfigP2PSource
 	flags.BoolVar(&p2pFlags.Experimental, "experimental-p2p", false, "EXPERIMENTAL: opt in to the p2p:// source (or set p2p-source.experimental in the cloud config)")
 	flags.StringVar(&p2pFlags.Bind, "p2p-bind", "", "EXPERIMENTAL: local IP to bind the p2p client to")
@@ -1117,6 +1125,40 @@ func newPullImageCmd() *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&platform, "platform", fmt.Sprintf("%s/%s", runtime.GOOS, runtime.GOARCH), "Platform/arch to pull image from")
+	return cmd
+}
+
+func newDiffGenerateCmd() *cobra.Command {
+	var tag string
+
+	cmd := &cobra.Command{
+		Use:   "diff-generate [--tag REF] BASE TARGET OUTPUT",
+		Short: "Experimental: generate the diff a diff upgrade applies",
+		Long: `
+Generate the diff that turns the root filesystem in BASE into the one in TARGET, and write it to OUTPUT as an image archive.
+
+BASE and TARGET are directories, for example two images unpacked with pull-image. Run it as root, so ownership and extended attributes are read in full.
+
+The archive can be applied directly with "upgrade --diff-source ocifile:OUTPUT", or pushed to a registry next to the full image, at its tag with ".diff" appended, where "upgrade --diff" finds it.
+`,
+		PreRunE: func(cmd *cobra.Command, args []string) error {
+			if len(args) != 3 {
+				return usageError(cmd, "BASE, TARGET and OUTPUT are required")
+			}
+			return nil
+		},
+		RunE: func(_ *cobra.Command, args []string) error {
+			base, target, output := args[0], args[1], args[2]
+			m, err := diffupgrade.GenerateImage(base, target, output, tag)
+			if err != nil {
+				return err
+			}
+			fmt.Printf("Diff written to %s\n  Base: %s\n  Deleted paths: %d\n", output, m.Base, len(m.Deleted))
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVar(&tag, "tag", "kairos/diff:latest", "Image reference recorded in the archive")
 	return cmd
 }
 
@@ -2028,6 +2070,7 @@ The kairos agent is a component to abstract away node ops, providing a common fe
 		newPrintSchemaCmd(),
 		newRunStageCmd(&global),
 		newPullImageCmd(),
+		newDiffGenerateCmd(),
 		newVersionCmd(),
 		newVersioneerCmd(),
 		newBootentryCmd(),
