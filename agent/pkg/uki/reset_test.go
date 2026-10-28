@@ -131,7 +131,7 @@ var _ = Describe("Uki reset action", func() {
 
 	AfterEach(func() {
 		if CurrentSpecReport().Failed() {
-			GinkgoWriter.Printf(memLog.String())
+			GinkgoWriter.Print(memLog.String())
 		}
 		ghwTest.Clean()
 		cleanup()

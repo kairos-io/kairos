@@ -17,7 +17,9 @@ limitations under the License.
 package action
 
 import (
+	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"time"
@@ -94,10 +96,27 @@ func (i InstallAction) Run() (err error) {
 		if err != nil {
 			return err
 		}
-		cleanup.Push(func() error { return i.cfg.Fs.RemoveAll(tmpDir) })
+		cleanup.Push(func() error {
+			// Remove the temp dir even when an unmount fails, so a busy mount
+			// does not also leave the downloaded ISO behind.
+			return errors.Join(e.UnmountIso(tmpDir), i.cfg.Fs.RemoveAll(tmpDir))
+		})
 		err = e.UpdateSourcesFormDownloadedISO(tmpDir, &i.spec.Active, &i.spec.Recovery)
 		if err != nil {
 			return err
+		}
+		// The image and partition sizes were calculated from the sources
+		// the ISO just replaced, so size them again before partitioning.
+		if err = config.ResizeInstallSpecForSource(i.cfg, i.spec); err != nil {
+			return fmt.Errorf("sizing the images from the downloaded ISO: %w", err)
+		}
+		// The new sizes can push the partitions past the end of the disk.
+		// Refuse before the disk is touched, a formatting install is about
+		// to wipe it.
+		if !i.spec.NoFormat {
+			if err = i.spec.CheckDiskPlan(); err != nil {
+				return fmt.Errorf("the disk plan after sizing from the downloaded ISO: %w", err)
+			}
 		}
 	}
 
@@ -140,6 +159,14 @@ func (i InstallAction) Run() (err error) {
 	cleanup.Push(func() error {
 		return e.UnmountPartitions(i.spec.Partitions.PartitionsByMountPoint(true))
 	})
+
+	// An install without formatting takes the partitions as they are, so
+	// check the images fit them before anything is written.
+	if i.spec.NoFormat {
+		if err = checkPartitionsFitImages(i.cfg, i.spec); err != nil {
+			return err
+		}
+	}
 
 	// Before install hook happens after partitioning but before the image OS is applied
 	progress.EmitStep(agentrun.StepBeforeInstall)
@@ -188,6 +215,9 @@ func (i InstallAction) Run() (err error) {
 	if err != nil {
 		return err
 	}
+	if i.spec.Firmware == sdkConstants.EFI {
+		i.writeEFIBootEntry()
+	}
 
 	// Relabel SELinux
 	binds := map[string]string{}
@@ -224,12 +254,14 @@ func (i InstallAction) Run() (err error) {
 	if err != nil {
 		return err
 	}
+	recordImageSum(i.cfg, i.spec.Active.File)
 	// Install Recovery
 	progress.EmitStep(agentrun.StepRecovery)
 	_, err = e.DeployImage(&i.spec.Recovery, false)
 	if err != nil {
 		return err
 	}
+	recordImageSum(i.cfg, i.spec.Recovery.File)
 	// Install Passive
 	progress.EmitStep(agentrun.StepPassive)
 	_, err = e.DeployImage(&i.spec.Passive, false)
@@ -238,6 +270,8 @@ func (i InstallAction) Run() (err error) {
 	}
 	// passive.img is created after SelinuxRelabel runs, so label it here
 	e.LabelStateImage(i.spec.Passive.File)
+	recordImageSum(i.cfg, i.spec.Passive.File)
+	recordChecksumPolicy(i.cfg, i.spec.Active.File, i.spec.Recovery.File)
 
 	err = hook.Run(*i.cfg, i.spec, hook.PostInstall...)
 	if err != nil {
@@ -278,4 +312,46 @@ func (i InstallAction) Run() (err error) {
 	}
 	progress.EmitStep(agentrun.StepDone)
 	return nil
+}
+
+// writeEFIBootEntry gives the installed disk a UEFI boot entry, first in
+// BootOrder (see WriteEFIBootEntry). The GRUB install alone leaves the disk
+// bootable only through the removable-media path, which a firmware with
+// other entries in its boot list may never try. A failure only warns: that
+// path still works on every firmware that tries it.
+func (i *InstallAction) writeEFIBootEntry() {
+	efi := i.spec.Partitions.EFI
+	if efi == nil || efi.Path == "" {
+		i.cfg.Logger.Warnf("Not writing a UEFI boot entry: the EFI partition has no device path")
+		return
+	}
+	loader := RemovableMediaLoader(cnst.GetFallBackEfi(i.cfg.Arch))
+	name := efiBootEntryName(i.cfg, i.spec.Active.MountPoint, i.spec.GrubDefEntry)
+	var out strings.Builder
+	if err := WriteEFIBootEntry(efiBootEntryPaths(), efi.Path, loader, name, &out); err != nil {
+		i.cfg.Logger.Warnf("Could not write a UEFI boot entry, the firmware can still boot %s: %s", loader, err)
+		return
+	}
+	i.cfg.Logger.Infof("UEFI boot entry: %s", strings.TrimSpace(out.String()))
+}
+
+// efiBootEntryPaths is a variable so a test can keep the install action away
+// from the machine's own firmware variables.
+var efiBootEntryPaths = DefaultEFIBootEntryPaths
+
+// efiBootEntryName is the name the firmware's boot menu shows: the GRUB menu
+// name (install.grub-entry-name, else GRUB_ENTRY_NAME from the image's
+// kairos-release or os-release, as SetDefaultGrubEntry reads it), else
+// constants.GrubDefEntry.
+func efiBootEntryName(cfg *sdkConfig.Config, imgMountPoint, configured string) string {
+	if configured != "" {
+		return configured
+	}
+	for _, f := range []string{"kairos-release", "os-release"} {
+		env, err := utils.LoadEnvFile(cfg.Fs, filepath.Join(imgMountPoint, "etc", f))
+		if err == nil && env["GRUB_ENTRY_NAME"] != "" {
+			return env["GRUB_ENTRY_NAME"]
+		}
+	}
+	return cnst.GrubDefEntry
 }

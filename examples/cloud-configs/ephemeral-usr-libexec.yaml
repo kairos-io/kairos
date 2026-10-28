@@ -50,7 +50,19 @@
 # appends it to RW_PATHS in the rootfs.after stage on every boot.
 #
 # On an ALREADY INSTALLED node, install.* is not re-read. Drop the equivalent
-# directly into /oem instead and reboot:
+# directly into /oem instead and reboot.
+#
+# That file may already exist: a node installed with install.bind_mounts or
+# install.ephemeral_mounts has it, and the command below would replace it,
+# dropping the node's persistent bind mounts at the next reboot. Check first:
+#
+#   ls /oem/10_user_custom_mounts.yaml
+#
+# If it exists, do not run the command below. Edit the file instead: keep
+# CUSTOM_BIND_MOUNTS as it is and add /usr/libexec to CUSTOM_EPHEMERAL_MOUNTS,
+# a space-separated list.
+#
+# If it does not exist, create it:
 #
 #   cat <<'EOF' | sudo tee /oem/10_user_custom_mounts.yaml
 #   name: "user_custom_mounts"

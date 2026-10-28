@@ -1,0 +1,79 @@
+# Keeps the bundled edgevpn release current. kairos-init/EDGEVPN_VERSION and
+# kairos-init/EDGEVPN_SHA256SUMS change together, so that
+# scripts/prepare-kairos-init-binaries.sh never sees a version without the
+# checksums of its tarballs. Renovate ignores EDGEVPN_VERSION (see
+# renovate.json) so that it does not open a competing pull request that bumps
+# only the version.
+name: "deps: bump edgevpn"
+
+sources:
+  version:
+    name: Latest edgevpn release
+    kind: githubrelease
+    spec:
+      owner: mudler
+      repository: edgevpn
+      token: '{{ requiredEnv "UPDATECLI_GITHUB_TOKEN" }}'
+      versionfilter:
+        kind: semver
+
+  # One source per tarball the script downloads: a source's output is pasted
+  # into the target's content as text, so each stays a single line. The asset
+  # names in the edgevpn checksums file are the ones the script looks up.
+  checksum-arm64:
+    name: sha256 of the edgevpn arm64 tarball
+    kind: shell
+    dependson:
+      - version
+    spec:
+      command: >-
+        curl -fsSL
+        "https://github.com/mudler/edgevpn/releases/download/{{ source "version" }}/edgevpn-{{ source "version" }}-checksums.txt"
+        | grep -E ' edgevpn-{{ source "version" }}-Linux-arm64\.tar\.gz$'
+
+  checksum-riscv64:
+    name: sha256 of the edgevpn riscv64 tarball
+    kind: shell
+    dependson:
+      - version
+    spec:
+      command: >-
+        curl -fsSL
+        "https://github.com/mudler/edgevpn/releases/download/{{ source "version" }}/edgevpn-{{ source "version" }}-checksums.txt"
+        | grep -E ' edgevpn-{{ source "version" }}-Linux-riscv64\.tar\.gz$'
+
+  checksum-x86_64:
+    name: sha256 of the edgevpn x86_64 tarball
+    kind: shell
+    dependson:
+      - version
+    spec:
+      command: >-
+        curl -fsSL
+        "https://github.com/mudler/edgevpn/releases/download/{{ source "version" }}/edgevpn-{{ source "version" }}-checksums.txt"
+        | grep -E ' edgevpn-{{ source "version" }}-Linux-x86_64\.tar\.gz$'
+
+targets:
+  version:
+    name: kairos-init/EDGEVPN_VERSION
+    kind: file
+    sourceid: version
+    spec:
+      file: kairos-init/EDGEVPN_VERSION
+      content: |
+        {{ source "version" }}
+
+  checksums:
+    name: kairos-init/EDGEVPN_SHA256SUMS
+    kind: file
+    sourceid: version
+    dependson:
+      - source#checksum-arm64
+      - source#checksum-riscv64
+      - source#checksum-x86_64
+    spec:
+      file: kairos-init/EDGEVPN_SHA256SUMS
+      content: |
+        {{ source "checksum-arm64" }}
+        {{ source "checksum-riscv64" }}
+        {{ source "checksum-x86_64" }}

@@ -110,6 +110,39 @@ var _ = Describe("CopyLogs", func() {
 			"CopyLogs must not hand the ambiguous by-label path to mount(2)")
 	})
 
+	It("creates the cloud-config directory on the persistent partition", func() {
+		// The initramfs stage reads /usr/local/cloud-config on the first boot,
+		// before anything after the pivot creates it. Install and reset both
+		// end here with persistent mounted after the format and the
+		// encryption, so the directory has to be made now.
+		Expect(run(
+			&sdkPartitions.Partition{
+				Name:            "vda5",
+				PartitionLabel:  "persistent",
+				FilesystemLabel: cnst.PersistentLabel,
+				FS:              "crypto_LUKS",
+			},
+		)).Should(Succeed())
+
+		info, err := fs.Stat(cnst.PersistentDir + "/cloud-config")
+		Expect(err).ToNot(HaveOccurred(), "got: %s", memLog.String())
+		Expect(info.IsDir()).To(BeTrue())
+	})
+
+	It("does not create the cloud-config directory when persistent is not mounted", func() {
+		Expect(run(
+			&sdkPartitions.Partition{
+				Name:            "vda1",
+				Path:            "/dev/vda1",
+				FilesystemLabel: cnst.OEMLabel,
+				FS:              "ext4",
+			},
+		)).Should(Succeed())
+
+		_, err := fs.Stat(cnst.PersistentDir + "/cloud-config")
+		Expect(err).To(HaveOccurred())
+	})
+
 	It("warns and stays best-effort when the label resolves to nothing", func() {
 		// No COS_PERSISTENT anywhere. The hook is best effort: losing the
 		// install logs must not take the install down with it.
