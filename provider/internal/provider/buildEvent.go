@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"time"
 
 	httpimpl "github.com/kairos-io/kairos/v4/agent/pkg/implementations/http"
 	"github.com/kairos-io/kairos/v4/provider/internal/services"
@@ -46,6 +47,38 @@ const (
 	// same path.
 	k0sBinaryDest = "/usr/bin/k0s"
 )
+
+// k3sInstallerAttempts and k3sInstallerRetryDelay bound how often a failed
+// run of the k3s install script is repeated. The script downloads the k3s
+// binary and its checksum from GitHub releases, and a single dropped
+// download there fails the whole image build. They are variables so the
+// tests can run without waiting.
+var (
+	k3sInstallerAttempts   = 3
+	k3sInstallerRetryDelay = 10 * time.Second
+)
+
+// runK3sInstaller runs the k3s install script with the given arguments and
+// environment, and runs it again when it fails, up to k3sInstallerAttempts
+// times. The script is idempotent: a run that already downloaded the binary
+// skips that step on the next one. It returns the output of the last run.
+func runK3sInstaller(l loggerpkg.KairosLogger, installerFile string, env []string, args ...string) ([]byte, error) {
+	var out []byte
+	var err error
+	for attempt := 1; attempt <= k3sInstallerAttempts; attempt++ {
+		cmd := exec.Command("sh", append([]string{installerFile}, args...)...)
+		cmd.Env = env
+		out, err = cmd.CombinedOutput()
+		if err == nil {
+			return out, nil
+		}
+		if attempt < k3sInstallerAttempts {
+			l.Logger.Warn().Err(err).Msgf("k3s installer script failed (attempt %d of %d), retrying in %s: %s", attempt, k3sInstallerAttempts, k3sInstallerRetryDelay, string(out))
+			time.Sleep(k3sInstallerRetryDelay)
+		}
+	}
+	return out, err
+}
 
 // downloadK3sInstaller fetches the k3s install script from scriptURL and
 // verifies it against the sha256 digest published at sumsURL before writing
@@ -252,9 +285,7 @@ func BuildEvent(e *pluggable.Event) pluggable.EventResponse {
 		}
 
 		l.Logger.Info().Msg("Running k3s installer script")
-		cmd := exec.Command("sh", installerFile)
-		cmd.Env = env
-		out, err = cmd.CombinedOutput()
+		out, err = runK3sInstaller(l, installerFile, env)
 		if err != nil {
 			l.Logger.Error().Err(err).Msgf("Failed to run k3s installer script: %s", string(out))
 			returnData.Error = fmt.Sprintf("Failed to run k3s installer script: %s", string(out))
@@ -263,9 +294,7 @@ func BuildEvent(e *pluggable.Event) pluggable.EventResponse {
 		}
 
 		// Now agent
-		agentCmd := exec.Command("sh", installerFile, "agent")
-		agentCmd.Env = env
-		out2, err := agentCmd.CombinedOutput()
+		out2, err := runK3sInstaller(l, installerFile, env, "agent")
 		if err != nil {
 			l.Logger.Error().Err(err).Msgf("Failed to run k3s agent installer script: %s", string(out2))
 			returnData.Error = fmt.Sprintf("Failed to run k3s agent installer script: %s", string(out2))

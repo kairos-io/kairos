@@ -12,10 +12,19 @@ name: UKI qemu test
 # generic, upgrade image required) and test_boot_assessment
 # (variant=core, test=boot-assessment, no upgrade image). One
 # reusable, both cells, driven off inputs.
+#
+# The standard-fallback cell rebuilds the UKI ISO with the standard
+# (non Trusted Boot) ISO of the same run inside it (build-uki
+# --standard-iso), and boots it with Secure Boot off and no TPM. It
+# asserts that the machine falls back to the standard installer.
 
 on:
   workflow_call:
     inputs:
+      auroraboot_artifact:
+        description: 'Prefix of the workflow artifacts that hold AuroraBoot as a docker archive, used to build the upgrade image'
+        type: string
+        required: true
       base_image:
         description: 'Base OCI image the trusted-boot Kairos flavor was built on top of (e.g. ghcr.io/kairos-io/hadron-trusted:v0.6.3)'
         type: string
@@ -37,9 +46,20 @@ on:
         required: true
 
       test:
-        description: 'ginkgo label filter: install-upgrade or boot-assessment'
+        description: 'ginkgo label filter: install-upgrade, boot-assessment or standard-fallback'
         type: string
         required: true
+
+      standard_base_image:
+        description: |
+          Base image of the standard (non Trusted Boot) ISO built in the
+          same run, for example ghcr.io/kairos-io/hadron:v0.6.3. The
+          standard-fallback cell downloads the ISO of that base, for the
+          same variant, arch and model, and puts it in the UKI ISO it
+          builds. The other cells ignore it.
+        type: string
+        required: false
+        default: ''
 
       kubernetes_distro:
         description: |
@@ -176,7 +196,11 @@ jobs:
         # actually tagged: `git describe --tags --dirty --always` plus the
         # v0.0.0- prefix when git describe returns a bare SHA.
         run: |
-          VERSION=$(git describe --tags --dirty --always)
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && -n "${GITHUB_REF_NAME}" ]]; then
+            VERSION="${GITHUB_REF_NAME}"
+          else
+            VERSION=$(git describe --tags --dirty --always)
+          fi
           if [[ "$VERSION" =~ ^[a-f0-9]+$ ]]; then
             VERSION="v0.0.0-$VERSION"
           fi
@@ -214,8 +238,10 @@ jobs:
         # upgrade image" below). boot-assessment never pushes anywhere;
         # it downloads the UKI ISO artifact from GitHub Actions
         # storage and pulls no container images.
-        if: inputs.test == 'install-upgrade'
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6  # v4
+        # standard-fallback pulls the fresh trusted-boot OS image to
+        # rebuild the UKI ISO from it.
+        if: inputs.test == 'install-upgrade' || inputs.test == 'standard-fallback'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -261,16 +287,22 @@ jobs:
           echo "IMAGE_NAME=${PREFIX}:${FLAVOR}-${FLAVOR_RELEASE}-${VARIANT}-${ARCH}-${MODEL}${K8S}-${VERSION}-uki" >> "$GITHUB_ENV"
 
       - name: Download UKI ISO artifact
+        # standard-fallback builds its own UKI ISO below. The ISO goes to
+        # the runner's temporary directory, not the checkout, so that it
+        # cannot overwrite anything that later steps run (CodeQL
+        # actions/artifact-poisoning). Run tests moves it into build/.
+        if: inputs.test != 'standard-fallback'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           name: kairos-${{ steps.split.outputs.flavor }}-${{ steps.split.outputs.flavor_release }}-${{ inputs.variant }}-${{ inputs.arch }}-${{ inputs.model }}-uki.iso.zip
+          path: ${{ runner.temp }}/uki-iso-download
 
       # The keys artifact is kept for one day, so re-running this job later
       # needs a re-run of the build that produced the ISO. It goes to the
       # runner's temporary directory so that it cannot overwrite anything
       # in the checkout that later steps run.
       - name: Download test keys
-        if: inputs.test == 'install-upgrade'
+        if: inputs.test == 'install-upgrade' || inputs.test == 'standard-fallback'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           name: kairos-${{ steps.split.outputs.flavor }}-${{ steps.split.outputs.flavor_release }}-${{ inputs.variant }}-${{ inputs.arch }}-${{ inputs.model }}-uki.test-keys
@@ -281,6 +313,17 @@ jobs:
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
         with:
           driver-opts: network=host
+
+      - name: Download the AuroraBoot image
+        if: inputs.test == 'install-upgrade' || inputs.test == 'standard-fallback'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: ${{ inputs.auroraboot_artifact }}-${{ inputs.arch }}
+          path: ${{ runner.temp }}/auroraboot-image
+
+      - name: Load the AuroraBoot image
+        if: inputs.test == 'install-upgrade' || inputs.test == 'standard-fallback'
+        run: docker load -i "$RUNNER_TEMP/auroraboot-image/auroraboot-image.tar"
 
       - name: Build & push UKI upgrade image
         # Only the install-upgrade spec needs an upgrade target: it installs
@@ -304,7 +347,7 @@ jobs:
             -v /var/run/docker.sock:/var/run/docker.sock \
             -v "$PWD/build":/result \
             -v "$RUNNER_TEMP/test-keys":/keys \
-            quay.io/kairos/auroraboot:v0.28.0 --debug build-uki \
+            auroraboot:ci --debug build-uki \
               --output-dir /result --output-type container \
               --public-keys /keys \
               --tpm-pcr-private-key /keys/tpm2-pcr-private.pem \
@@ -322,8 +365,73 @@ jobs:
           docker push "$temp_image"
           echo "$temp_image" > build/upgrade_image_name
 
+      - name: Split standard base image
+        id: split_standard
+        if: inputs.test == 'standard-fallback'
+        env:
+          BASE_IMAGE_FULL: ${{ inputs.standard_base_image }}
+        run: |
+          if [ -z "$BASE_IMAGE_FULL" ]; then
+            echo "::error::the standard-fallback cell needs standard_base_image"
+            exit 1
+          fi
+          BASE_IMAGE="${BASE_IMAGE_FULL%%:*}"
+          BASE_TAG="${BASE_IMAGE_FULL#*:}"
+          [ "$BASE_TAG" = "$BASE_IMAGE_FULL" ] && BASE_TAG=latest
+          # Same rule as the "Split base image" step above.
+          if [[ "$BASE_IMAGE" == *"/"* ]]; then
+            SLASH_COUNT=$(echo "$BASE_IMAGE" | tr -cd '/' | wc -c)
+            if [[ $SLASH_COUNT -eq 1 ]]; then
+              FLAVOR="${BASE_IMAGE%%/*}"
+              FLAVOR_RELEASE="${BASE_IMAGE#*/}-$BASE_TAG"
+            else
+              FLAVOR=$(echo "$BASE_IMAGE" | awk -F'/' '{print $NF}')
+              FLAVOR_RELEASE="$BASE_TAG"
+            fi
+          else
+            FLAVOR="$BASE_IMAGE"
+            FLAVOR_RELEASE="$BASE_TAG"
+          fi
+          echo "flavor=$FLAVOR" >> "$GITHUB_OUTPUT"
+          echo "flavor_release=$FLAVOR_RELEASE" >> "$GITHUB_OUTPUT"
+
+      - name: Download standard ISO artifact
+        if: inputs.test == 'standard-fallback'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: kairos-${{ steps.split_standard.outputs.flavor }}-${{ steps.split_standard.outputs.flavor_release }}-${{ inputs.variant }}-${{ inputs.arch }}-${{ inputs.model }}.iso.zip
+          path: ${{ runner.temp }}/standard-iso
+
+      - name: Build UKI ISO with the standard installer
+        # secure-boot-enroll manual keeps systemd-boot from enrolling the
+        # test keys on its own, which would turn Secure Boot on. The spec
+        # needs it off.
+        if: inputs.test == 'standard-fallback'
+        env:
+          IMAGE_NAME: ${{ env.IMAGE_NAME }}
+        run: |
+          set -euo pipefail
+          standard_iso=$(ls "$RUNNER_TEMP"/standard-iso/*.iso)
+          docker pull "$IMAGE_NAME"
+          mkdir -p "$PWD/build" "$RUNNER_TEMP/uki-iso"
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -v "$RUNNER_TEMP/uki-iso":/result \
+            -v "$RUNNER_TEMP/test-keys":/keys \
+            -v "$standard_iso":/standard.iso:ro \
+            auroraboot:ci --debug build-uki \
+              --output-dir /result --output-type iso \
+              --public-keys /keys \
+              --tpm-pcr-private-key /keys/tpm2-pcr-private.pem \
+              --sb-key /keys/db.key --sb-cert /keys/db.pem \
+              --secure-boot-enroll manual \
+              --standard-iso /standard.iso \
+              "docker:$IMAGE_NAME"
+          # The Run tests step picks the ISO up by this name.
+          mv "$(ls "$RUNNER_TEMP"/uki-iso/*.iso)" "$PWD/build/kairos-standard-fallback-uki.iso"
+
       - name: Remove test keys
-        if: always() && inputs.test == 'install-upgrade'
+        if: always() && (inputs.test == 'install-upgrade' || inputs.test == 'standard-fallback')
         run: rm -rf "$RUNNER_TEMP/test-keys"
 
       - name: Find OVMF firmware
@@ -343,9 +451,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$PWD/build"
-          # ISO from download-artifact lands in $PWD; the ginkgo
+          # ISO from download-artifact lands in $RUNNER_TEMP; the ginkgo
           # tests look for it under $PWD/build/ so move it there.
-          mv "$PWD"/kairos-*-uki.iso "$PWD/build/" 2>/dev/null || true
+          mv "$RUNNER_TEMP"/uki-iso-download/kairos-*-uki.iso "$PWD/build/" 2>/dev/null || true
           ISO=$(ls "$PWD"/build/kairos-*-uki.iso)
           export ISO
           if [ "$TEST_LABEL" = 'install-upgrade' ]; then

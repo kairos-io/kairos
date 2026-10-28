@@ -144,6 +144,20 @@ jobs:
       ref: ${{ github.event.pull_request.head.sha }}
       caller-vetted-ref: true
 
+  # AuroraBoot builds from this commit and builds every ISO below, so a change
+  # in auroraboot/ or sdk/ is exercised by the boot tests of the same run.
+  build-image-auroraboot:
+    needs: authorize
+    uses: ./.github/workflows/_build-image-auroraboot.yaml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      ref: ${{ github.event.pull_request.head.sha }}
+      caller-vetted-ref: true
+      oci_artifact: auroraboot-image
+      arm64: true
+
   # The kairos-init pipe (multi-call kairos -> kairos-init -> image ->
   # iso -> qemu). This is the critical path for the qemu suites below.
   build-kairos:
@@ -239,7 +253,7 @@ jobs:
   # still fails the whole PR, but qemu proceeds in parallel.
 
   build-iso:
-    needs: build-image-kairos-init
+    needs: [build-image-kairos-init, build-image-auroraboot]
     strategy:
       fail-fast: false
       matrix:
@@ -286,11 +300,14 @@ jobs:
       contents: write
       packages: write
       id-token: write
+      attestations: write
+      artifact-metadata: write
       security-events: write
       actions: read
     with:
       name: ${{ matrix.name }}
       kairos_init_image: ghcr.io/kairos-io/kairos/kairos-init:pr-${{ github.event.pull_request.number }}
+      auroraboot_artifact: auroraboot-image
       arch: ${{ matrix.arch }}
       base_image: ${{ matrix.base_image }}
       model: ${{ matrix.model }}
@@ -315,7 +332,7 @@ jobs:
       caller-vetted-ref: true
 
   build-iso-arm:
-    needs: build-image-kairos-init
+    needs: [build-image-kairos-init, build-image-auroraboot]
     strategy:
       fail-fast: false
       matrix:
@@ -358,11 +375,14 @@ jobs:
       contents: write
       packages: write
       id-token: write
+      attestations: write
+      artifact-metadata: write
       security-events: write
       actions: read
     with:
       name: ${{ matrix.name }}
       kairos_init_image: ghcr.io/kairos-io/kairos/kairos-init:pr-${{ github.event.pull_request.number }}
+      auroraboot_artifact: auroraboot-image
       arch: ${{ matrix.arch }}
       base_image: ${{ matrix.base_image }}
       model: ${{ matrix.model }}
@@ -407,6 +427,7 @@ jobs:
           - {test: 'acceptance'}
           - {test: 'install'}
           - {test: 'install-target'}
+          - {test: 'install-iso'}
           - {test: 'insecure-registry'}
           - {test: 'partition-validation'}
           - {test: 'reset'}
@@ -415,6 +436,7 @@ jobs:
           - {test: 'ssh-hardening'}
           - {test: 'sysext'}
           - {test: 'cmdline-config-url'}
+          - {test: 'datasource-network-stage'}
           - {test: 'write-protected'}
           - {test: 'upgrade-latest-with-cli', release-matcher: 'kairos-hadron-*-core-amd64-generic-v*.iso'}
     name: test-core / ${{ matrix.test }}
@@ -643,13 +665,16 @@ jobs:
   # _uki-test.yaml since their shape diverges from the regular
   # reusable-qemu-test.yaml.
   test-uki:
-    needs: build-iso
+    needs: [build-iso, build-image-auroraboot]
     strategy:
       fail-fast: false
       matrix:
         include:
           - {test: 'install-upgrade', variant: 'standard', kubernetes_distro: 'k3s'}
           - {test: 'boot-assessment', variant: 'core', kubernetes_distro: ''}
+          # Builds the UKI ISO again with the amd64-core ISO inside it, and
+          # boots it with Secure Boot off and no TPM.
+          - {test: 'standard-fallback', variant: 'core', kubernetes_distro: ''}
     name: test-uki / ${{ matrix.test }}
     uses: ./.github/workflows/_uki-test.yaml
     permissions:
@@ -664,7 +689,10 @@ jobs:
       # Mirrors the kubernetes_distro of the build-iso UKI cell each test
       # consumes: amd64-standard-uki is k3s, amd64-core-uki is neither.
       kubernetes_distro: ${{ matrix.kubernetes_distro }}
+      auroraboot_artifact: auroraboot-image
       base_image: 'ghcr.io/kairos-io/hadron-trusted:v0.6.3'
+      # The amd64-core cell's ISO, for the standard-fallback test.
+      standard_base_image: 'ghcr.io/kairos-io/hadron:v0.6.3'
       arch: 'amd64'
       model: 'generic'
       container_image_prefix: 'ghcr.io/kairos-io/kairos/${flavor}'

@@ -60,6 +60,13 @@ const SshdHardeningPath = "/etc/ssh/sshd_config.d/05-kairos-hardening.conf"
 // this file pre-empts the OpenSSH default. Both names for sntrup761 are
 // listed so clients that only know the older @openssh.com spelling still
 // land on a PQ hybrid.
+//
+// Ciphers lists only 256-bit keys (kairos-io/kairos#6278). Grover's
+// algorithm lets a quantum computer search a symmetric key space in about
+// the square root of the classical effort, so AES-128 drops to about 64
+// bits of security and AES-256 to about 128. OpenSSH clients have offered
+// aes256-ctr by default since 3.7 (2003), as does golang.org/x/crypto/ssh,
+// so only a client that was explicitly restricted to AES-128 loses access.
 const SshdHardeningConfig = `# Managed by kairos-init. Baseline sshd hardening for every Kairos base
 # image. Draws on the DevSec ssh-baseline (https://github.com/dev-sec/ssh-baseline)
 # for the general shape, tightened where CIS Distribution Independent Linux
@@ -70,7 +77,7 @@ const SshdHardeningConfig = `# Managed by kairos-init. Baseline sshd hardening f
 Protocol 2
 
 # --- Crypto (post-quantum first for OpenSSH 10.x) ---
-Ciphers aes256-gcm@openssh.com,chacha20-poly1305@openssh.com,aes256-ctr,aes128-gcm@openssh.com,aes128-ctr
+Ciphers aes256-gcm@openssh.com,chacha20-poly1305@openssh.com,aes256-ctr
 KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com,curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521,diffie-hellman-group16-sha512,diffie-hellman-group18-sha512,diffie-hellman-group14-sha256
 MACs hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,umac-128-etm@openssh.com,hmac-sha2-256,hmac-sha2-512,umac-128@openssh.com
 HostKeyAlgorithms ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256

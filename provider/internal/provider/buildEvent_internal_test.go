@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -232,5 +233,82 @@ func TestDownloadVerifiedK0sBinaryAt_MissingChecksumEntry(t *testing.T) {
 	err := downloadVerifiedK0sBinaryAt(testClient(), logger.NewNullLogger(), srv.URL+"/sha256sums.txt", srv.URL+"/", "v1.36.4+k0s.0", "amd64", dest)
 	if err == nil {
 		t.Fatal("downloadVerifiedK0sBinaryAt succeeded with no matching checksum entry, want error")
+	}
+}
+
+// writeFlakyInstaller writes a script that fails until it has run failures
+// times, counting its runs in a file next to it, and records its arguments.
+func writeFlakyInstaller(t *testing.T, failures int) (script, counter, argsFile string) {
+	t.Helper()
+	dir := t.TempDir()
+	script = filepath.Join(dir, "install.sh")
+	counter = filepath.Join(dir, "runs")
+	argsFile = filepath.Join(dir, "args")
+	body := `#!/bin/sh
+n=$(cat "` + counter + `" 2>/dev/null || echo 0)
+n=$((n+1))
+echo "$n" > "` + counter + `"
+echo "$@" > "` + argsFile + `"
+if [ "$n" -le ` + strconv.Itoa(failures) + ` ]; then
+  echo "[ERROR]  Download failed"
+  exit 1
+fi
+echo "installed"
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return script, counter, argsFile
+}
+
+func withFastK3sRetries(t *testing.T) {
+	t.Helper()
+	oldDelay := k3sInstallerRetryDelay
+	k3sInstallerRetryDelay = 0
+	t.Cleanup(func() { k3sInstallerRetryDelay = oldDelay })
+}
+
+func readRuns(t *testing.T, counter string) string {
+	t.Helper()
+	b, err := os.ReadFile(counter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func TestRunK3sInstaller_RetriesADroppedDownload(t *testing.T) {
+	withFastK3sRetries(t)
+	script, counter, argsFile := writeFlakyInstaller(t, 2)
+
+	out, err := runK3sInstaller(logger.NewNullLogger(), script, os.Environ(), "agent")
+	if err != nil {
+		t.Fatalf("expected the third run to succeed, got %v: %s", err, out)
+	}
+	if !strings.Contains(string(out), "installed") {
+		t.Fatalf("expected the output of the successful run, got %q", out)
+	}
+	if got := readRuns(t, counter); got != "3" {
+		t.Fatalf("expected 3 runs, got %s", got)
+	}
+	args, _ := os.ReadFile(argsFile)
+	if strings.TrimSpace(string(args)) != "agent" {
+		t.Fatalf("expected the arguments to be passed on every run, got %q", args)
+	}
+}
+
+func TestRunK3sInstaller_GivesUpAfterTheLastAttempt(t *testing.T) {
+	withFastK3sRetries(t)
+	script, counter, _ := writeFlakyInstaller(t, 10)
+
+	out, err := runK3sInstaller(logger.NewNullLogger(), script, os.Environ())
+	if err == nil {
+		t.Fatal("expected an error when every run fails")
+	}
+	if !strings.Contains(string(out), "Download failed") {
+		t.Fatalf("expected the output of the last failed run, got %q", out)
+	}
+	if got := readRuns(t, counter); got != strconv.Itoa(k3sInstallerAttempts) {
+		t.Fatalf("expected %d runs, got %s", k3sInstallerAttempts, got)
 	}
 }

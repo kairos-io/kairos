@@ -1,0 +1,12 @@
+name: fixture
+on:
+  workflow_call:
+    inputs:
+      image:
+        type: string
+permissions: {}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: make build

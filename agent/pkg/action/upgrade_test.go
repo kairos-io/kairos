@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/kairos-io/kairos/v4/agent/pkg/action"
 	agentConfig "github.com/kairos-io/kairos/v4/agent/pkg/config"
@@ -30,7 +31,9 @@ import (
 	fsutils "github.com/kairos-io/kairos/v4/agent/pkg/utils/fs"
 	v1mock "github.com/kairos-io/kairos/v4/agent/tests/mocks"
 	ghwMock "github.com/kairos-io/kairos/v4/sdk/ghw/mocks"
+	"github.com/kairos-io/kairos/v4/sdk/imagesum"
 	sdkConfig "github.com/kairos-io/kairos/v4/sdk/types/config"
+	sdkFS "github.com/kairos-io/kairos/v4/sdk/types/fs"
 	sdkImages "github.com/kairos-io/kairos/v4/sdk/types/images"
 	sdkLogger "github.com/kairos-io/kairos/v4/sdk/types/logger"
 	sdkPartitions "github.com/kairos-io/kairos/v4/sdk/types/partitions"
@@ -248,6 +251,83 @@ var _ = Describe("Upgrade Actions test", func() {
 				// Make sure is a cloud init error!
 				Expect(err.Error()).To(ContainSubstring("cloud init"))
 			})
+			Describe("free space on the state partition", Label("state-space"), func() {
+				const imageBytes = 1 << 20
+				transitionImg := fmt.Sprintf("%s/cOS/%s", constants.RunningStateDir, constants.TransitionImgFile)
+				singleImageReason := "This node was built with a single system image and no recovery partition, so there is no room for the upgrade image. Replace the node with a fresh disk."
+
+				freeBytes := func(n int64) {
+					restore := action.SetFreeBytesFunc(func(_ sdkFS.KairosFS, _ string) (int64, error) { return n, nil })
+					DeferCleanup(restore)
+				}
+
+				BeforeEach(func() {
+					// The new image is about as big as the one it replaces, so the
+					// active image is what the check measures.
+					Expect(fs.WriteFile(activeImg, bytes.Repeat([]byte("a"), imageBytes), constants.FilePerm)).To(Succeed())
+					spec.Active.Source = sdkImages.NewDockerSrc("alpine")
+				})
+
+				It("fails before downloading anything when the transition image does not fit", func() {
+					freeBytes(imageBytes / 2)
+					upgrade = action.NewUpgradeAction(config, spec)
+
+					err := upgrade.Run()
+
+					Expect(err).To(HaveOccurred())
+					Expect(err.Error()).To(ContainSubstring("not enough free space"))
+					Expect(err.Error()).ToNot(ContainSubstring("single system image"))
+					Expect(extractor.ClientCalls).To(BeEmpty())
+					_, statErr := fs.Stat(transitionImg)
+					Expect(statErr).To(HaveOccurred())
+				})
+
+				It("adds why when the node has no recovery partition", func() {
+					spec.Partitions.Recovery = nil
+					freeBytes(imageBytes / 2)
+					upgrade = action.NewUpgradeAction(config, spec)
+
+					err := upgrade.Run()
+
+					Expect(err).To(HaveOccurred())
+					Expect(err.Error()).To(ContainSubstring("not enough free space"))
+					Expect(err.Error()).To(ContainSubstring(singleImageReason))
+					Expect(extractor.ClientCalls).To(BeEmpty())
+				})
+
+				It("does not run the before-upgrade hook when it fails", func() {
+					freeBytes(imageBytes / 2)
+					upgrade = action.NewUpgradeAction(config, spec)
+
+					Expect(upgrade.Run()).To(HaveOccurred())
+					Expect(cloudInit.ExecStages).ToNot(ContainElement(constants.BeforeUpgradeHook))
+				})
+
+				It("upgrades when the transition image fits", func() {
+					freeBytes(2 * imageBytes)
+					upgrade = action.NewUpgradeAction(config, spec)
+
+					Expect(upgrade.Run()).To(Succeed())
+				})
+
+				It("counts a transition image left by an earlier failed upgrade as free", func() {
+					Expect(fs.WriteFile(transitionImg, bytes.Repeat([]byte("t"), imageBytes), constants.FilePerm)).To(Succeed())
+					freeBytes(imageBytes / 2)
+					upgrade = action.NewUpgradeAction(config, spec)
+
+					Expect(upgrade.Run()).To(Succeed())
+				})
+
+				It("does not stop an upgrade it cannot measure", func() {
+					restore := action.SetFreeBytesFunc(func(_ sdkFS.KairosFS, _ string) (int64, error) {
+						return 0, fmt.Errorf("statfs failed")
+					})
+					DeferCleanup(restore)
+					upgrade = action.NewUpgradeAction(config, spec)
+
+					Expect(upgrade.Run()).To(Succeed())
+				})
+			})
 			It("Successfully upgrades a machine with no recovery partition", Label("docker"), func() {
 				// A system upgrade never writes to the recovery partition, so
 				// a machine that has none has to upgrade like any other. Only
@@ -294,6 +374,16 @@ var _ = Describe("Upgrade Actions test", func() {
 				// Expect transition image to be gone
 				_, err = fs.Stat(spec.Active.File)
 				Expect(err).To(HaveOccurred())
+			})
+			It("Passes the excluded paths to the image extractor", Label("docker"), func() {
+				spec.Active.Source = sdkImages.NewDockerSrc("alpine")
+				spec.ExcludedPaths = []string{"/var/lib/foo", "/home"}
+				upgrade = action.NewUpgradeAction(config, spec)
+				Expect(upgrade.Run()).To(Succeed())
+
+				Expect(extractor.ClientCalls).To(HaveLen(1))
+				Expect(extractor.ClientCalls[0].ImageRef).To(Equal("alpine"))
+				Expect(extractor.ClientCalls[0].Excludes).To(Equal([]string{"/var/lib/foo", "/home"}))
 			})
 			It("Successfully reboots after upgrade from docker image", Label("docker"), func() {
 				spec.Active.Source = sdkImages.NewDockerSrc("alpine")
@@ -399,6 +489,32 @@ var _ = Describe("Upgrade Actions test", func() {
 				err := upgrade.Run()
 				Expect(err).To(HaveOccurred())
 				Expect(memLog.String()).To(ContainSubstring("Error while labeling the passive image"))
+
+				// The running system must still have its active image
+				f, err := fs.ReadFile(activeImg)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(f).To(ContainSubstring("active"))
+			})
+			It("Restores the active image if the new image cannot be moved into place", Label("docker"), func() {
+				runner.SideEffect = func(command string, args ...string) ([]byte, error) {
+					if command == "tune2fs" && len(args) > 0 && args[len(args)-1] == spec.Passive.File {
+						// Drop the transition image so the final rename fails
+						Expect(fs.RemoveAll(spec.Active.File)).To(Succeed())
+					}
+					return []byte{}, nil
+				}
+				spec.Active.Source = sdkImages.NewDockerSrc("alpine")
+				upgrade = action.NewUpgradeAction(config, spec)
+				err := upgrade.Run()
+				Expect(err).To(HaveOccurred())
+				Expect(memLog.String()).To(ContainSubstring("Failed to move"))
+
+				f, err := fs.ReadFile(activeImg)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(f).To(ContainSubstring("active"))
+				Expect(runner.IncludesCmds([][]string{
+					{"tune2fs", "-L", spec.Active.Label, activeImg},
+				})).To(Succeed())
 			})
 			It("Fails if the active image cannot be backed up", Label("docker"), func() {
 				// Replace the active image with a directory so the backup rename fails
@@ -500,6 +616,56 @@ var _ = Describe("Upgrade Actions test", func() {
 				_, err = fs.Stat(spec.Active.File)
 				Expect(err).To(HaveOccurred())
 
+			})
+			Describe("image checksums", Label("directory", "imagesum"), func() {
+				var dirSrc string
+				BeforeEach(func() {
+					dirSrc, _ = fsutils.TempDir(fs, "", "elementalupgrade")
+					Expect(fs.WriteFile(fmt.Sprintf("%s/file.file", dirSrc), []byte("something"), constants.FilePerm)).To(Succeed())
+					spec.Active.Source = sdkImages.NewDirSrc(dirSrc)
+					// Checksums written by a previous install/upgrade, now stale
+					Expect(fs.WriteFile(activeImg+".sha256", []byte(strings.Repeat("0", 64)+"  active.img\n"), constants.FilePerm)).To(Succeed())
+					Expect(fs.WriteFile(passiveImg+".sha256", []byte(strings.Repeat("1", 64)+"  passive.img\n"), constants.FilePerm)).To(Succeed())
+				})
+				AfterEach(func() {
+					_ = fs.RemoveAll(dirSrc)
+					_ = fs.Remove(activeImg + ".sha256")
+					_ = fs.Remove(passiveImg + ".sha256")
+					_ = fs.Remove(constants.RunningStateDir + "/cOS/" + imagesum.PolicyFile)
+				})
+				It("writes valid checksums for the new active and the rotated passive when create is on", func() {
+					yes := true
+					config.ImageChecksum = imagesum.Config{Create: &yes, Verify: imagesum.Fail}
+					upgrade = action.NewUpgradeAction(config, spec)
+					Expect(upgrade.Run()).To(Succeed())
+
+					for _, img := range []string{activeImg, passiveImg} {
+						r, err := imagesum.Check(fs, img)
+						Expect(err).ToNot(HaveOccurred(), img)
+						Expect(r.Result).To(Equal(imagesum.OK), "checksum of %s: %s", img, r.Result)
+					}
+					// no transition image checksum left around
+					_, err := fs.Stat(spec.Active.File + ".sha256")
+					Expect(err).To(HaveOccurred())
+					// the boot time policy follows the config
+					p, found, err := imagesum.ReadPolicy(fs, constants.RunningStateDir+"/cOS")
+					Expect(err).ToNot(HaveOccurred())
+					Expect(found).To(BeTrue())
+					Expect(p.Verify).To(Equal(imagesum.Fail))
+				})
+				It("drops stale checksums and writes none by default", func() {
+					upgrade = action.NewUpgradeAction(config, spec)
+					Expect(upgrade.Run()).To(Succeed())
+
+					for _, img := range []string{activeImg, passiveImg} {
+						_, found, err := imagesum.Read(fs, img)
+						Expect(err).ToNot(HaveOccurred())
+						Expect(found).To(BeFalse(), "stale checksum left for %s", img)
+					}
+					_, found, err := imagesum.ReadPolicy(fs, constants.RunningStateDir+"/cOS")
+					Expect(err).ToNot(HaveOccurred())
+					Expect(found).To(BeFalse())
+				})
 			})
 			It("Sets next_entry to cos after a system upgrade", Label("bootentry"), func() {
 				Expect(fsutils.MkdirAll(fs, "/etc/cos", constants.DirPerm)).To(Succeed())
@@ -642,16 +808,17 @@ var _ = Describe("Upgrade Actions test", func() {
 					spec.Recovery.Size = 10
 					spec.Entry = constants.BootEntryRecovery
 
-					// KAIROS_INIT_VERSION setup for the downgrade gate. For the
-					// squashfs recovery flow spec.Recovery.MountPoint is
-					// empty; the finalize gate then reads /etc/kairos-release
-					// on the same fs for both sides of the compare, so the
-					// running-system file above is enough.
+					// KAIROS_INIT_VERSION setup for the downgrade gate. The
+					// squashfs recovery tree is unpacked into a temp dir, so
+					// the target side of the compare is written by the
+					// extractor and rsync fakes below.
 					Expect(fsutils.MkdirAll(fs, "/etc", constants.DirPerm)).To(Succeed())
 					Expect(fs.WriteFile(constants.KairosReleaseFile, []byte(`KAIROS_INIT_VERSION="v4.3.0"`+"\n"), constants.FilePerm)).To(Succeed())
-					if mp := spec.Recovery.MountPoint; mp != "" {
-						Expect(fsutils.MkdirAll(fs, filepath.Join(mp, "etc"), constants.DirPerm)).To(Succeed())
-						Expect(fs.WriteFile(filepath.Join(mp, "etc", "kairos-release"), []byte(`KAIROS_INIT_VERSION="v4.3.0"`+"\n"), constants.FilePerm)).To(Succeed())
+					extractor.SideEffect = func(_, destination, _ string) error {
+						if err := fsutils.MkdirAll(fs, filepath.Join(destination, "etc"), constants.DirPerm); err != nil {
+							return err
+						}
+						return fs.WriteFile(filepath.Join(destination, constants.KairosReleaseFile), []byte(`KAIROS_INIT_VERSION="v4.3.0"`+"\n"), constants.FilePerm)
 					}
 
 					err = fsutils.MkdirAll(config.Fs, "/proc", constants.DirPerm)
@@ -664,6 +831,12 @@ var _ = Describe("Upgrade Actions test", func() {
 					runner.SideEffect = func(command string, args ...string) ([]byte, error) {
 						if command == "cat" && args[0] == "/proc/cmdline" {
 							return []byte(constants.RecoveryLabel), nil
+						}
+						if command == constants.Rsync {
+							// rsync gets real paths, the target is the last arg
+							target := args[len(args)-1]
+							_ = os.MkdirAll(filepath.Join(target, "etc"), constants.DirPerm)
+							_ = os.WriteFile(filepath.Join(target, constants.KairosReleaseFile), []byte(`KAIROS_INIT_VERSION="v4.3.0"`+"\n"), constants.FilePerm)
 						}
 						if command == "mksquashfs" && args[1] == spec.Recovery.File {
 							// create the transition img for squash to fake it
@@ -729,6 +902,88 @@ var _ = Describe("Upgrade Actions test", func() {
 					info, err = fs.Stat(spec.Recovery.File)
 					Expect(err).To(HaveOccurred())
 
+				})
+				It("runs finalize on the unpacked recovery tree before building the squashfs", Label("docker", "bug-5619"), func() {
+					spec.ExtraDirsRootfs = []string{"/var/lib/kubelet"}
+					spec.Recovery.Source = sdkImages.NewDockerSrc("alpine")
+
+					var tree string
+					baseExtract := extractor.SideEffect
+					extractor.SideEffect = func(imageRef, destination, platformRef string) error {
+						tree = destination
+						if err := fs.WriteFile(filepath.Join(destination, "file.file"), []byte("something"), constants.FilePerm); err != nil {
+							return err
+						}
+						return baseExtract(imageRef, destination, platformRef)
+					}
+
+					finalized := false
+					squashed := false
+					baseEffect := runner.SideEffect
+					runner.SideEffect = func(command string, args ...string) ([]byte, error) {
+						if command == constants.TargetKairosAgentPath && len(args) > 0 && args[0] == "upgrade-finalize" {
+							Expect(tree).ToNot(BeEmpty())
+							Expect(syscall.WasChrootCalledWith(tree)).To(BeTrue())
+							Expect(fsutils.Exists(fs, constants.UpgradeFinalizeContextPath)).To(BeFalse())
+							Expect(fsutils.Exists(fs, filepath.Join(tree, "file.file"))).To(BeTrue())
+
+							ctx, err := action.ReadFinalizeContext(fs, filepath.Join(tree, constants.UpgradeFinalizeContextPath))
+							Expect(err).ToNot(HaveOccurred())
+							Expect(ctx.ImgMountPoint).To(Equal("/"))
+							Expect(ctx.RecoveryUpgrade).To(BeTrue())
+							Expect(ctx.ExtraDirsRootfs).To(Equal([]string{"/var/lib/kubelet"}))
+
+							// The fake syscall does not chroot, so resolve the
+							// target's "/" to the tree it was handed.
+							ctx.ImgMountPoint = tree
+							Expect(action.RunFinalize(config, ctx)).To(Succeed())
+							finalized = true
+						}
+						if command == "mksquashfs" {
+							Expect(finalized).To(BeTrue())
+							Expect(args[0]).To(Equal(tree))
+							Expect(fsutils.Exists(fs, filepath.Join(tree, "var", "lib", "kubelet"))).To(BeTrue())
+							squashed = true
+						}
+						return baseEffect(command, args...)
+					}
+
+					upgrade = action.NewUpgradeAction(config, spec)
+					Expect(upgrade.Run()).To(Succeed(), memLog.String())
+
+					Expect(finalized).To(BeTrue())
+					Expect(squashed).To(BeTrue())
+					Expect(fsutils.Exists(fs, tree)).To(BeFalse())
+					Expect(fsutils.Exists(fs, "/var/lib/kubelet")).To(BeFalse())
+					Expect(fsutils.Exists(fs, constants.UpgradeFinalizeContextPath)).To(BeFalse())
+					Expect(fsutils.Exists(fs, spec.Recovery.File)).To(BeFalse())
+					Expect(fsutils.Exists(fs, recoveryImgSquash)).To(BeTrue())
+				})
+				It("drops the unpacked recovery tree without building the squashfs when finalize fails", Label("docker", "bug-5619"), func() {
+					Expect(fs.WriteFile(constants.KairosReleaseFile, []byte(`KAIROS_INIT_VERSION="v9.0.0"`+"\n"), constants.FilePerm)).To(Succeed())
+					spec.Recovery.Source = sdkImages.NewDockerSrc("alpine")
+
+					var tree string
+					baseExtract := extractor.SideEffect
+					extractor.SideEffect = func(imageRef, destination, platformRef string) error {
+						tree = destination
+						return baseExtract(imageRef, destination, platformRef)
+					}
+
+					upgrade = action.NewUpgradeAction(config, spec)
+					err := upgrade.Run()
+					Expect(err).To(HaveOccurred())
+					Expect(err.Error()).To(ContainSubstring("refusing to upgrade"))
+
+					Expect(tree).ToNot(BeEmpty())
+					for _, cmd := range runner.Cmds() {
+						Expect(cmd[0]).ToNot(Equal("mksquashfs"))
+					}
+					Expect(fsutils.Exists(fs, tree)).To(BeFalse())
+					Expect(fsutils.Exists(fs, spec.Recovery.File)).To(BeFalse())
+					f, err := fs.ReadFile(recoveryImgSquash)
+					Expect(err).ToNot(HaveOccurred())
+					Expect(string(f)).To(Equal("recovery"))
 				})
 			})
 			Describe("Not using squashfs", Label("non-squashfs"), func() {
