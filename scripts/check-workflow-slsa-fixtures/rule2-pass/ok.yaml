@@ -1,0 +1,20 @@
+name: fixture
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Pushes with provenance
+        uses: docker/build-push-action@v7
+        with:
+          push: true
+          provenance: mode=max
+      - name: Does not push, so no provenance is needed
+        uses: docker/build-push-action@v7
+        with:
+          push: false
+          load: true
+      - name: Push left unset, which does not push
+        uses: docker/build-push-action@v7
+        with:
+          context: .

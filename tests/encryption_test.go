@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -202,9 +203,9 @@ kcrypt:
 
 		AfterEach(func() {
 			// Clean up the TOFU-created SealedVolume
-			// The name format is "tofu-{tpmHash[:8]}-{partitionLabel}"
+			// The name format is "tofu-{tpmHash[:32]}-{partitionLabel}"
 			tpmHash := getTPMHash(vm)
-			tofuName := fmt.Sprintf("tofu-%s-cos-persistent-luks", tpmHash[:8])
+			tofuName := getSealedVolumeName(tpmHash) + "-cos-persistent-luks"
 			cmd := exec.Command("kubectl", "delete", "sealedvolume", tofuName, "--ignore-not-found")
 			out, err := cmd.CombinedOutput()
 			Expect(err).ToNot(HaveOccurred(), out)
@@ -223,13 +224,154 @@ kcrypt:
 			verifyPersistentFstabUsesMapper(vm)
 
 			By("Expecting the secret to be created")
-			// TOFU mode creates secrets with name format: "tofu-{tpmHash[:8]}-{partitionLabel}"
+			// TOFU mode creates secrets with name format: "tofu-{tpmHash[:32]}-{partitionLabel}"
 			tpmHash := getTPMHash(vm)
-			expectedSecretName := fmt.Sprintf("tofu-%s-cos-persistent-luks", tpmHash[:8])
+			expectedSecretName := getSealedVolumeName(tpmHash) + "-cos-persistent-luks"
 			cmd := exec.Command("kubectl", "get", "secrets", expectedSecretName)
 
 			secretOut, err := cmd.CombinedOutput()
 			Expect(err).ToNot(HaveOccurred(), string(secretOut))
+		})
+	})
+
+	// A reinstalled machine gets new partition UUIDs but keeps its labels. The
+	// challenger refuses to reuse the stored passphrase until the operator
+	// removes the stale entry (kairos-io/kairos#6094).
+	When("the SealedVolume holds an entry with the right label and a stale UUID", Label("encryption-remote-stale-entry"), func() {
+		var tpmHash string
+		var volumeName string
+
+		BeforeEach(func() {
+			tpmHash = getTPMHash(vm)
+			volumeName = fmt.Sprintf("stale-%s", tpmHash[:8])
+
+			kubectlApplyYaml(fmt.Sprintf(`---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: %[1]s
+  namespace: default
+type: Opaque
+stringData:
+  pass: "awesome-plaintext-passphrase"
+`, volumeName))
+
+			// Empty PCR values enable deferred PCR enrollment, as in the static keys scenario.
+			kubectlApplyYaml(fmt.Sprintf(`---
+apiVersion: keyserver.kairos.io/v1alpha1
+kind: SealedVolume
+metadata:
+  name: "%[1]s"
+  namespace: default
+spec:
+  TPMHash: "%[2]s"
+  partitions:
+    - label: %[3]s
+      uuid: "00000000-0000-0000-0000-00000000dead"
+      secret:
+        name: "%[1]s"
+        path: pass
+  quarantined: false
+  attestation:
+    pcrValues:
+      pcrs:
+        "0": ""
+        "7": ""
+        "11": ""
+`, volumeName, tpmHash, sdkConstants.PersistentLUKSLabel))
+
+			config = fmt.Sprintf(`#cloud-config
+
+stages:
+  initramfs:
+    - name: "Set user and password"
+      users:
+        kairos:
+          passwd: "kairos"
+          groups:
+            - "admin"
+      hostname: kairos-{{ trunc 4 .Random }}
+
+install:
+  encrypted_partitions:
+  - COS_PERSISTENT
+  grub_options:
+    extra_cmdline: "rd.neednet=1"
+  reboot: false # we will reboot manually
+
+kcrypt:
+  challenger:
+    challenger_server: "http://%s"
+    nv_index: ""
+    c_index: ""
+    tpm_device: ""
+`, os.Getenv("KMS_ADDRESS"))
+		})
+
+		AfterEach(func() {
+			out, err := exec.Command("kubectl", "delete", "sealedvolume", volumeName, "--ignore-not-found").CombinedOutput()
+			Expect(err).ToNot(HaveOccurred(), string(out))
+
+			out, err = exec.Command("kubectl", "delete", "secret", volumeName, "--ignore-not-found").CombinedOutput()
+			Expect(err).ToNot(HaveOccurred(), string(out))
+		})
+
+		It("fails to install until the stale entry is removed", func() {
+			By("expecting the first install to fail and name the SealedVolume")
+			Expect(installError).To(HaveOccurred(), installationOutput)
+			Expect(installationOutput).To(ContainSubstring(volumeName), installationOutput)
+
+			By("removing the stale entry from spec.partitions")
+			out, err := exec.Command("kubectl", "patch", "sealedvolume", volumeName, "--type=json",
+				"-p", `[{"op":"remove","path":"/spec/partitions/0"}]`).CombinedOutput()
+			Expect(err).ToNot(HaveOccurred(), string(out))
+
+			unmountTargetDisk(vm)
+
+			By("installing again")
+			installationOutput, installError = vm.Sudo("kairos-agent --debug manual-install --device auto /tmp/config.yaml")
+			Expect(installError).ToNot(HaveOccurred(), installationOutput)
+
+			By("rebooting and checking the partition is encrypted")
+			vm.Reboot()
+			vm.EventuallyConnects(1200)
+			out2, err := vm.Sudo("blkid")
+			Expect(err).ToNot(HaveOccurred(), out2)
+			Expect(out2).To(MatchRegexp("TYPE=\"crypto_LUKS\" PARTLABEL=\"persistent\""), out2)
+			verifyPersistentFstabUsesMapper(vm)
+		})
+
+		It("installs once the stale entry's uuid is updated to the current partition UUID", func() {
+			Expect(installError).To(HaveOccurred(), installationOutput)
+			Expect(installationOutput).To(ContainSubstring(volumeName), installationOutput)
+
+			By("reading the current partition UUID the way an operator would")
+			m := regexp.MustCompile(`partition_uuid=\S*?([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})`).FindStringSubmatch(installationOutput)
+			Expect(m).ToNot(BeNil(), installationOutput)
+			currentUUID := m[1]
+			lsblk, err := vm.Sudo("lsblk -no PARTUUID /dev/vda")
+			Expect(err).ToNot(HaveOccurred(), lsblk)
+			Expect(lsblk).To(ContainSubstring(currentUUID), lsblk)
+
+			By("replacing the stale uuid in the entry")
+			out, err := exec.Command("kubectl", "patch", "sealedvolume", volumeName, "--type=json",
+				"-p", fmt.Sprintf(`[{"op":"replace","path":"/spec/partitions/0/uuid","value":%q}]`, currentUUID)).CombinedOutput()
+			Expect(err).ToNot(HaveOccurred(), string(out))
+
+			unmountTargetDisk(vm)
+
+			By("installing again")
+			installationOutput, installError = vm.Sudo("kairos-agent --debug manual-install --device auto /tmp/config.yaml")
+			Expect(installError).ToNot(HaveOccurred(), installationOutput)
+			Expect(installationOutput).ToNot(ContainSubstring("different UUID"), installationOutput)
+
+			By("rebooting and checking the partition is encrypted")
+			vm.Reboot()
+			vm.EventuallyConnects(1200)
+			out2, err := vm.Sudo("blkid")
+			Expect(err).ToNot(HaveOccurred(), out2)
+			Expect(out2).To(MatchRegexp("TYPE=\"crypto_LUKS\" PARTLABEL=\"persistent\""), out2)
+			verifyPersistentFstabUsesMapper(vm)
 		})
 	})
 
@@ -347,9 +489,9 @@ kcrypt:
 
 		AfterEach(func() {
 			// Clean up the TOFU-created SealedVolume
-			// The name format is "tofu-{tpmHash[:8]}-{partitionLabel}"
+			// The name format is "tofu-{tpmHash[:32]}-{partitionLabel}"
 			tpmHash := getTPMHash(vm)
-			tofuName := fmt.Sprintf("tofu-%s-cos-persistent-luks", tpmHash[:8])
+			tofuName := getSealedVolumeName(tpmHash) + "-cos-persistent-luks"
 			cmd := exec.Command("kubectl", "delete", "sealedvolume", tofuName, "--ignore-not-found")
 			cmd.CombinedOutput() // Ignore errors - cleanup is best effort
 		})
@@ -512,4 +654,18 @@ func getTPMHash(vm VM) string {
 	// Extract only the hash (first line, trimmed) - ignore any error messages that may be appended
 	lines := strings.Split(strings.TrimSpace(tpmHashOutput), "\n")
 	return strings.TrimSpace(lines[0])
+}
+
+// unmountTargetDisk releases what a failed install left mounted from the
+// target disk, because the agent refuses to install on a disk with mounted
+// partitions. A failing lsblk or umount fails the spec here, with its own
+// output, instead of later at the installer's mounted-partitions check. Mount
+// points are released deepest first, and a disk with nothing mounted is fine.
+func unmountTargetDisk(vm VM) {
+	By("unmounting the partitions the failed install left mounted")
+	out, err := vm.Sudo(`mounts=$(lsblk -nrpo MOUNTPOINT /dev/vda) || exit 1
+for m in $(printf '%s\n' "$mounts" | grep . | sort -r); do
+  umount -l "$m" || exit 1
+done`)
+	Expect(err).ToNot(HaveOccurred(), out)
 }

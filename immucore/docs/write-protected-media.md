@@ -194,6 +194,11 @@ stages:
         WRITE_PROTECTED_COW: "2G"
 ```
 
+An ext4 persistent partition is mounted with `noinit_itable` through the
+snapshot. Without it the kernel zeroes the inode tables mkfs left for later,
+which on a fresh 45G partition is about 720M of writes in the first seconds of
+boot: more than a small store holds, and thrown away at power-off anyway.
+
 Container images pulled after boot, the per-boot rsync into each
 `.state/*.bind` directory, and logs all land in the store. Pre-seed bulk content
 onto the partition while it is still writable and size the store for the

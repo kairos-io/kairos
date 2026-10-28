@@ -19,6 +19,7 @@ import (
 	"github.com/kairos-io/kairos/v4/kcrypt/controllers"
 	"github.com/kairos-io/kairos/v4/kcrypt/pkg/attestation"
 	"github.com/kairos-io/kairos/v4/kcrypt/pkg/kube"
+	"github.com/kairos-io/kairos/v4/sdk/ghw"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -41,14 +42,14 @@ type PassphraseRequestData struct {
 // and handles selective enrollment logic for the kcrypt-challenger
 type Attestator struct {
 	reconciler *controllers.SealedVolumeReconciler
-	kclient    *kubernetes.Clientset
+	kclient    kubernetes.Interface
 	namespace  string
 	logger     logr.Logger
 	partition  PartitionInfo // Store partition info from WebSocket headers
 }
 
 // NewAttestator creates a new Attestator
-func NewAttestator(reconciler *controllers.SealedVolumeReconciler, kclient *kubernetes.Clientset, namespace string, logger logr.Logger, partition PartitionInfo) *Attestator {
+func NewAttestator(reconciler *controllers.SealedVolumeReconciler, kclient kubernetes.Interface, namespace string, logger logr.Logger, partition PartitionInfo) *Attestator {
 	return &Attestator{
 		reconciler: reconciler,
 		kclient:    kclient,
@@ -92,7 +93,11 @@ func (ca *Attestator) IssuePassphrase(ctx context.Context, req attestation.Reque
 			// New enrollment - allow PCR deferral
 			shouldDeferPCRs = true
 			ca.logger.Info("LiveCD mode: Deferring PCR enrollment for new TPM", "tpmHash", req.TPMHash[:8])
-		} else if enrollmentContext.SealedVolume != nil && enrollmentContext.SealedVolume.Spec.Attestation != nil {
+		} else if enrollmentContext.SealedVolume != nil && enrollmentContext.SealedVolume.Spec.Attestation == nil {
+			// Pre-created SealedVolume (static passphrase) - nothing enrolled yet, allow PCR deferral
+			shouldDeferPCRs = true
+			ca.logger.Info("LiveCD mode: Deferring PCR enrollment for SealedVolume without attestation data", "tpmHash", req.TPMHash[:8])
+		} else if enrollmentContext.SealedVolume != nil {
 			// Check if existing PCRs are all empty (re-enrollment mode)
 			allPCRsEmpty := true
 			if enrollmentContext.SealedVolume.Spec.Attestation.PCRValues != nil &&
@@ -237,10 +242,28 @@ func generateTOFUPassphrase() (string, error) {
 	return passphrase, nil
 }
 
+// tpmHashLabel is the Secret label that records which TPM a TOFU Secret was created for.
+const tpmHashLabel = "kcrypt.kairos.io/tpm-hash"
+
+// tofuNameHashLen is how many hex characters of the TPM hash go into TOFU
+// object names. 32 characters are 128 bits, so two TPMs never share a name in
+// practice. Names used to carry only 8 (legacyTOFUNameHashLen).
+const tofuNameHashLen = 32
+
+const legacyTOFUNameHashLen = 8
+
+// tofuVolumeName returns the SealedVolume name for a TPM, using the first n hex characters of its hash.
+func tofuVolumeName(tpmHash string, n int) string {
+	if len(tpmHash) < n {
+		n = len(tpmHash)
+	}
+	return kube.SafeKubeName(fmt.Sprintf("tofu-%s", tpmHash[:n]))
+}
+
 // createOrReuseTOFUSecret creates a Kubernetes secret containing the generated passphrase
 // If a secret with the same name already exists, it returns the existing passphrase
 // Returns the passphrase that should be used (either new or existing)
-func createOrReuseTOFUSecret(kclient *kubernetes.Clientset, namespace, secretName, secretPath, passphrase, tpmHash, partitionLabel string, logger logr.Logger) (string, error) {
+func createOrReuseTOFUSecret(kclient kubernetes.Interface, namespace, secretName, secretPath, passphrase, tpmHash, partitionLabel string, logger logr.Logger) (string, error) {
 	secret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      secretName,
@@ -248,8 +271,8 @@ func createOrReuseTOFUSecret(kclient *kubernetes.Clientset, namespace, secretNam
 			Labels: map[string]string{
 				"app.kubernetes.io/name":      "kcrypt-challenger",
 				"app.kubernetes.io/component": "encryption-secret",
-				"kcrypt.kairos.io/tpm-hash":   kube.SafeKubeName(tpmHash),
-				"kcrypt.kairos.io/partition":  partitionLabel,
+				tpmHashLabel:                  kube.SafeKubeName(tpmHash),
+				"kcrypt.kairos.io/partition":  kube.SafeLabelValue(partitionLabel),
 				"kcrypt.kairos.io/managed-by": "kcrypt-challenger", // Additional safety label
 			},
 		},
@@ -271,6 +294,12 @@ func createOrReuseTOFUSecret(kclient *kubernetes.Clientset, namespace, secretNam
 				return "", fmt.Errorf("retrieving existing secret: %w", getErr)
 			}
 
+			// The name is derived from the TPM hash, so a Secret we did not
+			// create for this TPM must never be handed out.
+			if existingSecret.Labels[tpmHashLabel] != kube.SafeKubeName(tpmHash) {
+				return "", fmt.Errorf("secret %q already exists and belongs to a different TPM", secretName)
+			}
+
 			existingPassphrase, exists := existingSecret.Data[secretPath]
 			if !exists || len(existingPassphrase) == 0 {
 				return "", fmt.Errorf("existing secret does not contain expected passphrase data at path %s", secretPath)
@@ -288,7 +317,7 @@ func createOrReuseTOFUSecret(kclient *kubernetes.Clientset, namespace, secretNam
 
 // createTOFUSealedVolumeWithAttestation creates a SealedVolume resource with pre-created attestation data
 func createTOFUSealedVolumeWithAttestation(reconciler *controllers.SealedVolumeReconciler, namespace, tpmHash, secretName, secretPath string, partition PartitionInfo, attestation *keyserverv1alpha1.AttestationSpec) error {
-	volumeName := kube.SafeKubeName(fmt.Sprintf("tofu-%s", tpmHash[:8]))
+	volumeName := tofuVolumeName(tpmHash, tofuNameHashLen)
 
 	sealedVolume := &keyserverv1alpha1.SealedVolume{
 		ObjectMeta: metav1.ObjectMeta{
@@ -554,16 +583,32 @@ func handleTPMAttestation(w http.ResponseWriter, r *http.Request, logger logr.Lo
 }
 
 // performInitialEnrollment creates TOFU enrollment for new TPMs
-func performInitialEnrollment(ctx *EnrollmentContext, attestation *ClientAttestation, reconciler *controllers.SealedVolumeReconciler, kclient *kubernetes.Clientset, namespace string, logger logr.Logger) error {
+func performInitialEnrollment(ctx *EnrollmentContext, attestation *ClientAttestation, reconciler *controllers.SealedVolumeReconciler, kclient kubernetes.Interface, namespace string, logger logr.Logger) error {
 	logger.Info("Creating new TOFU enrollment")
 
 	// Generate secret name and path for new enrollment using DefaultSecret logic
-	safeVolumeName := kube.SafeKubeName(fmt.Sprintf("tofu-%s", ctx.TPMHash[:8]))
+	safeVolumeName := tofuVolumeName(ctx.TPMHash, tofuNameHashLen)
 	volumeData := SealedVolumeData{
 		PartitionLabel: ctx.Partition.Label,
 		VolumeName:     safeVolumeName,
 	}
 	secretName, secretPath := volumeData.DefaultSecret()
+
+	// A Secret left behind by an earlier enrollment of this TPM under the old
+	// 8-character name still holds the passphrase of the encrypted disk, so keep using it.
+	legacyVolume := SealedVolumeData{
+		PartitionLabel: ctx.Partition.Label,
+		VolumeName:     tofuVolumeName(ctx.TPMHash, legacyTOFUNameHashLen),
+	}
+	if legacyName, _ := legacyVolume.DefaultSecret(); legacyName != secretName {
+		legacy, getErr := kclient.CoreV1().Secrets(namespace).Get(context.TODO(), legacyName, metav1.GetOptions{})
+		if getErr == nil && legacy.Labels[tpmHashLabel] == kube.SafeKubeName(ctx.TPMHash) {
+			logger.Info("Reusing Secret from an earlier enrollment of this TPM", "secretName", legacyName)
+			secretName = legacyName
+		} else if getErr != nil && !errors.IsNotFound(getErr) {
+			return fmt.Errorf("looking up legacy TOFU secret: %w", getErr)
+		}
+	}
 
 	// Generate secure passphrase for new enrollment
 	passphrase, err := generateTOFUPassphrase()
@@ -612,7 +657,7 @@ func performInitialEnrollment(ctx *EnrollmentContext, attestation *ClientAttesta
 }
 
 // addPartitionToExistingVolume adds a new partition to an existing SealedVolume
-func addPartitionToExistingVolume(ctx *EnrollmentContext, reconciler *controllers.SealedVolumeReconciler, kclient *kubernetes.Clientset, namespace string, logger logr.Logger) error {
+func addPartitionToExistingVolume(ctx *EnrollmentContext, reconciler *controllers.SealedVolumeReconciler, kclient kubernetes.Interface, namespace string, logger logr.Logger) error {
 	logger.Info("Adding new partition to existing SealedVolume")
 
 	// Generate secret name and path for the new partition using DefaultSecret logic
@@ -726,7 +771,7 @@ func verifyAttestationData(ctx *EnrollmentContext, attestation *ClientAttestatio
 }
 
 // updateEnrollmentData updates attestation data for re-enrollment of existing TPMs
-func updateEnrollmentData(ctx *EnrollmentContext, attestation *ClientAttestation, reconciler *controllers.SealedVolumeReconciler, kclient *kubernetes.Clientset, namespace string, logger logr.Logger) error {
+func updateEnrollmentData(ctx *EnrollmentContext, attestation *ClientAttestation, reconciler *controllers.SealedVolumeReconciler, kclient kubernetes.Interface, namespace string, logger logr.Logger) error {
 	// If no attestation data exists, create initial TOFU attestation
 	// This handles the case where an operator creates a SealedVolume without attestation data
 	// (e.g., for static passphrase setup or after SealedVolume recreation)
@@ -1007,33 +1052,77 @@ func findVolumeForTPM(tpmHash string, volumeList *keyserverv1alpha1.SealedVolume
 	return nil
 }
 
-// findPartitionInVolume checks if a specific partition exists in a SealedVolume
-func findPartitionInVolume(volume *keyserverv1alpha1.SealedVolume, partition PartitionInfo) (*SealedVolumeData, bool) {
-	for _, p := range volume.Spec.Partitions {
-		deviceNameMatches := partition.DeviceName != "" && p.DeviceName == partition.DeviceName
-		uuidMatches := partition.UUID != "" && p.UUID == partition.UUID
-		labelMatches := partition.Label != "" && p.Label == partition.Label
+// knownID reports whether an identifier carries information. The node sends
+// "unknown" when udev has no partition UUID, which says nothing about the
+// partition, so it is treated like an empty field.
+func knownID(id string) bool {
+	return id != "" && id != ghw.UNKNOWN
+}
 
-		if labelMatches || uuidMatches || deviceNameMatches {
-			secretName := ""
-			if p.Secret != nil && p.Secret.Name != "" {
-				secretName = p.Secret.Name
-			}
-			secretPath := ""
-			if p.Secret != nil && p.Secret.Path != "" {
-				secretPath = p.Secret.Path
-			}
-			volumeData := &SealedVolumeData{
-				Quarantined:    volume.Spec.Quarantined,
-				SecretName:     secretName,
-				SecretPath:     secretPath,
-				VolumeName:     volume.Name,
-				PartitionLabel: p.Label,
-			}
-			return volumeData, true
+// differs reports whether two identifiers are both known and unequal.
+func differs(stored, requested string) bool {
+	return knownID(stored) && knownID(requested) && stored != requested
+}
+
+func sealedVolumeData(volume *keyserverv1alpha1.SealedVolume, p keyserverv1alpha1.PartitionSpec) *SealedVolumeData {
+	data := &SealedVolumeData{
+		Quarantined:    volume.Spec.Quarantined,
+		VolumeName:     volume.Name,
+		PartitionLabel: p.Label,
+	}
+	if p.Secret != nil {
+		data.SecretName = p.Secret.Name
+		data.SecretPath = p.Secret.Path
+	}
+	return data
+}
+
+// findPartitionInVolume checks if a specific partition exists in a SealedVolume.
+//
+// A stored UUID that differs from the requested one rules the entry out,
+// whatever its label or device name say. A stored UUID that equals the
+// requested one is a match on its own: the label and device name are not
+// compared, because a partition keeps its UUID when it is relabeled or when
+// the kernel gives it another device name. Without a UUID match, the label is
+// tried next and then the device name. The device name only counts when the
+// entry has no UUID or label that contradicts the request, because kernel
+// names change between boots and can equal the name stored for another
+// partition.
+//
+// When the only entry with the requested label has a different UUID, the
+// machine was most likely reinstalled and repartitioned. The old passphrase
+// must not be reused and a second entry with the same label must not be
+// enrolled, so an error names the SealedVolume and the label for the operator
+// to remove. The error leaves out the UUIDs because the caller is not attested.
+func findPartitionInVolume(volume *keyserverv1alpha1.SealedVolume, partition PartitionInfo) (*SealedVolumeData, bool, error) {
+	parts := volume.Spec.Partitions
+
+	for _, p := range parts {
+		if knownID(partition.UUID) && p.UUID == partition.UUID {
+			return sealedVolumeData(volume, p), true, nil
 		}
 	}
-	return nil, false
+
+	for _, p := range parts {
+		if knownID(partition.Label) && p.Label == partition.Label && !differs(p.UUID, partition.UUID) {
+			return sealedVolumeData(volume, p), true, nil
+		}
+	}
+
+	for _, p := range parts {
+		if knownID(partition.Label) && p.Label == partition.Label && differs(p.UUID, partition.UUID) {
+			return nil, false, fmt.Errorf("partition with label %q is enrolled in SealedVolume %q with a different UUID; "+
+				"if the machine was reinstalled, remove the entry for that label from the SealedVolume", p.Label, volume.Name)
+		}
+	}
+
+	for _, p := range parts {
+		if knownID(partition.DeviceName) && p.DeviceName == partition.DeviceName &&
+			!differs(p.UUID, partition.UUID) && !differs(p.Label, partition.Label) {
+			return sealedVolumeData(volume, p), true, nil
+		}
+	}
+	return nil, false, nil
 }
 
 // determineEnrollmentContext checks for existing enrollment and creates context
@@ -1053,7 +1142,14 @@ func determineEnrollmentContext(reconciler *controllers.SealedVolumeReconciler, 
 
 	if existingSealedVolume != nil {
 		// TPM is already enrolled - check if this specific partition exists
-		volumeData, partitionExists := findPartitionInVolume(existingSealedVolume, partition)
+		volumeData, partitionExists, err := findPartitionInVolume(existingSealedVolume, partition)
+		if err != nil {
+			// The node is not attested yet, so the error it receives leaves out the
+			// UUIDs. They are logged here for the operator.
+			logger.Error(err, "Rejecting partition enrollment", "tpmHash", tpmHash,
+				"partitionLabel", partition.Label, "partitionDeviceName", partition.DeviceName, "partitionUUID", partition.UUID)
+			return nil, err
+		}
 		if partitionExists {
 			// This is an existing partition for an enrolled TPM
 			existingVolume = volumeData

@@ -12,14 +12,15 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 	"unicode"
 
 	"github.com/kairos-io/kairos/v4/sdk/machine"
+	"github.com/kairos-io/kairos/v4/sdk/retry"
 
-	"github.com/avast/retry-go"
 	"github.com/itchyny/gojq"
 	"gopkg.in/yaml.v3"
 )
@@ -90,6 +91,9 @@ type ConfigValues map[string]interface{}
 type Config struct {
 	Sources []string
 	Values  ConfigValues
+	// UnmergedConfigURLs lists the config_url values whose remote config
+	// could not be fetched or had no valid header, so Values lacks them.
+	UnmergedConfigURLs []string
 }
 
 // MergeConfigURL looks for the "config_url" key and if it's found
@@ -100,7 +104,9 @@ type Config struct {
 // config file in the chain because we replace values when we merge.
 // NOTE: a remote body without one of ValidFileHeaders, and a fetch that fails
 // after its retries, are both silently dropped: fetchRemoteConfig returns an
-// empty config and a nil error. Both are marked TODO there.
+// empty config and a nil error. Both are marked TODO there. Each dropped URL
+// is recorded in UnmergedConfigURLs so a caller can tell the merge is
+// incomplete.
 func (c *Config) MergeConfigURL() error {
 	// If there is no config_url, just return (do nothing)
 	configURL := c.ConfigURL()
@@ -175,6 +181,7 @@ func (c *Config) MergeConfig(newConfig *Config) error {
 	finalConfig := Config{}
 	finalConfig.Sources = append(c.Sources, newConfig.Sources...)
 	finalConfig.Values = mergedValues.(ConfigValues)
+	finalConfig.UnmergedConfigURLs = append(c.UnmergedConfigURLs, newConfig.UnmergedConfigURLs...)
 
 	*c = finalConfig
 
@@ -297,6 +304,9 @@ func DeepMerge(a, b interface{}) (interface{}, error) {
 
 	// We don't support merging different data structures
 	if typeA.Kind() != typeB.Kind() {
+		if isScalar(typeA.Kind()) && isScalar(typeB.Kind()) {
+			return b, nil
+		}
 		return ConfigValues{}, fmt.Errorf("cannot merge %s with %s", typeA.String(), typeB.String())
 	}
 
@@ -320,6 +330,17 @@ func DeepMerge(a, b interface{}) (interface{}, error) {
 	return b, nil
 }
 
+func isScalar(k reflect.Kind) bool {
+	switch k {
+	case reflect.Bool, reflect.String,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
+		reflect.Float32, reflect.Float64:
+		return true
+	}
+	return false
+}
+
 // String returns a string which is a Yaml representation of the Config.
 func (c *Config) String() (string, error) {
 	sourcesComment := ""
@@ -341,10 +362,20 @@ func (c *Config) String() (string, error) {
 }
 
 func (cs Configs) Merge() (*Config, error) {
+	return cs.merge(true)
+}
+
+// merge merges cs in order. With fetch false, each config_url is listed in
+// UnmergedConfigURLs instead of being fetched.
+func (cs Configs) merge(fetch bool) (*Config, error) {
 	result := &Config{}
 
 	for _, c := range cs {
-		if err := c.MergeConfigURL(); err != nil {
+		if !fetch {
+			if url := c.ConfigURL(); url != "" {
+				result.UnmergedConfigURLs = append(result.UnmergedConfigURLs, url)
+			}
+		} else if err := c.MergeConfigURL(); err != nil {
 			return result, err
 		}
 
@@ -370,13 +401,15 @@ func Scan(o *Options, filter func(d []byte) ([]byte, error)) (*Config, error) {
 		}
 	}
 
-	mergedConfig, err := configs.Merge()
+	mergedConfig, err := configs.merge(!o.NoConfigURLFetch)
 	if err != nil {
 		return mergedConfig, err
 	}
 
 	if o.Overwrites != "" {
-		yaml.Unmarshal([]byte(o.Overwrites), &mergedConfig.Values) //nolint:errcheck
+		if err := yaml.Unmarshal([]byte(o.Overwrites), &mergedConfig.Values); err != nil {
+			return mergedConfig, fmt.Errorf("parsing overwrites: %w", err)
+		}
 	}
 
 	return mergedConfig, nil
@@ -715,13 +748,15 @@ func fetchRemoteConfig(url string) (*Config, error) {
 			}
 
 			return nil
-		}, retry.Delay(time.Second), retry.Attempts(configURLAttempts),
+		},
+		retry.Config{Attempts: configURLAttempts, Delay: retry.Fixed(time.Second)},
 	)
 
 	if err != nil {
 		// TODO: This keeps the old behaviour but IMHO we should return an error here
 		warnf("warning: could not fetch config_url %s after %d attempts: %s. Booting without it\n",
 			redactURL(url), configURLAttempts, redactErrURL(err, url))
+		result.UnmergedConfigURLs = []string{url}
 		return result, nil
 	}
 
@@ -729,6 +764,7 @@ func fetchRemoteConfig(url string) (*Config, error) {
 		// TODO: This keeps the old behaviour but IMHO we should return an error here
 		warnf("warning: ignoring config_url %s because it has no valid header. Booting without it\n",
 			redactURL(url))
+		result.UnmergedConfigURLs = []string{url}
 		return result, nil
 	}
 
@@ -764,8 +800,43 @@ func HasValidHeader(data string) bool {
 	return false
 }
 
+// quoteDashedKeys turns a dotted path such as k3s-agent.enabled into
+// ."k3s-agent".enabled so gojq reads the dash as part of the key and not as
+// subtraction. Only bare segments made of [A-Za-z0-9_-] are quoted; a query
+// that holds any other jq syntax (pipes, parens, quotes, spaces, operators)
+// is returned unchanged.
+func quoteDashedKeys(s string) string {
+	if !strings.Contains(s, "-") {
+		return s
+	}
+	for _, r := range s {
+		if !isPlainKeyRune(r) && r != '.' && r != '[' && r != ']' && r != ':' {
+			return s
+		}
+	}
+
+	segments := strings.Split(s, ".")
+	for i, seg := range segments {
+		name, rest := seg, ""
+		if idx := strings.IndexByte(seg, '['); idx >= 0 {
+			name, rest = seg[:idx], seg[idx:]
+		}
+		if name == "" || !strings.Contains(name, "-") || strings.ContainsAny(name, "[]:") {
+			continue
+		}
+		segments[i] = strconv.Quote(name) + rest
+	}
+
+	return strings.Join(segments, ".")
+}
+
+func isPlainKeyRune(r rune) bool {
+	return r == '_' || r == '-' ||
+		(r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+}
+
 func (c Config) Query(s string) (res string, err error) {
-	s = fmt.Sprintf(".%s", s)
+	s = fmt.Sprintf(".%s", quoteDashedKeys(s))
 
 	var dat map[string]interface{}
 	var dat1 map[string]interface{}
