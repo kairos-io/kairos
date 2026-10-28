@@ -1,0 +1,13 @@
+name: fixture
+on: push
+jobs:
+  build-and-sign:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    container:
+      image: example/builder
+      volumes:
+        - /var/run/docker.sock:/var/run/docker.sock
+    steps:
+      - uses: actions/attest-build-provenance@v4
