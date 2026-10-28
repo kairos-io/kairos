@@ -6,7 +6,7 @@
 # workflow, which sets TARGETARCH per platform and picks up the right
 # binary from the build context.
 # nonroot, resolved 2026-09-04
-FROM gcr.io/distroless/static:nonroot@sha256:18f4cc26c9ffa7f20a359298be7deadac5c607c8e03a02b8119f1a5fc2f82c99
+FROM gcr.io/distroless/static:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 WORKDIR /
 ARG TARGETARCH
 COPY dist/linux-${TARGETARCH}/kcrypt-challenger /manager

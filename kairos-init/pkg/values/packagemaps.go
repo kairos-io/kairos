@@ -299,12 +299,13 @@ var KernelPackages = PackageMap{
 		},
 		ArchARM64: {
 			"20.04 || 22.04 || 24.04 || 28.04": {
-				// Note: this logic only works for LTS release (x.04), any odd year or x.10 will not work
+				// HWE kernel for LTS releases (x.04), interim releases have no HWE track of their own
 				// This is a template, so we can replace the version with the actual version of the system
 				"linux-image-generic-hwe-{{.version}}",
 			},
-			"26.04": {
-				// Ubuntu 26.04 uses generic kernel instead of HWE
+			">=26.04, !=28.04": {
+				// Ubuntu 26.04 and later, interim releases included, use the generic kernel instead of HWE.
+				// 28.04 is excluded as it matches the HWE entry above
 				"linux-image-generic",
 			},
 			// 24.10 uses the 24.04 hwe kernel as it is the same hwe track https://ubuntu.com/kernel/lifecycle
@@ -314,12 +315,13 @@ var KernelPackages = PackageMap{
 		},
 		ArchAMD64: {
 			"20.04 || 22.04 || 24.04 || 28.04": {
-				// Note: this logic only works for LTS release (x.04), any odd year or x.10 will not work
+				// HWE kernel for LTS releases (x.04), interim releases have no HWE track of their own
 				// This is a template, so we can replace the version with the actual version of the system
 				"linux-image-generic-hwe-{{.version}}",
 			},
-			"26.04": {
-				// Ubuntu 26.04 uses generic kernel instead of HWE
+			">=26.04, !=28.04": {
+				// Ubuntu 26.04 and later, interim releases included, use the generic kernel instead of HWE.
+				// 28.04 is excluded as it matches the HWE entry above
 				"linux-image-generic",
 			},
 			// 24.10 uses the 24.04 hwe kernel as it is the same hwe track https://ubuntu.com/kernel/lifecycle
@@ -561,17 +563,23 @@ var BasePackages = PackageMap{
 				"openssh",
 				"pigz",
 				"polkit",
-				"policycoreutils",
 				"procps",
 				"qemu-guest-agent", // TODO: Move this to generic model?
-				"selinux-policy-targeted",
 				"strace",
 				"systemd",
 				"timezone",
 				"vim",
 				"which",
 			},
+			// 5.4 and 5.5 are SLE Micro for Rancher. Its "Install oss
+			// repository" stage adds the Leap 15.5 OSS repo and removes the
+			// base image's policycoreutils 3.4. Asking for policycoreutils
+			// afterwards resolves 3.1 from Leap, which conflicts with the
+			// installed libsemanage-conf 3.4, and zypper exits 4.
+			// See kairos-io/kairos#6101.
 			"!=5.4, !=5.5": {
+				"policycoreutils",
+				"selinux-policy-targeted",
 				"systemd-networkd",
 				"systemd-resolved",
 			},
@@ -1263,12 +1271,19 @@ func GetPackages(s System, l logger.KairosLogger) ([]string, error) {
 }
 
 func GetKernelPackages(s System, l logger.KairosLogger) ([]string, error) {
+	return GetKernelPackagesFor(s, config.DefaultConfig.TrustedBoot, config.DefaultConfig.Model, l)
+}
+
+// GetKernelPackagesFor is GetKernelPackages with the boot mode and the model
+// given instead of read from the global config, for a caller that asks about a
+// system without configuring a build.
+func GetKernelPackagesFor(s System, trustedBoot bool, model string, l logger.KairosLogger) ([]string, error) {
 	// Get the kernel packages for the system
 	var filteredPackages []VersionMap
 
-	if config.DefaultConfig.TrustedBoot {
+	if trustedBoot {
 		// Kernel packages by model
-		if config.DefaultConfig.Model == Generic.String() {
+		if model == Generic.String() {
 			distroKernel := KernelPackagesTrustedBoot[s.Distro]
 			hasDistroOverride := distroKernel != nil && (distroKernel[ArchCommon] != nil || distroKernel[s.Arch] != nil)
 			filteredPackages = append(filteredPackages, KernelPackagesTrustedBoot[s.Distro][ArchCommon]) // Common kernel packages to both arches
@@ -1280,13 +1295,13 @@ func GetKernelPackages(s System, l logger.KairosLogger) ([]string, error) {
 		} else {
 			// Get specific packages for the model
 			// TODO: No support for trusted boot on models yet, so this part is probably useless for now?
-			filteredPackages = append(filteredPackages, KernelPackagesModels[s.Distro][ArchCommon][Model(config.DefaultConfig.Model)])
-			filteredPackages = append(filteredPackages, KernelPackagesModels[s.Family][ArchCommon][Model(config.DefaultConfig.Model)])
-			filteredPackages = append(filteredPackages, KernelPackagesModels[s.Distro][s.Arch][Model(config.DefaultConfig.Model)])
-			filteredPackages = append(filteredPackages, KernelPackagesModels[s.Family][s.Arch][Model(config.DefaultConfig.Model)])
+			filteredPackages = append(filteredPackages, KernelPackagesModels[s.Distro][ArchCommon][Model(model)])
+			filteredPackages = append(filteredPackages, KernelPackagesModels[s.Family][ArchCommon][Model(model)])
+			filteredPackages = append(filteredPackages, KernelPackagesModels[s.Distro][s.Arch][Model(model)])
+			filteredPackages = append(filteredPackages, KernelPackagesModels[s.Family][s.Arch][Model(model)])
 		}
 	} else {
-		if config.DefaultConfig.Model == Generic.String() {
+		if model == Generic.String() {
 			distroKernel := KernelPackages[s.Distro]
 			hasDistroOverride := distroKernel != nil && (distroKernel[ArchCommon] != nil || distroKernel[s.Arch] != nil)
 			filteredPackages = append(filteredPackages, KernelPackages[s.Distro][ArchCommon]) // Common kernel packages to both arches
@@ -1297,10 +1312,10 @@ func GetKernelPackages(s System, l logger.KairosLogger) ([]string, error) {
 			}
 		} else {
 			// Get specific packages for the model
-			filteredPackages = append(filteredPackages, KernelPackagesModels[s.Distro][ArchCommon][Model(config.DefaultConfig.Model)])
-			filteredPackages = append(filteredPackages, KernelPackagesModels[s.Family][ArchCommon][Model(config.DefaultConfig.Model)])
-			filteredPackages = append(filteredPackages, KernelPackagesModels[s.Distro][s.Arch][Model(config.DefaultConfig.Model)])
-			filteredPackages = append(filteredPackages, KernelPackagesModels[s.Family][s.Arch][Model(config.DefaultConfig.Model)])
+			filteredPackages = append(filteredPackages, KernelPackagesModels[s.Distro][ArchCommon][Model(model)])
+			filteredPackages = append(filteredPackages, KernelPackagesModels[s.Family][ArchCommon][Model(model)])
+			filteredPackages = append(filteredPackages, KernelPackagesModels[s.Distro][s.Arch][Model(model)])
+			filteredPackages = append(filteredPackages, KernelPackagesModels[s.Family][s.Arch][Model(model)])
 		}
 	}
 	// Return filtered packages
@@ -1311,7 +1326,7 @@ func GetKernelPackages(s System, l logger.KairosLogger) ([]string, error) {
 func FilterPackagesOnConstraint(s System, l logger.KairosLogger, pkgsToFilter []VersionMap) []string {
 	// Go over each list of packages
 	var pkgs []string
-	systemVersion, err := semver.NewVersion(s.Version)
+	systemVersion, err := s.ParsedVersion()
 	if err != nil {
 		return pkgs
 	}

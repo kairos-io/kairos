@@ -1,0 +1,160 @@
+name: reverify-releases
+
+# Re-runs the attestation check of the release gate (scripts/verify-release-
+# attestations.sh, kairos-io/kairos#215, items 5.1 and 5.2) on the recent
+# releases, and files an issue when something fails. It finds
+# what the gate cannot: a tag re-pushed after the release, attestations lost
+# in a registry migration, and a changed signing identity.
+#
+# The recent releases are chosen by scripts/list-recent-releases.sh. That is
+# not the support policy, which is in SECURITY.md (only the latest release
+# receives fixes); it is the set of releases worth re-checking, plus the ones
+# an open backport pull request targets. The images of a past release are read from quay.io by
+# scripts/list-release-images.sh, because the lists the gate uses expire after
+# a day. A release whose images cannot be listed fails the check.
+#
+# The verification job reads releases and pull requests and files issues. It holds no OIDC token, so it
+# signs nothing. A second job posts to Slack when it fails.
+
+on:
+  schedule:
+    - cron: '23 5 * * 3'
+  workflow_dispatch:
+    inputs:
+      releases:
+        description: 'Release tags to check, separated by spaces. Empty means the recent releases that scripts/list-recent-releases.sh selects.'
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reverify-releases
+  cancel-in-progress: false
+
+env:
+  # The first release that carries attestations. Older releases have none, so
+  # checking them would fail for ever.
+  MIN_VERSION: v4.9.1
+  ISSUE_TITLE: 'Release attestation check failed'
+
+jobs:
+  reverify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read  # gh pr list in list-recent-releases.sh
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Choose the releases
+        id: releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED: ${{ inputs.releases }}
+          MIN_VERSION: ${{ env.MIN_VERSION }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$REQUESTED" ]]; then
+            # The tags end up in file names and in the quay.io query.
+            for tag in $REQUESTED; do
+              if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]]; then
+                echo "::error::'$tag' is not a release tag (vX.Y.Z or vX.Y.Z-rcN)"
+                exit 1
+              fi
+            done
+            tags="$REQUESTED"
+          else
+            tags="$(scripts/list-recent-releases.sh | tr '\n' ' ')"
+          fi
+          if [[ -z "${tags// /}" ]]; then
+            echo "::error::no release to check was found"
+            exit 1
+          fi
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
+          echo "Checking: $tags" >> "$GITHUB_STEP_SUMMARY"
+
+      # Every release is checked even when an earlier one fails, and the
+      # failures of all of them go into one report.
+      - name: Verify the releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAGS: ${{ steps.releases.outputs.tags }}
+        run: |
+          set -uo pipefail
+          report="$RUNNER_TEMP/report.md"
+          : > "$report"
+          for tag in $TAGS; do
+            images="$RUNNER_TEMP/images-$tag.txt"
+            failures="$RUNNER_TEMP/failures-$tag.txt"
+            : > "$failures"
+            if ! scripts/list-release-images.sh "$tag" > "$images" 2> "$RUNNER_TEMP/list-err.txt"; then
+              echo "images of $tag could not be listed or are missing" >> "$failures"
+              cat "$RUNNER_TEMP/list-err.txt" >> "$failures"
+            fi
+            # The check runs on whatever was listed, so one missing image does
+            # not hide the others.
+            TAG="$tag" IMAGES_FILE="$images" FAILURES_FILE="$failures" scripts/verify-release-attestations.sh || true
+            if [[ -s "$failures" ]]; then
+              { echo "### $tag"; echo; sed 's/^/- /' "$failures"; echo; } >> "$report"
+            fi
+          done
+          if [[ -s "$report" ]]; then
+            cat "$report" >> "$GITHUB_STEP_SUMMARY"
+            echo "FAILED=true" >> "$GITHUB_ENV"
+          fi
+
+      # One open issue from this workflow at a time: a failure that persists
+      # adds a comment to it instead of a new issue every week.
+      - name: Report the failures
+        if: env.FAILED == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          {
+            echo "The weekly check of published release attestations failed. Run: $RUN_URL"
+            echo
+            cat "$RUNNER_TEMP/report.md"
+          } > "$RUNNER_TEMP/body.md"
+          existing="$(gh issue list --state open --author 'app/github-actions' \
+            --search "\"$ISSUE_TITLE\" in:title" --json number,title \
+            --jq "[.[] | select(.title == \"$ISSUE_TITLE\")][0].number // empty")"
+          if [[ -n "$existing" ]]; then
+            gh issue comment "$existing" --body-file "$RUNNER_TEMP/body.md"
+          else
+            gh issue create --title "$ISSUE_TITLE" --body-file "$RUNNER_TEMP/body.md"
+          fi
+          echo "::error::release attestation check failed, see the report"
+          exit 1
+
+  # Tells the maintainers on Slack, like notify-release-failure in
+  # release.yaml: a red scheduled run and an issue reach nobody who does not
+  # watch the repository. It warns instead of failing when the secret is empty
+  # or the post fails.
+  notify-failure:
+    needs: reverify
+    if: ${{ failure() }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Post to Slack
+        env:
+          SLACK_RELEASE_WEBHOOK: ${{ secrets.SLACK_RELEASE_WEBHOOK }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          text="Release attestation check failed. Run: ${RUN_URL}"
+          if [ -z "${SLACK_RELEASE_WEBHOOK:-}" ]; then
+            echo "::warning::${text}"
+            exit 0
+          fi
+          if ! curl -fsS -X POST -H 'Content-Type: application/json' \
+            --data "$(jq -n --arg t "$text" '{text:$t}')" "$SLACK_RELEASE_WEBHOOK"; then
+            echo "::warning::Slack post failed"
+          fi
