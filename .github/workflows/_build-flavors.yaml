@@ -5,7 +5,9 @@ name: Build flavors (kairos-init base-image smoke matrix)
 # verifies:
 #   1. kairos-init succeeds against BASE_IMAGE with the given
 #      MODEL / TRUSTED_BOOT / PROVIDER / FIPS knobs, and
-#   2. `kairos-init validate` passes on the produced rootfs.
+#   2. `kairos-init validate` passes on the produced rootfs, and
+#   3. `kairos-init check` passes before kairos-init and
+#      `kairos-init check --converted` after it.
 #
 # The kairos-init binary comes from the per-arch tarball artifact
 # _build-kairos-init.yaml uploads ("kairos-init-linux-<arch>"), so
@@ -166,7 +168,14 @@ jobs:
         # os-release; take it from `git describe` on the checked-out
         # ref so cells running against different refs stamp
         # distinguishable versions.
-        run: echo "VERSION=$(git describe --tags --dirty)" >> "$GITHUB_ENV"
+        # A tag build takes the tag's own name: with two tags on one commit
+        # (a rejected release re-cut) git describe returns the first one.
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && -n "${GITHUB_REF_NAME}" ]]; then
+            echo "VERSION=${GITHUB_REF_NAME}" >> "$GITHUB_ENV"
+          else
+            echo "VERSION=$(git describe --tags --dirty)" >> "$GITHUB_ENV"
+          fi
 
       - name: Download kairos-init tarball for ${{ matrix.platform }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2

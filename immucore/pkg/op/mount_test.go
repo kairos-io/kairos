@@ -1,6 +1,8 @@
 package op
 
 import (
+	"context"
+	"errors"
 	"path/filepath"
 	"time"
 
@@ -68,5 +70,17 @@ var _ = Describe("MountOPWithFstab", func() {
 
 		Expect(err).To(MatchError(ContainSubstring("timeout exhausted")))
 		Expect(elapsed).To(BeNumerically(">=", timeout))
+	}, NodeTimeout(time.Minute))
+
+	It("names the source, the target and the last mount error when it times out", func(_ SpecContext) {
+		_, err := MountOPWithFstab(missingDevice, target, "ext4", []string{"ro"}, 50*time.Millisecond)
+
+		Expect(err).To(MatchError(ContainSubstring("timeout exhausted")))
+		Expect(err.Error()).To(ContainSubstring(missingDevice))
+		Expect(err.Error()).To(ContainSubstring(target))
+		cause := errors.Unwrap(err)
+		Expect(cause).ToNot(BeNil())
+		Expect(errors.Is(cause, context.DeadlineExceeded)).To(BeFalse())
+		Expect(err.Error()).To(HaveSuffix(cause.Error()))
 	}, NodeTimeout(time.Minute))
 })

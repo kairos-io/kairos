@@ -17,6 +17,8 @@ limitations under the License.
 package mocks
 
 import (
+	"slices"
+
 	sdkImages "github.com/kairos-io/kairos/v4/sdk/types/images"
 	sdkLogger "github.com/kairos-io/kairos/v4/sdk/types/logger"
 )
@@ -26,12 +28,16 @@ type FakeImageExtractor struct {
 	SideEffect     func(imageRef, destination, platformRef string) error
 	SizeSideEffect func(imageRef, platformRef string) (int64, error)
 	ClientCalls    []ExtractCall
+	// DigestSideEffect overrides the digest ResolveDigest returns.
+	DigestSideEffect func(imageRef string) (string, error)
+	ResolveCalls     []string
 }
 
 type ExtractCall struct {
 	ImageRef    string
 	Destination string
 	PlatformRef string
+	Excludes    []string
 }
 
 func (f *FakeImageExtractor) GetOCIImageSize(imageRef, platformRef string) (int64, error) {
@@ -41,6 +47,19 @@ func (f *FakeImageExtractor) GetOCIImageSize(imageRef, platformRef string) (int6
 	return 0, nil
 }
 
+// ResolveDigest returns a fixed digest for every reference unless DigestSideEffect is set.
+func (f *FakeImageExtractor) ResolveDigest(imageRef string) (string, error) {
+	f.ResolveCalls = append(f.ResolveCalls, imageRef)
+	if f.DigestSideEffect != nil {
+		return f.DigestSideEffect(imageRef)
+	}
+	return FakeDigest, nil
+}
+
+// FakeDigest is what FakeImageExtractor resolves every tag to by default.
+const FakeDigest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+var _ sdkImages.DigestResolver = &FakeImageExtractor{}
 var _ sdkImages.ImageExtractor = &FakeImageExtractor{}
 
 func NewFakeImageExtractor(logger sdkLogger.KairosLogger) *FakeImageExtractor {
@@ -51,7 +70,7 @@ func NewFakeImageExtractor(logger sdkLogger.KairosLogger) *FakeImageExtractor {
 
 func (f *FakeImageExtractor) ExtractImage(imageRef, destination, platformRef string, excludes ...string) error {
 	f.Logger.Debugf("extracting %s to %s in platform %s", imageRef, destination, platformRef)
-	f.ClientCalls = append(f.ClientCalls, ExtractCall{ImageRef: imageRef, Destination: destination, PlatformRef: platformRef})
+	f.ClientCalls = append(f.ClientCalls, ExtractCall{ImageRef: imageRef, Destination: destination, PlatformRef: platformRef, Excludes: excludes})
 	if f.SideEffect != nil {
 		f.Logger.Debugf("running side effect")
 		return f.SideEffect(imageRef, destination, platformRef)
@@ -71,10 +90,11 @@ func (f *FakeImageExtractor) WasCalledWithImageRef(imageRef string) bool {
 }
 
 // WasCalledWithExtractCall is a helper method to confirm that the client was called with the given extract call
-// This matches exactly the calls made to the client in all fields.
+// This matches exactly the calls made to the client in all fields. A nil and an empty Excludes are equal.
 func (f *FakeImageExtractor) WasCalledWithExtractCall(call ExtractCall) bool {
 	for _, c := range f.ClientCalls {
-		if c == call {
+		if c.ImageRef == call.ImageRef && c.Destination == call.Destination &&
+			c.PlatformRef == call.PlatformRef && slices.Equal(c.Excludes, call.Excludes) {
 			return true
 		}
 	}
