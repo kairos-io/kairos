@@ -187,6 +187,7 @@ func (i InstallAction) Run() (err error) {
 		return err
 	}
 	cleanup.Push(func() error { return e.UnmountImage(&i.spec.Active) })
+	activeID := measureRootfsID(i.cfg, &i.spec.Active)
 
 	// Label the image as boot_t: it was just created and does not carry a
 	// label yet, so boot-time components can access it.
@@ -255,6 +256,7 @@ func (i InstallAction) Run() (err error) {
 		return err
 	}
 	recordImageSum(i.cfg, i.spec.Active.File)
+	recordRootfsID(i.cfg, i.spec.Active.File, activeID)
 	// Install Recovery
 	progress.EmitStep(agentrun.StepRecovery)
 	_, err = e.DeployImage(&i.spec.Recovery, false)
@@ -272,6 +274,8 @@ func (i InstallAction) Run() (err error) {
 	e.LabelStateImage(i.spec.Passive.File)
 	recordImageSum(i.cfg, i.spec.Passive.File)
 	recordChecksumPolicy(i.cfg, i.spec.Active.File, i.spec.Recovery.File)
+	// passive.img is a copy of active.img, so it holds the same release.
+	recordRootfsID(i.cfg, i.spec.Passive.File, activeID)
 
 	err = hook.Run(*i.cfg, i.spec, hook.PostInstall...)
 	if err != nil {
