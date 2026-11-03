@@ -72,10 +72,11 @@ const (
 	DracutImmucoreServicePath     = "/usr/lib/dracut/modules.d/28immucore/immucore.service"
 )
 
-// ImmucoreConfigDracut /etc/dracut.conf.d/10-immucore.conf is the dracut config file that is used to build the initramfs
+// ImmucoreConfigDracut /etc/dracut.conf.d/99-immucore.conf is the dracut config file that is used to build the initramfs.
+// Its one parameter is the compressor of the initramfs, see stages.InitrdCompression.
 const ImmucoreConfigDracut = `hostonly_cmdline="no"
 hostonly="no"
-compress="xz"
+compress="%s"
 i18n_install_all="yes"
 show_modules="yes"
 install_items+=" /etc/hosts "
@@ -139,6 +140,18 @@ fi`
 // Wants= behaves identically whenever the unit is present and succeeds.
 // Removing the ordering altogether needs immucore to wait for its own
 // labelled devices first; see kairos-io/kairos#1378.
+//
+// TimeoutStopSec= is what makes the Before= and Conflicts= above hold when the
+// boot really has failed. Stopping the unit is how the switch-root reaches
+// immucore, and the SIGTERM that does it is also what makes immucore paint the
+// boot-failure banner and wait out its reboot countdown. On the default
+// DefaultTimeoutStopSec of 90s the SIGKILL lands before that countdown ends:
+// the unit goes to failed, the Conflicts= is released, and the machine
+// switch-roots into a system with none of its binds instead of rebooting
+// (kairos-io/kairos#5143). 180s clears the banner's 90s plus the settle delay
+// and leaves room for the reboot to take effect, and it still bounds a wedged
+// immucore rather than hanging the initramfs forever. The matching check is in
+// immucore/internal/utils/halt_stop_timeout_internal_test.go.
 const ImmucoreServiceDracut = `[Unit]
 Description=immucore
 DefaultDependencies=no
@@ -152,6 +165,7 @@ Conflicts=initrd-switch-root.target
 Type=oneshot
 RemainAfterExit=yes
 StandardOutput=journal+console
+TimeoutStopSec=180s
 ExecStart=/usr/bin/immucore`
 
 // ImmucoreModuleSetupDracut is the dracut module setup script that is used to install the immucore module and deps
@@ -725,6 +739,11 @@ menuentry "${display_name} (fallback)" --id fallback {
   initrd (loop0)$initramfs
 }
 
+# The recovery entries boot an image from the COS_RECOVERY partition. A disk
+# built with a single system image has none, so only offer them when it exists.
+set recovery_blk=
+search --no-floppy --label --set=recovery_blk COS_RECOVERY
+if [ "${recovery_blk}" ]; then
 menuentry "${display_name} recovery" --id recovery {
   search --no-floppy --label --set=root COS_RECOVERY
   if [ test -s /cOS/recovery.squashfs ]; then
@@ -762,6 +781,7 @@ menuentry "${display_name} state reset (auto)" --id statereset {
   linux (loop0)$kernel $kernelcmd ${extra_cmdline} ${extra_recovery_cmdline} vga=795 nomodeset kairos.reset
   initrd (loop0)$initramfs
 }
+fi
 
 if [ "${menu_blk}" ]; then
   source "(${menu_blk})${custom_menu}"

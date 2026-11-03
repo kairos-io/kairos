@@ -13,7 +13,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/avast/retry-go"
 	"github.com/google/go-tpm/tpm2"
 	"github.com/google/go-tpm/tpm2/transport"
 	"github.com/google/go-tpm/tpm2/transport/linuxtpm"
@@ -21,6 +20,7 @@ import (
 	"github.com/kairos-io/kairos/v4/immucore/internal/constants"
 	"github.com/kairos-io/kairos/v4/sdk/blockdev"
 	sdkConstants "github.com/kairos-io/kairos/v4/sdk/constants"
+	"github.com/kairos-io/kairos/v4/sdk/retry"
 	"github.com/kairos-io/kairos/v4/sdk/state"
 	"golang.org/x/term"
 )
@@ -79,7 +79,9 @@ func BootStateToLabelDevice() string {
 func GetRootDir() string {
 	cmdline, _ := os.ReadFile(GetHostProcCmdline())
 	switch {
-	case state.DetectUKIboot(string(cmdline)):
+	case state.DetectUKIboot(string(cmdline)), state.DetectMicroVM(string(cmdline)):
+		// Under UKI and on a microvm boot immucore moves into the real root
+		// before the stages run.
 		return "/"
 	default:
 		// Default is sysroot for normal no-pivot boot
@@ -169,7 +171,7 @@ func CleanupSlice(slice []string) []string {
 
 // GetTarget gets the target image and device to mount in /sysroot.
 func GetTarget(dryRun bool) (string, string, error) {
-	if IsUKI() {
+	if IsUKI() || IsMicroVM() {
 		return "", "", nil
 	}
 
@@ -231,6 +233,20 @@ func RebootOrWait(msg string, err error) {
 	}
 }
 
+// RebootWithMessage writes msg to every console and restarts the machine. It
+// is for a planned reboot, not a failure: the caller has already told the boot
+// loader what to start next. It blocks if the reboot syscall fails, so the
+// boot never continues past it.
+func RebootWithMessage(msg string) {
+	KLog.Logger.Info().Msg(msg)
+	announceOnConsoles(ConsoleDevices(), msg+" - Rebooting")
+	syscall.Sync()
+	if err := syscall.Reboot(syscall.LINUX_REBOOT_CMD_RESTART); err != nil {
+		KLog.Logger.Err(err).Msg("reboot syscall failed; blocking to avoid boot continuation")
+		select {}
+	}
+}
+
 // failureLine is the operator-facing one-liner for a RebootOrWait failure.
 // err is included because on a headless boot it is the only diagnostic there
 // is: the structured log goes to the journal, which nobody can read from a
@@ -271,6 +287,21 @@ func SystemdBooted() bool {
 	st, err := os.Stat("/run/systemd/system")
 	return err == nil && st.IsDir()
 }
+
+// haltBannerSettle is how long HaltWithBanner waits before it paints, and
+// haltBannerGrace is how long the painted banner then waits for a key press
+// before it reboots the machine. Together they are how long immucore has to
+// keep running after it has decided the boot failed.
+//
+// They are constants rather than literals because the dracut unit has to
+// outlive them. When the halt is triggered by a SIGTERM, systemd has already
+// armed TimeoutStopSec= on immucore.service, and a SIGKILL that lands first
+// turns the promised reboot into a switch-root into a half-mounted system
+// (kairos-io/kairos#5143). ImmucoreServiceDracut is tested against both.
+const (
+	haltBannerSettle = 1 * time.Second
+	haltBannerGrace  = 90 * time.Second
+)
 
 // HaltWithBanner is the operator-facing halt used by boot-blocking
 // configuration errors (render the screen with RenderFailureScreen). Unlike
@@ -337,10 +368,10 @@ func HaltWithBanner(banner, logMsg string, err error) {
 	// to land before we draw over them. No periodic refresh — with the
 	// ticker disabled nothing else writes to the console, and repainting
 	// just flickers.
-	const grace = 90 * time.Second
+	grace := haltBannerGrace
 	footer := fmt.Sprintf("\n>>> Press any key to reboot now."+
 		"\n>>> Without input the system reboots automatically in %d seconds.\n", int(grace.Seconds()))
-	time.Sleep(1 * time.Second)
+	time.Sleep(haltBannerSettle)
 	paintBanner(consoles, banner+footer)
 
 	keyPressed := make(chan struct{}, 1)
@@ -494,13 +525,24 @@ func waitForKeyOn(dev string, done chan<- struct{}) {
 
 // DisableImmucore identifies if we need to be disabled
 // We disable if we boot from CD, netboot, squashfs recovery or have the rd.cos.disable stanza in cmdline.
+//
+// Matches whole cmdline tokens, not substrings: a value that only contains
+// one of the words, such as systemd.hostname=netbootsrv or a hostname in
+// dracut's ip= stanza, must not turn immucore off on an installed system.
 func DisableImmucore() bool {
 	cmdline, _ := os.ReadFile(GetHostProcCmdline())
-	cmdlineS := string(cmdline)
 
-	return strings.Contains(cmdlineS, "live:LABEL") || strings.Contains(cmdlineS, "live:CDLABEL") ||
-		strings.Contains(cmdlineS, "netboot") || strings.Contains(cmdlineS, "rd.cos.disable") ||
-		strings.Contains(cmdlineS, "rd.immucore.disable")
+	for _, tok := range strings.Fields(string(cmdline)) {
+		if strings.HasPrefix(tok, "root=live:LABEL") || strings.HasPrefix(tok, "root=live:CDLABEL") {
+			return true
+		}
+		key, _, _ := strings.Cut(tok, "=")
+		switch key {
+		case "netboot", "rd.cos.disable", "rd.immucore.disable":
+			return true
+		}
+	}
+	return false
 }
 
 // RootRW tells us if the mode to mount root.
@@ -645,8 +687,10 @@ func detectWriteProtected() bool {
 	// runs. Live media must not carry it at all, or booting an installer ISO
 	// on a unit with a frozen disk attached would write the sentinel and skip
 	// the cdrom datasource stage. In-RAM boots carry live:LABEL on the cmdline
-	// too, which is why DisableImmucore alone is not the test.
-	if IsUKI() || (!BootInRAM() && DisableImmucore()) {
+	// too, which is why DisableImmucore alone is not the test. A microvm guest
+	// has no Kairos disk at all: probing would wait for labels that cannot
+	// appear, and a forced answer would skip its datasource stages.
+	if IsUKI() || IsMicroVM() || (!BootInRAM() && DisableImmucore()) {
 		KLog.Logger.Debug().Msg("Read-only media layout is not applicable to this boot; not probing")
 		return false
 	}
@@ -683,13 +727,13 @@ func detectWriteProtected() bool {
 			}
 			return errors.New("no candidate device answered")
 		},
-		retry.Delay(writeProtectedRetryDelay),
-		retry.Attempts(writeProtectedRetryAttempts),
-		retry.DelayType(retry.FixedDelay),
-		retry.LastErrorOnly(true),
-		retry.OnRetry(func(n uint, _ error) {
-			KLog.Logger.Debug().Uint("try", n).Msg("No block device has answered whether it is read-only yet, waiting for udev")
-		}),
+		retry.Config{
+			Attempts: writeProtectedRetryAttempts,
+			Delay:    retry.Fixed(writeProtectedRetryDelay),
+			OnRetry: func(n uint, _ error) {
+				KLog.Logger.Debug().Uint("try", n).Msg("No block device has answered whether it is read-only yet, waiting for udev")
+			},
+		},
 	)
 	if err != nil {
 		// Nothing answered. Report writable, which is what every install before
@@ -724,12 +768,13 @@ func GetState() string {
 			}
 			return nil
 		},
-		retry.Delay(1*time.Second),
-		retry.Attempts(10),
-		retry.DelayType(retry.FixedDelay),
-		retry.OnRetry(func(n uint, _ error) {
-			KLog.Logger.Debug().Uint("try", n).Msg("Cannot get state label, retrying")
-		}),
+		retry.Config{
+			Attempts: 10,
+			Delay:    retry.Fixed(1 * time.Second),
+			OnRetry: func(n uint, _ error) {
+				KLog.Logger.Debug().Uint("try", n).Msg("Cannot get state label, retrying")
+			},
+		},
 	)
 	if err != nil {
 		KLog.Logger.Panic().Err(err).Msg("Could not get state label")
@@ -737,6 +782,23 @@ func GetState() string {
 
 	KLog.Logger.Debug().Str("what", label).Msg("Get state label")
 	return filepath.Join("/dev/disk/by-label/", label)
+}
+
+// IsMicroVM reports whether this boot selected the microvm mode on the kernel
+// command line.
+func IsMicroVM() bool {
+	cmdline, err := os.ReadFile(GetHostProcCmdline())
+	if err != nil {
+		return false
+	}
+	return state.DetectMicroVM(string(cmdline))
+}
+
+// RootIsFinal reports whether immucore runs inside the root the system will
+// boot, and not in an initramfs next to a /sysroot. That is the case under UKI
+// and on a microvm boot.
+func RootIsFinal() bool {
+	return IsUKI() || IsMicroVM()
 }
 
 func IsUKI() bool {

@@ -32,7 +32,7 @@ func TestResolveExactVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got, err := catalog.Resolve("git", "2.54.0", "amd64")
+	got, err := catalog.Resolve("git", "2.54.0", "amd64", Host{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +54,7 @@ func TestResolveLatestVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got, err := catalog.Resolve("git", "", "arm64")
+	got, err := catalog.Resolve("git", "", "arm64", Host{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +82,7 @@ func TestResolveRejectsMissingCatalogEntries(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = catalog.Resolve(tt.layer, tt.version, tt.arch)
+			_, err = catalog.Resolve(tt.layer, tt.version, tt.arch, Host{})
 			if err == nil || !strings.Contains(err.Error(), tt.wantInErr) {
 				t.Fatalf("Resolve() error = %v, want error containing %q", err, tt.wantInErr)
 			}
@@ -112,7 +112,7 @@ func TestResolveRejectsInvalidOCIReferences(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = catalog.Resolve("git", "", "amd64")
+			_, err = catalog.Resolve("git", "", "amd64", Host{})
 			if err == nil {
 				t.Fatalf("Resolve() accepted invalid OCI reference %q", tt.oci)
 			}
@@ -153,7 +153,7 @@ func TestResolveSaysNothingIsPublishedRatherThanBlamingTheArchitecture(t *testin
 		t.Fatal(err)
 	}
 
-	_, err = catalog.Resolve("git", "", "amd64")
+	_, err = catalog.Resolve("git", "", "amd64", Host{})
 	if err == nil {
 		t.Fatal("Resolve() succeeded on a layer that publishes no extension image")
 	}

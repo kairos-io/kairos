@@ -150,6 +150,13 @@ var ErrAlreadyMounted = errors.New("already mounted")
 // the rootfs is still mounted read-only at that point in the boot.
 var ErrMountTargetMissing = errors.New("mount target does not exist and could not be created")
 
+// ErrMountTargetIsSymlink is returned when a bind mountpoint is a symlink.
+// mount(2) resolves the link, so the bind would land on the target rather than
+// on the path that was asked for, which is a different path and, when the link
+// points inside the image, image content that the persistent state would then
+// shadow for the life of the machine.
+var ErrMountTargetIsSymlink = errors.New("mount target is a symlink")
+
 const (
 	OpCustomMounts         = "custom-mount"
 	OpDiscoverState        = "discover-state"
@@ -198,6 +205,26 @@ const (
 	// writable install keeps exactly the graph it had. See
 	// MountPersistentSnapshotDagStep.
 	OpPersistentSnapshot = "persistent-snapshot"
+	// OpMicroVMInit hands the boot over to the init of the real root on a
+	// microvm boot, where immucore is the init of the initramfs.
+	OpMicroVMInit = "microvm-init"
+	// MicroVMSentinelName is the sentinel written under /run/cos/ on a microvm
+	// boot. It is the BootState sentinel of that mode, not an additive one.
+	MicroVMSentinelName = "microvm_mode"
+	// MicroVMImageDir is where the read-only system image is mounted on a
+	// microvm boot. It is the path dracut's live module uses for the same
+	// thing, which the rest of the tree already treats as "the image".
+	MicroVMImageDir = "/run/rootfsbase"
+	// MicroVMOverlayDir is the tmpfs that holds the upper and work directories
+	// of the root overlay on a microvm boot. Every write the guest makes to
+	// its root lands here, in RAM.
+	MicroVMOverlayDir = "/run/microvm"
+	// MicroVMSysroot is where the root overlay is assembled before immucore
+	// moves into it.
+	MicroVMSysroot = "/sysroot"
+	// MicroVMPivotedEnv is set for the immucore that is started from the real
+	// root once the first one has moved into it.
+	MicroVMPivotedEnv = "IMMUCORE_MICROVM_PIVOTED"
 	// InRAMSentinelName is the extra sentinel file written under /run/cos/ when
 	// the kairos.ram workflow is active. It is additive: WriteSentinelDagStep
 	// still writes the BootState-driven sentinel (which is active_mode for
