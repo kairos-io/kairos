@@ -228,6 +228,13 @@ are three levels of customization, from lightest to heaviest.
 
 ### 1. Add fields without writing an installer — provider plugins
 
+Providers that configure the install rather than add questions handle
+`agent.install`, which every install publishes before it starts: unattended
+(`install.auto`), `kairos-agent manual-install`, and the ones this installer
+starts. Its payload carries a `type` field, `auto`, `manual` or `interactive`,
+so a provider can answer differently for an install a person is driving.
+`agent.interactive-install` below is only the question list for the wizard.
+
 The installer asks Kairos *providers* for extra questions to show, so a distro or
 product can extend the flow without touching the installer at all.
 

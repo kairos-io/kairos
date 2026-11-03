@@ -1,0 +1,11 @@
+name: fixture
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: docker/build-push-action@v7
+        with:
+          push: false
+          provenance: mode=max
+      - run: docker buildx build --provenance=mode=max -t example/image .

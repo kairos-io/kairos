@@ -19,6 +19,9 @@ import (
 // build steps in kairos-init/pkg/stages/steps_init.go test the same path.
 const networkdBinary = "/usr/lib/systemd/systemd-networkd"
 
+// kernelCmdline is where the DHCP stages read the kernel arguments from.
+const kernelCmdline = "/proc/cmdline"
+
 type networkStage struct {
 	Name     string `yaml:"name"`
 	If       string `yaml:"if"`
@@ -112,9 +115,11 @@ var _ = Describe("NetworkConfig", func() {
 		root := GinkgoT().TempDir()
 		Expect(os.MkdirAll(filepath.Join(root, "usr/lib/systemd"), 0o755)).To(Succeed())
 
-		// The guard hardcodes an absolute path, so point the test at a copy
+		// The guard hardcodes absolute paths, so point the test at copies
 		// rooted in the temp dir rather than at the machine running the suite.
 		rooted := strings.ReplaceAll(guard, networkdBinary, filepath.Join(root, networkdBinary))
+		rooted = strings.ReplaceAll(rooted, kernelCmdline, filepath.Join(root, "cmdline"))
+		Expect(os.WriteFile(filepath.Join(root, "cmdline"), []byte("root=LABEL=COS_ACTIVE ro\n"), 0o600)).To(Succeed())
 
 		Expect(exec.Command("sh", "-c", rooted).Run()).To(HaveOccurred(),
 			"guard passed with no daemon installed")
@@ -123,6 +128,65 @@ var _ = Describe("NetworkConfig", func() {
 		Expect(exec.Command("sh", "-c", rooted).Run()).To(Succeed(),
 			"guard failed with the daemon installed")
 	})
+
+	// The DHCP files sort before anything systemd-network-generator writes
+	// from a kernel ip= argument, so with them in place a static address on
+	// the command line is replaced by a DHCP lease, or by nothing where no
+	// DHCP server answers. Both stages that write the files have to stand
+	// down for a static address, and only for that: the autoconfiguration
+	// forms of ip= are a request for exactly what the files do.
+	DescribeTable("writes the DHCP files unless the kernel command line sets a static address",
+		func(cmdline string, writes bool) {
+			root := GinkgoT().TempDir()
+			Expect(os.MkdirAll(filepath.Join(root, "usr/lib/systemd"), 0o755)).To(Succeed())
+			Expect(os.WriteFile(filepath.Join(root, networkdBinary), []byte("#!/bin/sh\n"), 0o755)).To(Succeed())
+			Expect(os.WriteFile(filepath.Join(root, "cmdline"), []byte(cmdline+"\n"), 0o600)).To(Succeed())
+
+			checked := 0
+			for _, stage := range networkStages() {
+				if !touchesNetworkd(stage) {
+					continue
+				}
+				Expect(stage.If).To(ContainSubstring(kernelCmdline),
+					"stage %q writes the DHCP files without reading the kernel command line", stage.Name)
+				rooted := strings.ReplaceAll(stage.If, networkdBinary, filepath.Join(root, networkdBinary))
+				rooted = strings.ReplaceAll(rooted, kernelCmdline, filepath.Join(root, "cmdline"))
+
+				// Run it where there are files to match: a word of the
+				// command line must not be expanded against them.
+				guard := exec.Command("sh", "-c", rooted)
+				guard.Dir = root
+				err := guard.Run()
+				if writes {
+					Expect(err).ToNot(HaveOccurred(), "stage %q is skipped for %q", stage.Name, cmdline)
+				} else {
+					Expect(err).To(HaveOccurred(), "stage %q runs for %q", stage.Name, cmdline)
+				}
+				checked++
+			}
+			Expect(checked).To(Equal(2), "expected the rootfs.before and initramfs DHCP stages")
+		},
+		Entry("no ip= at all", "root=LABEL=COS_ACTIVE ro console=ttyS0", true),
+		Entry("the kernel form with every field", "ip=10.0.0.2::10.0.0.1:255.255.255.0:host:eth0:off", false),
+		Entry("the kernel form with no interface", "ip=10.0.0.2::10.0.0.1:255.255.255.0:host::off", false),
+		Entry("autoconfiguration set to none", "ip=10.0.0.2::10.0.0.1:24:host:eth0:none", false),
+		Entry("autoconfiguration left empty", "ip=10.0.0.2::10.0.0.1:255.255.255.0:host:eth0", false),
+		Entry("an address and nothing else", "ip=10.0.0.2", false),
+		Entry("further fields after autoconfiguration", "ip=10.0.0.2::10.0.0.1:255.255.255.0:host:eth0:off:10.0.0.53", false),
+		Entry("an IPv6 address", "ip=[2001:db8::2]::[2001:db8::1]:64:host:eth0:none", false),
+		Entry("a static address among other arguments", "console=ttyS0 ip=10.0.0.2::10.0.0.1:255.255.255.0:host:eth0:off quiet", false),
+		Entry("one static interface and one on DHCP", "ip=eth1:dhcp ip=10.0.0.2::10.0.0.1:255.255.255.0:host:eth0:none", false),
+		Entry("ip=dhcp", "ip=dhcp", true),
+		Entry("ip=on", "ip=on", true),
+		Entry("ip=any", "ip=any", true),
+		Entry("ip=off", "ip=off", true),
+		Entry("DHCP with the leading fields empty", "ip=::::::dhcp", true),
+		Entry("DHCP on a named interface", "ip=eth0:dhcp", true),
+		Entry("IPv6 autoconfiguration", "ip=auto6", true),
+		Entry("an address offered as a hint to DHCP", "ip=10.0.0.2::10.0.0.1:255.255.255.0:host:eth0:dhcp", true),
+		Entry("another argument that ends in ip=", "nfsip=10.0.0.2 rd.neednet=1", true),
+		Entry("a word the shell would expand", "c* ip=dhcp", true),
+	)
 
 	// Only RHEL's PRETTY_NAME contains "Red Hat", and yip matches only_os
 	// against PRETTY_NAME. A stage meant for the whole family has to name the

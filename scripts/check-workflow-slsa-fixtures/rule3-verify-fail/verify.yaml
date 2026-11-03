@@ -1,0 +1,10 @@
+name: fixture
+on: push
+jobs:
+  verify-only:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - uses: sigstore/cosign-installer@v4
+      - run: cosign verify example/image@sha256:0

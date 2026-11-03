@@ -1,7 +1,13 @@
 name: "Start agent"
 stages:
   boot:
-    - if: '[ ! -f "/run/cos/recovery_mode" ]'
+    # Fallback only. The initramfs stage below writes and enables the unit in
+    # the root the system is about to start from, so systemd starts the agent
+    # with multi-user.target and this stage has nothing to do. Running
+    # systemctl enable here makes PID 1 reload all its units in the middle of
+    # the boot, so it is kept for the one case that needs it: a boot where the
+    # unit did not get enabled before systemd started.
+    - if: '[ ! -f "/run/cos/recovery_mode" ] && [ ! -L "/etc/systemd/system/multi-user.target.wants/kairos-agent.service" ]'
       only_service_manager: "systemd"
       files:
         - &agent-service

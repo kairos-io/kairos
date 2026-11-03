@@ -5,15 +5,22 @@
 name: "Default config"
 stages:
   initramfs:
-    - name: "Generate host keys"
-      # First-boot only: generate ed25519 (preferred) and RSA-4096
-      # (compatibility fallback) host keys. ECDSA is intentionally
-      # omitted because bundled.SshdHardeningConfig does not advertise
-      # ecdsa-sha2-* in HostKeyAlgorithms, so any ECDSA key would be
-      # dead weight. /etc/ssh is on the persistent overlay (see
-      # 00_rootfs.yaml) so once created the keys survive reboots.
-      # Guard each keygen with `test -f` so later boots do not clobber
-      # the fingerprints clients pinned via TOFU.
+    # Host keys are generated at boot, never shipped in the image. ECDSA is
+    # intentionally not generated. Each keygen is guarded with `test -f` so
+    # later boots do not clobber the fingerprints clients pinned via TOFU.
+    - name: "Generate ed25519 host key"
       commands:
-        - test -f /etc/ssh/ssh_host_rsa_key     || ssh-keygen -t rsa -b 4096 -f /etc/ssh/ssh_host_rsa_key -N ''
         - test -f /etc/ssh/ssh_host_ed25519_key || ssh-keygen -t ed25519 -f /etc/ssh/ssh_host_ed25519_key -N ''
+    # The RSA-4096 key is the fallback for clients without ed25519. Finding
+    # its primes takes from under a second to several seconds, which is paid
+    # once on an installed system: /etc/ssh is on the persistent partition
+    # (see 00_rootfs.yaml), so the key survives reboots. The modes below boot
+    # without the persistent partition, so there the key would be generated
+    # again on every boot and thrown away with the RAM overlay it was written
+    # to. Those boots get the ed25519 key only. The list is the modes for
+    # which 00_rootfs.yaml leaves the persistent partition out, plus live
+    # mode, where immucore does not mount it.
+    - name: "Generate RSA host key"
+      if: '[ ! -e /run/cos/live_mode ] && [ ! -e /run/cos/recovery_mode ] && [ ! -e /run/cos/autoreset_mode ] && [ ! -e /run/cos/uki_install_mode ]'
+      commands:
+        - test -f /etc/ssh/ssh_host_rsa_key || ssh-keygen -t rsa -b 4096 -f /etc/ssh/ssh_host_rsa_key -N ''

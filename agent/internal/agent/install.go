@@ -9,7 +9,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -101,7 +103,36 @@ func ManualInstall(c, sourceImgURL, device string, reboot, poweroff, strictValid
 		return err
 	}
 
-	return RunInstall(cc)
+	cc, err = announceInstall(cc, manualInstallType(), func() ([]collector.Option, error) {
+		configSource, err := prepareConfiguration(c)
+		if err != nil {
+			return nil, err
+		}
+		opts := []collector.Option{
+			collector.Readers(configSource, strings.NewReader(cliConf), strings.NewReader(cliConfManualArgs)),
+			collector.MergeBootLine,
+			collector.StrictValidation(strictValidations),
+		}
+		if useDefaultDirs {
+			opts = append(opts, collector.Directories(constants.GetUserConfigDirs()...))
+		}
+		return opts, nil
+	})
+	if err != nil {
+		return err
+	}
+
+	return runInstallFn(cc)
+}
+
+// manualInstallType is the type agent.install carries for manual-install: the
+// installer frontends say they started it through the environment, anything
+// else is a person or a script running the command.
+func manualInstallType() string {
+	if os.Getenv(events.EnvInstallType) == events.InstallTypeInteractive {
+		return events.InstallTypeInteractive
+	}
+	return events.InstallTypeManual
 }
 
 // autoInstallRequested reports whether the config asks to be installed without
@@ -110,9 +141,94 @@ func autoInstallRequested(cc *sdkConfig.Config) bool {
 	return cc != nil && cc.Install != nil && cc.Install.Auto
 }
 
-// runInstallFn is a seam so a spec can assert AutoInstall took the unattended
-// branch without running a real installation against a real disk.
+// runInstallFn is a seam so a spec can assert AutoInstall and ManualInstall
+// reached the install without running a real installation against a real
+// disk.
 var runInstallFn = RunInstall
+
+// publishInstall sends agent.install to the providers on the bus and returns
+// the data each of them answered with. A provider that fails the event does
+// not end the process: its error is returned with the answers of the others.
+// With no provider registered it sends nothing and returns nothing.
+func publishInstall(payload events.InstallPayload) ([]string, error) {
+	bus.Manager.Initialize()
+	if !bus.Manager.HasRegisteredPlugins() {
+		return nil, nil
+	}
+
+	// The bus has no way to drop a listener, so this one stops collecting
+	// once the publish below is over and a later publish does not reach it.
+	// The providers answer concurrently, hence the lock.
+	var (
+		mu        sync.Mutex
+		answers   []string
+		listening = true
+	)
+	bus.Manager.Response(events.EventInstall, func(_ *pluggable.Plugin, r *pluggable.EventResponse) {
+		mu.Lock()
+		defer mu.Unlock()
+		if listening && !r.Errored() && r.Data != "" {
+			answers = append(answers, r.Data)
+		}
+	})
+
+	err := bus.Manager.PublishCollectingErrors(events.EventInstall, payload)
+
+	mu.Lock()
+	defer mu.Unlock()
+	listening = false
+	return answers, err
+}
+
+// withEventConfig scans the config again with the cloud config a provider
+// answered agent.install with laid over it. A cloud config that does not scan
+// is reported and the config in hand is kept.
+func withEventConfig(cc *sdkConfig.Config, cloudConfig string, opts ...collector.Option) *sdkConfig.Config {
+	newcc, err := config.Scan(append(opts, collector.Overwrites(cloudConfig), collector.NoLogs)...)
+	if err != nil {
+		fmt.Printf("WARNING: ignoring the cloud-config sent with the install event: %s\n", err)
+		return cc
+	}
+	return newcc
+}
+
+// announceInstall publishes agent.install, tagged with how the install was
+// started, for an install that is about to run and returns the config to install, with the cloud config of any
+// provider that answered with one laid over it. scanOpts gives the options
+// the config was scanned with; it is a function because a reader can only be
+// read once. A provider that fails the event does not stop the install: the
+// error is reported and the answers that did come back are still applied.
+func announceInstall(cc *sdkConfig.Config, installType string, scanOpts func() ([]collector.Option, error)) (*sdkConfig.Config, error) {
+	configStr, err := cc.Collector.String()
+	if err != nil {
+		return cc, err
+	}
+
+	answers, err := publishInstall(events.InstallPayload{Config: configStr, Type: installType})
+	if err != nil {
+		fmt.Printf("WARNING: ignoring the error from the install event: %s\n", err)
+	}
+
+	for _, data := range answers {
+		r := map[string]string{}
+		if err := json.Unmarshal([]byte(data), &r); err != nil {
+			fmt.Println(err)
+			continue
+		}
+		cloudConfig, exists := r["cc"]
+		if !exists {
+			continue
+		}
+		opts, err := scanOpts()
+		if err != nil {
+			fmt.Printf("WARNING: ignoring the cloud-config sent with the install event: %s\n", err)
+			continue
+		}
+		cc = withEventConfig(cc, cloudConfig, opts...)
+	}
+
+	return cc, nil
+}
 
 // startGetty puts a login back on tty1, which is what both install
 // entrypoints do when they are done drawing on the console.
@@ -121,6 +237,32 @@ func startGetty() {
 	if err == nil {
 		_ = svc.Start() //nolint:errcheck
 	}
+}
+
+// exitOnInstallSignal makes SIGINT and SIGTERM end an install that is already
+// running: it gives tty1 back and then exits with the conventional 128+signal
+// code. The handler used to only start the getty and return, which left the
+// signals captured for the rest of the run, so the "press Ctrl+C to cancel"
+// grace period before a reboot could not cancel anything and a service stop
+// had to wait for SIGKILL.
+func exitOnInstallSignal() {
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		handleInstallSignal(<-sigs, startGetty, os.Exit)
+	}()
+}
+
+// handleInstallSignal runs getty and then exit with 128+signal. Both are
+// parameters so a spec can run it without starting a service or ending the
+// test process.
+func handleInstallSignal(sig os.Signal, getty func(), exit func(int)) {
+	getty()
+	code := 1
+	if s, ok := sig.(syscall.Signal); ok {
+		code = 128 + int(s)
+	}
+	exit(code)
 }
 
 // AutoInstall performs the unattended installation a config asks for with
@@ -160,9 +302,18 @@ func AutoInstall(sourceImgURL string, allowInsecureRegistries bool, dir ...strin
 	// it earlier left interactive-install with the default kill disabled and a
 	// handler whose only act is to start a getty on the console the installer
 	// TUI is drawing on.
-	utils.OnSignal(func() {
-		startGetty()
-	}, syscall.SIGINT, syscall.SIGTERM)
+	exitOnInstallSignal()
+
+	cc, err = announceInstall(cc, events.InstallTypeAuto, func() ([]collector.Option, error) {
+		return []collector.Option{
+			collector.Directories(dir...),
+			collector.Readers(strings.NewReader(generateInstallConfForCLIArgs(sourceImgURL, allowInsecureRegistries))),
+			collector.MergeBootLine,
+		}, nil
+	})
+	if err != nil {
+		return true, cc, nil, err
+	}
 
 	if err := runInstallFn(cc); err != nil {
 		return true, cc, nil, err
@@ -183,9 +334,7 @@ func AutoInstall(sourceImgURL string, allowInsecureRegistries bool, dir ...strin
 // it again once the screen is drawn.
 func Install(cc *sdkConfig.Config, scanErr error, sourceImgURL string, allowInsecureRegistries bool, dir ...string) error {
 	bus.Manager.Initialize()
-	utils.OnSignal(func() {
-		startGetty()
-	}, syscall.SIGINT, syscall.SIGTERM)
+	exitOnInstallSignal()
 
 	tk := ""
 	r := map[string]string{}
@@ -205,7 +354,7 @@ func Install(cc *sdkConfig.Config, scanErr error, sourceImgURL string, allowInse
 		cloudConfig, exists := r["cc"]
 		if exists {
 			// Re-read the full config and add the config coming from the event
-			cc, _ = config.Scan(collector.Directories(dir...), collector.Overwrites(cloudConfig), collector.MergeBootLine, collector.NoLogs)
+			cc = withEventConfig(cc, cloudConfig, collector.Directories(dir...), collector.MergeBootLine)
 		}
 	})
 

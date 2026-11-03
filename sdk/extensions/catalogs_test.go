@@ -72,7 +72,7 @@ func TestResolveSemverConstraint(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.constraint, func(t *testing.T) {
-			got, err := catalog.Resolve("git", tt.constraint, "amd64")
+			got, err := catalog.Resolve("git", tt.constraint, "amd64", Host{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -86,7 +86,7 @@ func TestResolveSemverConstraint(t *testing.T) {
 func TestResolveConstraintThatMatchesNothing(t *testing.T) {
 	catalog := parseCatalogs(t, hadronCatalog)[0]
 
-	_, err := catalog.Resolve("git", ">= 4.0", "amd64")
+	_, err := catalog.Resolve("git", ">= 4.0", "amd64", Host{})
 	if err == nil {
 		t.Fatal("Resolve(git, >= 4.0) succeeded, want an error")
 	}
@@ -102,7 +102,7 @@ func TestResolveConstraintThatMatchesNothing(t *testing.T) {
 func TestResolveNonSemverTags(t *testing.T) {
 	catalog := parseCatalogs(t, hadronCatalog)[0]
 
-	got, err := catalog.Resolve("vendor-tool", "stable", "amd64")
+	got, err := catalog.Resolve("vendor-tool", "stable", "amd64", Host{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +110,7 @@ func TestResolveNonSemverTags(t *testing.T) {
 		t.Fatalf("Resolve(vendor-tool, stable) = %q, want %q", got.Version, "stable")
 	}
 
-	if _, err := catalog.Resolve("vendor-tool", "nightly", "amd64"); err == nil {
+	if _, err := catalog.Resolve("vendor-tool", "nightly", "amd64", Host{}); err == nil {
 		t.Fatal("Resolve(vendor-tool, nightly) succeeded, want an error")
 	}
 }
@@ -119,7 +119,7 @@ func TestCatalogsFirstWins(t *testing.T) {
 	// The private catalog is listed first, so its git shadows the default one.
 	catalogs := parseCatalogs(t, privateCatalog, hadronCatalog)
 
-	got, shadowed, err := catalogs.Resolve("git", "", "amd64")
+	got, shadowed, err := catalogs.Resolve("git", "", "amd64", Host{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,7 +135,7 @@ func TestCatalogsAreAdditive(t *testing.T) {
 	catalogs := parseCatalogs(t, hadronCatalog, privateCatalog)
 
 	// A name only the later catalog has still resolves.
-	got, shadowed, err := catalogs.Resolve("in-house", "", "amd64")
+	got, shadowed, err := catalogs.Resolve("in-house", "", "amd64", Host{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +147,7 @@ func TestCatalogsAreAdditive(t *testing.T) {
 	}
 
 	// A name only the earlier catalog has resolves too.
-	if _, _, err := catalogs.Resolve("vendor-tool", "", "amd64"); err != nil {
+	if _, _, err := catalogs.Resolve("vendor-tool", "", "amd64", Host{}); err != nil {
 		t.Fatalf("Resolve(vendor-tool): %v", err)
 	}
 }
@@ -155,7 +155,7 @@ func TestCatalogsAreAdditive(t *testing.T) {
 func TestCatalogsErrorNamesEveryReason(t *testing.T) {
 	catalogs := parseCatalogs(t, hadronCatalog, privateCatalog)
 
-	_, _, err := catalogs.Resolve("nowhere", "", "amd64")
+	_, _, err := catalogs.Resolve("nowhere", "", "amd64", Host{})
 	if err == nil {
 		t.Fatal("Resolve(nowhere) succeeded, want an error")
 	}
@@ -169,7 +169,7 @@ func TestCatalogsErrorNamesEveryReason(t *testing.T) {
 }
 
 func TestCatalogsWithNoneConfigured(t *testing.T) {
-	_, _, err := Catalogs{}.Resolve("git", "", "amd64")
+	_, _, err := Catalogs{}.Resolve("git", "", "amd64", Host{})
 	if err == nil || !strings.Contains(err.Error(), "no catalog is configured") {
 		t.Fatalf("Resolve with no catalogs = %v, want it to say no catalog is configured", err)
 	}
