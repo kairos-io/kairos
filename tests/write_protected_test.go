@@ -58,6 +58,8 @@ var _ = Describe("kairos write-protected media", Label("write-protected"), func(
 			Expect(out).To(ContainSubstring("/dev/mapper/kairos-persistent"), out)
 			Expect(out).To(ContainSubstring("ext4"), out)
 			Expect(out).To(MatchRegexp(`\brw\b`), out)
+			// Lazy inode table zeroing would fill the tmpfs COW store.
+			Expect(out).To(ContainSubstring("noinit_itable"), out)
 		})
 
 		By("checking the snapshot is active and its store is a tmpfs", func() {

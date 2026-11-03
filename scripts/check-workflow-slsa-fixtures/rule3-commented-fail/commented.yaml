@@ -1,0 +1,11 @@
+name: fixture
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - run: |
+          # cosign sign example/image@sha256:0
+          make build

@@ -68,6 +68,14 @@ func (k CopyLogs) Run(c sdkConfig.Config, _ sdkSpec.Spec) error {
 		}
 	}()
 
+	// The initramfs stage reads /usr/local/cloud-config before anything after
+	// the pivot creates it, and this is the last point where install and
+	// reset have persistent mounted after it was formatted or encrypted.
+	cloudConfig := filepath.Join(constants.PersistentDir, "cloud-config")
+	if err := fsutils.MkdirAll(c.Fs, cloudConfig, constants.DirPerm); err != nil {
+		c.Logger.Warnf("could not create /usr/local/cloud-config on the persistent partition: %s", err)
+	}
+
 	// Create the directory on persistent
 	varLog := filepath.Join(constants.PersistentDir, ".state", "var-log.bind")
 

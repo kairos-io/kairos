@@ -35,13 +35,13 @@ const (
 	serviceSSHD              = "sshd"
 )
 
-// osDracutFamilies is the yip OnlyIfOs value for "every distribution whose
+// OSDracutFamilies is the yip OnlyIfOs value for "every distribution whose
 // initramfs is built by dracut", which is every supported one except Alpine.
 // The stages that write dracut config, dracut modules or units into the
 // initramfs all gate on it, so they share the constant rather than five
 // copies of a regex that has to be edited in lockstep when a distribution is
 // added.
-const osDracutFamilies = `Ubuntu.*|Debian.*|Fedora.*|CentOS.*|Red\sHat.*|Rocky.*|AlmaLinux.*|Oracle\sLinux.*|[Oo]penSUSE.*|SUSE.*|Hadron.*`
+const OSDracutFamilies = `Ubuntu.*|Debian.*|Fedora.*|CentOS.*|Red\sHat.*|Rocky.*|AlmaLinux.*|Oracle\sLinux.*|[Oo]penSUSE.*|SUSE.*|Hadron.*`
 
 // Paths, relative to the root of the image being built, that tell which
 // network daemons the initramfs can use.
@@ -52,6 +52,10 @@ const (
 	resolvectlBinary      = "usr/bin/resolvectl"
 	dracutModulesDir      = "usr/lib/dracut/modules.d"
 )
+
+// InitrdDracutOS is the yip OnlyIfOs value of the stage that builds the initramfs
+// with dracut. It also matches SLES, which OSDracutFamilies leaves out.
+const InitrdDracutOS = "Ubuntu.*|Debian.*|Fedora.*|CentOS.*|Red\\sHat.*|Rocky.*|AlmaLinux.*|Oracle\\sLinux.*|SLES.*|[Oo]penSUSE.*|SUSE.*|Hadron.*"
 
 // GetInitrdStage Returns the initrd stage
 // This stage cleans up any existing initrd files and creates a new one
@@ -108,7 +112,7 @@ func GetInitrdStage(_ values.System, logger logger.KairosLogger) ([]schema.Stage
 		stage = append(stage, []schema.Stage{
 			{
 				Name:     "Create new initrd",
-				OnlyIfOs: "Ubuntu.*|Debian.*|Fedora.*|CentOS.*|Red\\sHat.*|Rocky.*|AlmaLinux.*|Oracle\\sLinux.*|SLES.*|[Oo]penSUSE.*|SUSE.*|Hadron.*",
+				OnlyIfOs: InitrdDracutOS,
 				Commands: []string{
 					fmt.Sprintf("depmod -a %s", kernel),
 					dracutCmd,
@@ -211,10 +215,15 @@ func GetKairosReleaseStage(sis values.System, log logger.KairosLogger) []schema.
 	}
 
 	// Todo: Change this to allow getting info from several providers? No idea how to store it, the current below is only for k3s/k0s I think
-	versionInfo, err := getProviderInfo(log)
-	if err == nil && versionInfo.Provider != "" && versionInfo.Version != "" {
-		env["KAIROS_SOFTWARE_VERSION"] = versionInfo.Version
-		env["KAIROS_SOFTWARE_VERSION_PREFIX"] = versionInfo.Provider
+	// A dry run never invokes provider hooks, so the software version is left out of the preview
+	if config.DefaultConfig.DryRun {
+		log.Logger.Info().Msg("Dry-run: skipping provider info event")
+	} else {
+		versionInfo, err := getProviderInfo(log)
+		if err == nil && versionInfo.Provider != "" && versionInfo.Version != "" {
+			env["KAIROS_SOFTWARE_VERSION"] = versionInfo.Version
+			env["KAIROS_SOFTWARE_VERSION_PREFIX"] = versionInfo.Provider
+		}
 	}
 
 	log.Logger.Debug().Interface("env", env).Msg("Kairos release stage")
@@ -824,9 +833,24 @@ func GetKernelStage(_ values.System, logger logger.KairosLogger) ([]schema.Stage
 	}, nil
 }
 
+// kernelModulesPath is where getLatestKernel looks for installed kernels.
+var kernelModulesPath = "/lib/modules"
+
+// dryRunKernelPlaceholder stands in for the kernel version in a dry run when
+// no kernel is installed, as the install stage that would pull one in is not
+// run.
+const dryRunKernelPlaceholder = "KAIROS-DRY-RUN-NO-KERNEL"
+
 // getLatestKernel returns the latest kernel version installed on the system.
+// In a dry run a missing kernel is not an error: dryRunKernelPlaceholder is
+// returned instead so the full set of stages can still be printed.
 func getLatestKernel(l logger.KairosLogger) (string, error) {
-	return kernel.GetLatest(config.DefaultConfig.Model, l)
+	k, err := kernel.GetLatestFromPath(kernelModulesPath, config.DefaultConfig.Model, l)
+	if err != nil && config.DefaultConfig.DryRun {
+		l.Logger.Warn().Msgf("No kernel found under %s (%s), using %q as the kernel version for the dry run", kernelModulesPath, err, dryRunKernelPlaceholder)
+		return dryRunKernelPlaceholder, nil
+	}
+	return k, err
 }
 
 // dracutNetworkModules returns the dracut network modules for the given system
@@ -1083,7 +1107,7 @@ func GetKairosInitramfsFilesStage(sis values.System, l logger.KairosLogger) ([]s
 			},
 			{
 				Name:     "Add xhci_pci_renesas module to initramfs",
-				OnlyIfOs: osDracutFamilies,
+				OnlyIfOs: OSDracutFamilies,
 				Files: []schema.File{
 					{
 						Path:        bundled.DracutXhciRenesasPath,
@@ -1096,7 +1120,7 @@ func GetKairosInitramfsFilesStage(sis values.System, l logger.KairosLogger) ([]s
 			},
 			{
 				Name:     "Add sysext module to initramfs",
-				OnlyIfOs: osDracutFamilies,
+				OnlyIfOs: OSDracutFamilies,
 				If:       strconv.FormatBool(sysextModule),
 				Files: []schema.File{
 					{
@@ -1110,7 +1134,7 @@ func GetKairosInitramfsFilesStage(sis values.System, l logger.KairosLogger) ([]s
 			},
 			{
 				Name:     "Add network module to initramfs",
-				OnlyIfOs: osDracutFamilies,
+				OnlyIfOs: OSDracutFamilies,
 				Files: []schema.File{
 					{
 						Path:        bundled.DracutNetworkPath,
@@ -1123,7 +1147,7 @@ func GetKairosInitramfsFilesStage(sis values.System, l logger.KairosLogger) ([]s
 			},
 			{
 				Name:     "Add immucore module to initramfs",
-				OnlyIfOs: osDracutFamilies,
+				OnlyIfOs: OSDracutFamilies,
 				Files: []schema.File{
 					{
 						Path:        bundled.DracutConfigPath,
@@ -1163,7 +1187,7 @@ func GetKairosInitramfsFilesStage(sis values.System, l logger.KairosLogger) ([]s
 			// splash: it is not built with dracut at all.
 			{
 				Name:     "Add splash module to initramfs",
-				OnlyIfOs: osDracutFamilies,
+				OnlyIfOs: OSDracutFamilies,
 				Files: []schema.File{
 					{
 						Path:        bundled.DracutSplashPath,
