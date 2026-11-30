@@ -91,6 +91,31 @@ func resolveTarget(target string) (string, error) {
 	return target, nil
 }
 
+// defaultInstallSources fills in the image sources the install config left
+// empty: the install media for the active image, and the active image (or the
+// recovery squashfs on the media) for the passive and recovery images.
+func defaultInstallSources(s *spec.InstallSpec, isoRootExists, recoveryExists bool, recoveryImgFile string) {
+	if s.Active.Source == nil || s.Active.Source.IsEmpty() {
+		if isoRootExists {
+			s.Active.Source = sdkImages.NewDirSrc(constants.IsoBaseTree)
+		} else {
+			// If we dont have any just an empty source so the sanitation fails
+			// TODO: Should we directly fail here if we got no source instead of waiting for the Sanitize() to fail?
+			s.Active.Source = sdkImages.NewEmptySrc()
+		}
+	}
+	if s.Recovery.Source == nil || s.Recovery.Source.IsEmpty() {
+		if recoveryExists {
+			s.Recovery.Source = sdkImages.NewFileSrc(recoveryImgFile)
+		} else {
+			s.Recovery.Source = sdkImages.NewFileSrc(s.Active.File)
+		}
+	}
+	if s.Passive.Source == nil || s.Passive.Source.IsEmpty() {
+		s.Passive.Source = sdkImages.NewFileSrc(s.Active.File)
+	}
+}
+
 // NewInstallSpec returns an InstallSpec struct all based on defaults and basic host checks (e.g. EFI vs BIOS)
 func NewInstallSpec(cfg *sdkConfig.Config) (*spec.InstallSpec, error) {
 	var firmware string
@@ -167,25 +192,7 @@ func NewInstallSpec(cfg *sdkConfig.Config) (*spec.InstallSpec, error) {
 	if err := unmarshallFullSpec(cfg, "install", spec); err != nil {
 		return nil, fmt.Errorf("failed unmarshalling the full spec: %w", err)
 	}
-	if spec.Active.Source == nil || spec.Active.Source.IsEmpty() {
-		if isoRootExists {
-			spec.Active.Source = sdkImages.NewDirSrc(constants.IsoBaseTree)
-		} else {
-			// If we dont have any just an empty source so the sanitation fails
-			// TODO: Should we directly fail here if we got no source instead of waiting for the Sanitize() to fail?
-			spec.Active.Source = sdkImages.NewEmptySrc()
-		}
-	}
-	if spec.Recovery.Source == nil || spec.Recovery.Source.IsEmpty() {
-		if recoveryExists {
-			spec.Recovery.Source = sdkImages.NewFileSrc(recoveryImgFile)
-		} else {
-			spec.Recovery.Source = sdkImages.NewFileSrc(spec.Active.File)
-		}
-	}
-	if spec.Passive.Source == nil || spec.Passive.Source.IsEmpty() {
-		spec.Passive.Source = sdkImages.NewFileSrc(spec.Active.File)
-	}
+	defaultInstallSources(spec, isoRootExists, recoveryExists, recoveryImgFile)
 	// Honor install registry options before any image is fetched
 	if err := applyRegistryOptions(cfg, "install", spec.Active.Source, spec.Passive.Source, spec.Recovery.Source); err != nil {
 		return nil, err
