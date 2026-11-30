@@ -16,9 +16,11 @@ import (
 	"time"
 
 	"github.com/kairos-io/kairos/v4/agent/pkg/p2p"
+	"github.com/kairos-io/kairos/v4/sdk/imagesum"
 	"github.com/kairos-io/kairos/v4/sdk/types/images"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/twpayne/go-vfs/v5"
 )
 
 // Regression specs for the findings of the p2p security review (SECURITY.md).
@@ -623,6 +625,59 @@ var _ = Describe("p2p security regressions", func() {
 			s2 := startWith(map[string]string{"passive": img2}, "127.0.0.1", nil)
 			m2, _ := s2.Manifest("passive")
 			Expect(m2.SHA256).To(Equal(sha(img2)))
+		})
+	})
+
+	Describe("a fresh .sha256 sidecar that disagrees means a corrupt image", func() {
+		wrong := strings.Repeat("e", 64)
+		It("does not serve an image whose sidecar records its size and mtime and another digest", func() {
+			img := randomFile(dir, "active.img", 2*chunk)
+			Expect(imagesum.Write(vfs.OSFS, img, wrong)).To(Succeed())
+			s := startWith(map[string]string{"active": img}, "127.0.0.1", nil)
+			Expect(s.Seeding()).To(BeEmpty())
+			_, ok := s.Manifest("active")
+			Expect(ok).To(BeFalse())
+			Expect(logs.String()).To(ContainSubstring("the image is corrupt"))
+		})
+		It("tries again only once the image changes", func() {
+			img := randomFile(dir, "active.img", 2*chunk)
+			Expect(imagesum.Write(vfs.OSFS, img, wrong)).To(Succeed())
+			s := startWith(map[string]string{"active": img}, "127.0.0.1", nil)
+			Consistently(func() int { return strings.Count(logs.String(), "the image is corrupt") }, time.Second, 100*time.Millisecond).Should(Equal(1))
+			Expect(s.Seeding()).To(BeEmpty())
+			fixed := randomFile(dir, "new.img", 2*chunk)
+			Expect(os.Rename(fixed, img)).To(Succeed())
+			Expect(imagesum.Write(vfs.OSFS, img, sha(img))).To(Succeed())
+			Eventually(s.Seeding, 5*time.Second, 50*time.Millisecond).Should(ConsistOf("active"))
+			m, _ := s.Manifest("active")
+			Expect(m.SHA256).To(Equal(sha(img)))
+		})
+		It("serves an image whose fresh sidecar matches", func() {
+			img := randomFile(dir, "active.img", 2*chunk)
+			Expect(imagesum.Write(vfs.OSFS, img, sha(img))).To(Succeed())
+			s := startWith(map[string]string{"active": img}, "127.0.0.1", nil)
+			m, ok := s.Manifest("active")
+			Expect(ok).To(BeTrue())
+			Expect(m.SHA256).To(Equal(sha(img)))
+			Expect(logs.String()).To(ContainSubstring("sidecar matches"))
+		})
+		It("serves the computed hash when the sidecar is stale", func() {
+			img := randomFile(dir, "active.img", 2*chunk)
+			Expect(imagesum.Write(vfs.OSFS, img, wrong)).To(Succeed())
+			later := time.Now().Add(time.Hour)
+			Expect(os.Chtimes(img, later, later)).To(Succeed())
+			s := startWith(map[string]string{"active": img}, "127.0.0.1", nil)
+			m, ok := s.Manifest("active")
+			Expect(ok).To(BeTrue())
+			Expect(m.SHA256).To(Equal(sha(img)))
+			Expect(logs.String()).To(ContainSubstring("stale .sha256 sidecar"))
+		})
+		It("serves the computed hash when there is no sidecar", func() {
+			img := randomFile(dir, "active.img", 2*chunk)
+			s := startWith(map[string]string{"active": img}, "127.0.0.1", nil)
+			m, ok := s.Manifest("active")
+			Expect(ok).To(BeTrue())
+			Expect(m.SHA256).To(Equal(sha(img)))
 		})
 	})
 
