@@ -103,11 +103,15 @@ type Builder struct {
 	// kairosInitImage is the kairos-init image kairosify uses when a build
 	// does not name one.
 	kairosInitImage string
+	// timeout ends a build that runs longer, counted from Build. Zero means no limit.
+	timeout time.Duration
 }
 
 type buildState struct {
 	status builder.BuildStatus
 	cancel context.CancelFunc
+	// timer ends the build when the timeout passes; nil when there is no timeout.
+	timer *time.Timer
 	// done is closed when the build goroutine has returned. Cancel() only
 	// signals the context, so the goroutine can still be writing into the
 	// output directory after it returns; anything that tears that directory
@@ -264,7 +268,9 @@ func (b *Builder) Build(ctx context.Context, opts builder.BuildOptions) (*builde
 
 	// Use Background — the build outlives the HTTP request that triggered it.
 	// The request ctx would cancel when the handler returns the 201 response.
-	buildCtx, cancel := context.WithCancel(context.Background())
+	// A cancel has no cause, so the build can tell it apart from a timeout.
+	buildCtx, cancelCause := context.WithCancelCause(context.Background())
+	cancel := func() { cancelCause(nil) }
 
 	bs := &buildState{
 		status: builder.BuildStatus{
@@ -341,6 +347,7 @@ func (b *Builder) Build(ctx context.Context, opts builder.BuildOptions) (*builde
 		}
 	}
 
+	b.startTimer(bs, cancelCause)
 	go b.run(buildCtx, bs, opts, outputDir)
 
 	return &builder.BuildStatus{
@@ -352,6 +359,7 @@ func (b *Builder) Build(ctx context.Context, opts builder.BuildOptions) (*builde
 func (b *Builder) run(ctx context.Context, bs *buildState, opts builder.BuildOptions, outputDir string) {
 	// Every return below leaves outputDir untouched from here on.
 	defer close(bs.done)
+	defer bs.stopTimer()
 
 	b.setPhase(bs, builder.BuildBuilding, "")
 
@@ -386,8 +394,7 @@ func (b *Builder) run(ctx context.Context, bs *buildState, opts builder.BuildOpt
 		}
 		img, err := b.dockerBuild(ctx, opts, outputDir, logWriter)
 		if err != nil {
-			if ctx.Err() != nil {
-				// Cancel already recorded the build as cancelled.
+			if b.stopped(ctx, bs, logWriter) {
 				return
 			}
 			msg := fmt.Sprintf("docker build failed: %v", err)
@@ -418,8 +425,7 @@ func (b *Builder) run(ctx context.Context, bs *buildState, opts builder.BuildOpt
 		containerImage, err = b.ensureKairosified(ctx, containerImage, opts, outputDir, logWriter)
 	}
 	if err != nil {
-		if ctx.Err() != nil {
-			// Cancel already recorded the build as cancelled.
+		if b.stopped(ctx, bs, logWriter) {
 			return
 		}
 		msg := fmt.Sprintf("kairosify failed: %v", err)
@@ -460,8 +466,7 @@ func (b *Builder) run(ctx context.Context, bs *buildState, opts builder.BuildOpt
 	}
 	config, artifact, err := b.assembleConfig(opts, containerImage, outputDir)
 	if err != nil {
-		if ctx.Err() != nil {
-			// Cancel already recorded the build as cancelled.
+		if b.stopped(ctx, bs, logWriter) {
 			return
 		}
 		msg := fmt.Sprintf("auroraboot failed: %v", err)
@@ -482,8 +487,7 @@ func (b *Builder) run(ctx context.Context, bs *buildState, opts builder.BuildOpt
 		ctx = netbootmgr.WithManager(ctx, b.netbootManager)
 	}
 	if err := b.deployFunc(ctx, config, artifact, outputDir, sink); err != nil {
-		if ctx.Err() != nil {
-			// Cancel already recorded the build as cancelled.
+		if b.stopped(ctx, bs, logWriter) {
 			return
 		}
 		msg := fmt.Sprintf("auroraboot failed: %v", err)
@@ -518,8 +522,7 @@ func (b *Builder) run(ctx context.Context, bs *buildState, opts builder.BuildOpt
 			// A failed or killed save leaves a partial tar behind that
 			// would be listed as an artifact.
 			_ = os.Remove(tarPath)
-			if ctx.Err() != nil {
-				// Cancel already recorded the build as cancelled.
+			if b.stopped(ctx, bs, logWriter) {
 				return
 			}
 			msg := fmt.Sprintf("saving the container image as TAR failed: %v", err)
@@ -562,8 +565,7 @@ func (b *Builder) run(ctx context.Context, bs *buildState, opts builder.BuildOpt
 			logWriter.Flush()
 		}
 		if err := b.buildUKI(ctx, opts, containerImage, outputDir, logWriter); err != nil {
-			if ctx.Err() != nil {
-				// Cancel already recorded the build as cancelled.
+			if b.stopped(ctx, bs, logWriter) {
 				return
 			}
 			msg := fmt.Sprintf("UKI build failed: %v", err)
@@ -579,9 +581,8 @@ func (b *Builder) run(ctx context.Context, bs *buildState, opts builder.BuildOpt
 		}
 	}
 
-	// A cancelled build stays in the Error state Cancel gave it; do not
-	// overwrite it with Ready.
-	if ctx.Err() != nil {
+	// A cancelled or timed out build stays in Error; do not overwrite it with Ready.
+	if b.stopped(ctx, bs, logWriter) {
 		return
 	}
 

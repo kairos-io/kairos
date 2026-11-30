@@ -109,6 +109,8 @@ var WebCMD = cli.Command{
 		&cli.StringFlag{Name: "kubeconfig", Usage: "Path to a kubeconfig file for the operator builder (single file). Empty means try in-cluster config first, then the default client-go loading rules (which honour a multi-file KUBECONFIG env)"},
 		&cli.StringFlag{Name: "builder-namespace", Value: "default", Usage: "Namespace in which OSArtifact CRs are created. Used only when --builder=operator"},
 		&cli.StringFlag{Name: "builder-upload-url", Usage: "URL exporter pods PUT built artifacts to. Only needs cluster-internal reachability, so a Service DNS name is appropriate. Defaults to --url. Used only when --builder=operator", EnvVars: []string{"AURORABOOT_BUILDER_UPLOAD_URL"}},
+		&cli.DurationFlag{Name: flagBuilderTimeout, Usage: "Stop a build that runs longer than this, and mark it failed. 0 means no limit. The operator counts from when the build pod starts, the local builder from when the build is created", EnvVars: []string{"AURORABOOT_BUILDER_TIMEOUT"}},
+		&cli.DurationFlag{Name: flagBuilderExportTimeout, Value: operator.DefaultExportTimeout, Usage: "Stop an upload exporter Job that runs longer than this, retries included, and mark the build failed. Must be greater than 0. Used only when --builder=operator", EnvVars: []string{"AURORABOOT_BUILDER_EXPORT_TIMEOUT"}},
 		&cli.BoolFlag{Name: "disable-rate-limit", Usage: "Disable per-identity rate limiting of the node-driven endpoints (registration, heartbeat, command polling). Admin/UI/API traffic is never rate-limited regardless. Consider this for a large fleet behind a shared NAT egress IP", EnvVars: []string{"AURORABOOT_DISABLE_RATE_LIMIT"}},
 		&cli.Float64Flag{Name: "node-rate-limit", Usage: "Per-node requests/sec for heartbeat and command polling (0 = generous default). Admin traffic is exempt", EnvVars: []string{"AURORABOOT_NODE_RATE_LIMIT"}},
 		&cli.Float64Flag{Name: "register-rate-limit", Usage: "Per-client-IP registration requests/sec (0 = generous default)", EnvVars: []string{"AURORABOOT_REGISTER_RATE_LIMIT"}},
@@ -120,12 +122,27 @@ var WebCMD = cli.Command{
 	Action: runWeb,
 }
 
+// Flags for the build and export timeouts.
+const (
+	flagBuilderTimeout       = "builder-timeout"
+	flagBuilderExportTimeout = "builder-export-timeout"
+)
+
 func runWeb(c *cli.Context) error {
 	builderKind := c.String("builder")
 	switch builderKind {
 	case "local", "operator":
 	default:
 		return fmt.Errorf("--builder must be 'local' or 'operator', got %q", builderKind)
+	}
+	// The local builder writes artifacts straight to disk, so it has no export step to limit.
+	if builderKind == "local" && c.IsSet(flagBuilderExportTimeout) {
+		return fmt.Errorf("--%s applies only to --builder=operator", flagBuilderExportTimeout)
+	}
+	// Zero means the default in operator.Config, so an explicit 0 would silently become 2h.
+	if c.IsSet(flagBuilderExportTimeout) && c.Duration(flagBuilderExportTimeout) == 0 {
+		return fmt.Errorf("--%s must be greater than 0; leave it unset for the %s default",
+			flagBuilderExportTimeout, operator.DefaultExportTimeout)
 	}
 
 	listenAddr := c.String("listen")
@@ -256,6 +273,10 @@ func runWeb(c *cli.Context) error {
 		if err != nil {
 			return fmt.Errorf("KAIROS_INIT_IMAGE: %w", err)
 		}
+		local, err = local.WithTimeout(c.Duration(flagBuilderTimeout))
+		if err != nil {
+			return fmt.Errorf("--%s: %w", flagBuilderTimeout, err)
+		}
 		localBuilder := local.
 			WithLogBroadcaster(wsHub.UI).
 			WithNetbootManager(netbootManager)
@@ -304,6 +325,8 @@ func runWeb(c *cli.Context) error {
 			Namespace:     c.String("builder-namespace"),
 			Store:         artifactStore,
 			AuroraBootURL: uploadURL,
+			BuildTimeout:  c.Duration(flagBuilderTimeout),
+			ExportTimeout: c.Duration(flagBuilderExportTimeout),
 		})
 		if err != nil {
 			return err

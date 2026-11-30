@@ -201,6 +201,26 @@ var _ = Describe("Operator Builder", func() {
 			Expect(err.Error()).To(ContainSubstring("Namespace"))
 			Expect(b).To(BeNil())
 		})
+
+		DescribeTable("rejects a timeout a Pod cannot take",
+			func(buildTimeout, exportTimeout time.Duration, field string) {
+				b, err := New(Config{
+					RESTConfig:    &rest.Config{Host: "https://example.invalid"},
+					Namespace:     "default",
+					BuildTimeout:  buildTimeout,
+					ExportTimeout: exportTimeout,
+				})
+				Expect(err).To(MatchError(ContainSubstring(field)))
+				Expect(b).To(BeNil())
+			},
+			Entry("negative build timeout", -time.Minute, time.Duration(0), "BuildTimeout"),
+			Entry("build timeout under one second", 500*time.Millisecond, time.Duration(0), "BuildTimeout"),
+			Entry("build timeout of part seconds", 1500*time.Millisecond, time.Duration(0), "BuildTimeout"),
+			Entry("build timeout over the Pod maximum", builder.MaxTimeout+time.Second, time.Duration(0), "BuildTimeout"),
+			Entry("negative export timeout", time.Duration(0), -time.Minute, "ExportTimeout"),
+			Entry("export timeout of part seconds", time.Duration(0), 1500*time.Millisecond, "ExportTimeout"),
+			Entry("export timeout over the Pod maximum", time.Duration(0), builder.MaxTimeout+time.Second, "ExportTimeout"),
+		)
 	})
 
 	Describe("Build", func() {
@@ -223,6 +243,62 @@ var _ = Describe("Operator Builder", func() {
 			Expect(fc.Get(ctx, types.NamespacedName{Name: "build-1", Namespace: "kairos-builds"}, got)).To(Succeed())
 			Expect(got.Spec.Image.Ref).To(Equal("quay.io/kairos/ubuntu:v3.6.0"))
 			Expect(got.Labels).To(HaveKeyWithValue(buildIDLabel, "build-1"))
+		})
+
+		It("leaves activeDeadlineSeconds unset when BuildTimeout is zero", func() {
+			ctx := context.Background()
+			b, fc := newFakeBuilder("kairos-builds")
+
+			_, err := b.Build(ctx, builder.BuildOptions{
+				ID:        "build-nodeadline",
+				BaseImage: "quay.io/kairos/ubuntu:v3.6.0",
+				Outputs:   builder.OutputOptions{ISO: true},
+			})
+			Expect(err).NotTo(HaveOccurred())
+			cancelOnCleanup(b, "build-nodeadline")
+
+			got := &buildv1alpha2.OSArtifact{}
+			Expect(fc.Get(ctx, types.NamespacedName{Name: "build-nodeadline", Namespace: "kairos-builds"}, got)).To(Succeed())
+			Expect(got.Spec.ActiveDeadlineSeconds).To(BeNil())
+		})
+
+		It("sets activeDeadlineSeconds from BuildTimeout", func() {
+			ctx := context.Background()
+			b, fc := newFakeBuilder("kairos-builds")
+			b.cfg.BuildTimeout = 2 * time.Hour
+
+			_, err := b.Build(ctx, builder.BuildOptions{
+				ID:        "build-deadline",
+				BaseImage: "quay.io/kairos/ubuntu:v3.6.0",
+				Outputs:   builder.OutputOptions{ISO: true},
+			})
+			Expect(err).NotTo(HaveOccurred())
+			cancelOnCleanup(b, "build-deadline")
+
+			got := &buildv1alpha2.OSArtifact{}
+			Expect(fc.Get(ctx, types.NamespacedName{Name: "build-deadline", Namespace: "kairos-builds"}, got)).To(Succeed())
+			Expect(got.Spec.ActiveDeadlineSeconds).To(HaveValue(Equal(int64(7200))))
+		})
+
+		It("sets the exporter deadline from ExportTimeout", func() {
+			ctx := context.Background()
+			b, fc := newFakeBuilder("kairos-builds")
+			b.cfg.AuroraBootURL = "https://auroraboot.example"
+			b.cfg.ExportTimeout = 30 * time.Minute
+
+			_, err := b.Build(ctx, builder.BuildOptions{
+				ID:          "build-export",
+				UploadToken: "tok-abcdef",
+				BaseImage:   "quay.io/kairos/ubuntu:v3.6.0",
+				Outputs:     builder.OutputOptions{ISO: true},
+			})
+			Expect(err).NotTo(HaveOccurred())
+			cancelOnCleanup(b, "build-export")
+
+			got := &buildv1alpha2.OSArtifact{}
+			Expect(fc.Get(ctx, types.NamespacedName{Name: "build-export", Namespace: "kairos-builds"}, got)).To(Succeed())
+			Expect(got.Spec.Exporters).To(HaveLen(1))
+			Expect(got.Spec.Exporters[0].ActiveDeadlineSeconds).To(HaveValue(Equal(int64(1800))))
 		})
 
 		It("generates an ID when none is supplied", func() {
@@ -307,6 +383,8 @@ var _ = Describe("Operator Builder", func() {
 			got := &buildv1alpha2.OSArtifact{}
 			Expect(fc.Get(ctx, types.NamespacedName{Name: "build-up", Namespace: "kairos-builds"}, got)).To(Succeed())
 			Expect(got.Spec.Exporters).To(HaveLen(1))
+			Expect(got.Spec.Exporters[0].ActiveDeadlineSeconds).To(HaveValue(Equal(int64(7200))),
+				"an unset ExportTimeout gives the exporter the 2h default")
 
 			sec := &corev1.Secret{}
 			Expect(fc.Get(ctx, types.NamespacedName{Name: "build-up-upload", Namespace: "kairos-builds"}, sec)).To(Succeed())

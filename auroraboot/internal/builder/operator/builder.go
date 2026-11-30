@@ -31,6 +31,9 @@ import (
 // apiserver over the ten-plus-minute lifetime of a real build.
 const phaseWatchInterval = 2 * time.Second
 
+// DefaultExportTimeout caps the upload exporter Job when Config.ExportTimeout is zero.
+const DefaultExportTimeout = 2 * time.Hour
+
 // ErrNotFound is returned when a build ID does not correspond to an OSArtifact
 // in the target namespace. Wraps a sentinel so handlers can errors.Is-map it.
 var ErrNotFound = errors.New("operator builder: build not found")
@@ -48,6 +51,12 @@ type Config struct {
 	// deliberately build without a return channel (e.g. tests that only
 	// care about Spec.Image translation).
 	AuroraBootURL string
+	// BuildTimeout sets activeDeadlineSeconds on every OSArtifact, so a hung
+	// build pod is stopped and the build ends in Error. Zero means no deadline.
+	BuildTimeout time.Duration
+	// ExportTimeout caps the upload exporter Job, retries included. Zero
+	// means DefaultExportTimeout.
+	ExportTimeout time.Duration
 }
 
 type Builder struct {
@@ -89,6 +98,15 @@ func newWithFactory(cfg Config, factory clientFactory, csFactory clientsetFactor
 	if cfg.Namespace == "" {
 		return nil, errors.New("operator builder: Namespace is required")
 	}
+	if err := builder.ValidateTimeout("BuildTimeout", cfg.BuildTimeout); err != nil {
+		return nil, fmt.Errorf("operator builder: %w", err)
+	}
+	if err := builder.ValidateTimeout("ExportTimeout", cfg.ExportTimeout); err != nil {
+		return nil, fmt.Errorf("operator builder: %w", err)
+	}
+	if cfg.ExportTimeout == 0 {
+		cfg.ExportTimeout = DefaultExportTimeout
+	}
 
 	scheme := runtime.NewScheme()
 	if err := clientgoscheme.AddToScheme(scheme); err != nil {
@@ -112,6 +130,15 @@ func newWithFactory(cfg Config, factory clientFactory, csFactory clientsetFactor
 		clientset: cs,
 		active:    make(map[string]context.CancelFunc),
 	}, nil
+}
+
+// deadlineSeconds converts a validated timeout to activeDeadlineSeconds, or nil when it is zero.
+func deadlineSeconds(d time.Duration) *int64 {
+	if d == 0 {
+		return nil
+	}
+	seconds := int64(d / time.Second)
+	return &seconds
 }
 
 // WithLogBroadcaster attaches a broadcaster that receives every log line
@@ -140,6 +167,7 @@ func (b *Builder) Build(ctx context.Context, opts builder.BuildOptions) (*builde
 	if err != nil {
 		return nil, err
 	}
+	spec.ActiveDeadlineSeconds = deadlineSeconds(b.cfg.BuildTimeout)
 
 	// Inject the exporter that ships finished artifacts back to AuroraBoot
 	// (via PUT /api/v1/artifacts/:id/upload/*). Only emit when we have both
@@ -148,7 +176,7 @@ func (b *Builder) Build(ctx context.Context, opts builder.BuildOptions) (*builde
 	// Spec.Image translation) simply skips it, and the paired upload Secret
 	// is likewise skipped by materializeSecrets.
 	if b.cfg.AuroraBootURL != "" && opts.UploadToken != "" {
-		spec.Exporters = append(spec.Exporters, uploadExporter(id))
+		spec.Exporters = append(spec.Exporters, uploadExporter(id, b.cfg.ExportTimeout))
 	}
 
 	art := &buildv1alpha2.OSArtifact{

@@ -1,6 +1,8 @@
 package operator
 
 import (
+	"time"
+
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 )
@@ -34,11 +36,13 @@ func uploadSecretName(id string) string { return id + "-upload" }
 //
 // The operator itself injects the "artifacts" Volume (backed by the build's
 // artifacts PVC, read-only); we only declare the VolumeMount so the container
-// can see /artifacts.
-func uploadExporter(id string) batchv1.JobSpec {
+// can see /artifacts. The deadline covers the whole Job, retries included, so
+// a hung upload cannot keep the build in Exporting forever.
+func uploadExporter(id string, deadline time.Duration) batchv1.JobSpec {
 	backoff := exporterBackoffLimit
 	return batchv1.JobSpec{
-		BackoffLimit: &backoff,
+		BackoffLimit:          &backoff,
+		ActiveDeadlineSeconds: deadlineSeconds(deadline),
 		Template: corev1.PodTemplateSpec{
 			Spec: corev1.PodSpec{
 				RestartPolicy: corev1.RestartPolicyNever,
