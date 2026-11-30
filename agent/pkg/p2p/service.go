@@ -3,17 +3,19 @@ package p2p
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/kairos-io/kairos/v4/sdk/imagesum"
 	"github.com/kairos-io/kairos/v4/sdk/types/images"
+	"github.com/twpayne/go-vfs/v5"
 )
 
 // ServiceConfig configures the seeding service. It always serves up to three
@@ -64,6 +66,7 @@ type Service struct {
 	entries map[string]*entry
 	pending map[string]fileKey
 	warned  map[string]bool
+	refused map[string]fileKey
 	stop    chan struct{}
 	stopAnn func()
 	wg      sync.WaitGroup
@@ -90,7 +93,7 @@ func StartService(ctx context.Context, cfg ServiceConfig) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Service{cfg: cfg, entries: map[string]*entry{}, pending: map[string]fileKey{}, warned: map[string]bool{}, stop: make(chan struct{})}
+	s := &Service{cfg: cfg, entries: map[string]*entry{}, pending: map[string]fileKey{}, warned: map[string]bool{}, refused: map[string]fileKey{}, stop: make(chan struct{})}
 	s.srv = newServer(l, cfg.NetConfig, cfg.Logf)
 
 	s.poll(true)
@@ -256,6 +259,10 @@ func (s *Service) poll(initial bool) {
 			// requests that already started keep reading the old, consistent file
 			time.AfterFunc(time.Minute, func() { _ = e.f.Close() })
 		}
+		if ok && s.refused[kind] == key {
+			continue
+		}
+		delete(s.refused, kind)
 		if !ok {
 			delete(s.pending, kind)
 			if st, err := os.Lstat(path); path != "" && err == nil && !st.Mode().IsRegular() && !s.warned[kind] {
@@ -272,6 +279,11 @@ func (s *Service) poll(initial bool) {
 		if err := s.seed(kind, path); err != nil {
 			s.cfg.Logf("p2p: cannot serve %s: %v", kind, err)
 			s.pending[kind] = fileKey{}
+			var c *corruptError
+			if errors.As(err, &c) {
+				delete(s.pending, kind)
+				s.refused[kind] = c.key // tried again only once the image changes
+			}
 			continue
 		}
 		delete(s.pending, kind)
@@ -309,17 +321,14 @@ func (s *Service) saveCache(kind string, key fileKey, m *Manifest) {
 	_ = os.WriteFile(filepath.Join(s.cfg.CacheDir, kind+".json"), b, 0o600)
 }
 
-// sidecarSHA reads <image>.sha256 ("<hex>  name"), empty if absent or malformed.
-func sidecarSHA(path string) string {
-	b, err := os.ReadFile(path + ".sha256")
-	if err != nil {
-		return ""
-	}
-	f := strings.Fields(string(b))
-	if len(f) == 0 || !validHex256(strings.ToLower(f[0])) {
-		return ""
-	}
-	return strings.ToLower(f[0])
+// corruptError is returned by seed when a fresh sidecar disagrees with the image.
+type corruptError struct {
+	key           fileKey
+	sidecar, hash string
+}
+
+func (e *corruptError) Error() string {
+	return fmt.Sprintf("the image hashes to %s but its .sha256 sidecar, written for this exact size and mtime, says %s: the image is corrupt", e.hash, e.sidecar)
 }
 
 func (s *Service) seed(kind, path string) error {
@@ -343,14 +352,20 @@ func (s *Service) seed(kind, path string) error {
 		s.saveCache(kind, key, m)
 	}
 	// An <image>.sha256 sidecar (written at install/upgrade time when that is
-	// enabled) is only a cross-check. The manifest is made self-consistent from
-	// one pass over the file; a sidecar that disagrees is a stale or forged file
-	// and is never published.
-	if sc := sidecarSHA(path); sc != "" {
-		if sc == m.SHA256 {
+	// enabled) is never published: the manifest is made self-consistent from one
+	// pass over the file. A sidecar that records the current size and mtime of
+	// the image and still disagrees means the image is corrupt, and it is not
+	// served. A sidecar for another size or mtime (or without them) is stale.
+	if sc, found, err := imagesum.Read(vfs.OSFS, path); err == nil && found {
+		fresh := sc.HasMeta && sc.Size == key.Size && sc.MtimeNs == key.MtimeNs
+		switch {
+		case sc.Digest == m.SHA256:
 			s.cfg.Logf("p2p: %s: the .sha256 sidecar matches the image", kind)
-		} else {
-			s.cfg.Logf("p2p: %s: WARNING the .sha256 sidecar (%s) does not match the image (%s), the computed hash is used", kind, sc, m.SHA256)
+		case fresh:
+			_ = f.Close()
+			return &corruptError{key: key, sidecar: sc.Digest, hash: m.SHA256}
+		default:
+			s.cfg.Logf("p2p: %s: WARNING the stale .sha256 sidecar (%s) does not match the image (%s), the computed hash is used", kind, sc.Digest, m.SHA256)
 		}
 	}
 	s.srv.setShare(kind, m, f)
