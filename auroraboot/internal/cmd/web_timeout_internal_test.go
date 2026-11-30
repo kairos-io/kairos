@@ -54,19 +54,40 @@ func TestWebTimeoutFlags(t *testing.T) {
 	}
 }
 
-// TestWebRejectsExportTimeoutWithLocalBuilder runs the real runWeb, which must
-// refuse the flag before it starts anything.
-func TestWebRejectsExportTimeoutWithLocalBuilder(t *testing.T) {
-	app := &cli.App{
-		Commands: []*cli.Command{{
-			Name:   "web",
-			Flags:  WebCMD.Flags,
-			Action: runWeb,
-		}},
+// TestWebRejectsExportTimeout runs the real runWeb, which must refuse these
+// values before it starts anything.
+func TestWebRejectsExportTimeout(t *testing.T) {
+	tests := []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{
+			name:    "set with the local builder",
+			args:    []string{"--builder=local", "--" + flagBuilderExportTimeout, "30m"},
+			wantErr: "applies only to --builder=operator",
+		},
+		{
+			name:    "zero",
+			args:    []string{"--builder=operator", "--" + flagBuilderExportTimeout, "0"},
+			wantErr: "must be greater than 0",
+		},
 	}
-	args := []string{"auroraboot", "web", "--builder=local", "--" + flagBuilderExportTimeout, "30m"}
-	err := app.Run(args)
-	if err == nil || !strings.Contains(err.Error(), flagBuilderExportTimeout) {
-		t.Fatalf("runWeb(%v) = %v, want an error naming --%s", args, err, flagBuilderExportTimeout)
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			app := &cli.App{
+				Commands: []*cli.Command{{
+					Name:   "web",
+					Flags:  WebCMD.Flags,
+					Action: runWeb,
+				}},
+			}
+			args := append([]string{"auroraboot", "web"}, tt.args...)
+			err := app.Run(args)
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("runWeb(%v) = %v, want an error containing %q", args, err, tt.wantErr)
+			}
+		})
 	}
 }

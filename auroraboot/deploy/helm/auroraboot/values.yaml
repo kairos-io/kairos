@@ -58,7 +58,8 @@ builder:
   timeout: ""
   # Longest the upload exporter Job may run, retries included, as a Go
   # duration. It is separate from timeout because the upload depends on
-  # artifact size and network speed, not on the build. Empty means 2h.
+  # artifact size and network speed, not on the build. Empty means 2h;
+  # 0 is rejected.
   # Applies only with kind 'operator'; setting it with 'local' fails.
   exportTimeout: ""
 
