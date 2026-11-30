@@ -41,6 +41,7 @@ func MountOPWithFstabFn(what, where, t string, options func(fstype string) []str
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
+	var lastErr error
 	err := retry.Do(func() error {
 		// check fs type just-in-time before running the OP
 		if t != "tmpfs" {
@@ -54,6 +55,7 @@ func MountOPWithFstabFn(what, where, t string, options func(fstype string) []str
 		err := internalUtils.CreateIfNotExists(where)
 		if err != nil {
 			l.Err(err).Msg("Creating dir")
+			lastErr = err
 			return err
 		}
 		attemptOptions := options(t)
@@ -87,6 +89,7 @@ func MountOPWithFstabFn(what, where, t string, options func(fstype string) []str
 		// only retry if it's an error and not an already mounted error
 		if err != nil && !errors.Is(err, constants.ErrAlreadyMounted) {
 			l.Warn().Err(err).Send()
+			lastErr = err
 			return err
 		}
 		l.Info().Strs("options", attemptOptions).Msg("mount done")
@@ -102,7 +105,10 @@ func MountOPWithFstabFn(what, where, t string, options func(fstype string) []str
 	)
 
 	if err != nil {
-		e := fmt.Errorf("timeout exhausted")
+		if lastErr == nil {
+			lastErr = err
+		}
+		e := fmt.Errorf("mounting %s on %s: timeout exhausted after %s: %w", what, where, timeout, lastErr)
 		l.Err(e).Msg("Mount timeout")
 		return fstab, e
 	}
