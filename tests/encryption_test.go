@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -325,9 +326,44 @@ kcrypt:
 				"-p", `[{"op":"remove","path":"/spec/partitions/0"}]`).CombinedOutput()
 			Expect(err).ToNot(HaveOccurred(), string(out))
 
+			unmountTargetDisk(vm)
+
 			By("installing again")
 			installationOutput, installError = vm.Sudo("kairos-agent --debug manual-install --device auto /tmp/config.yaml")
 			Expect(installError).ToNot(HaveOccurred(), installationOutput)
+
+			By("rebooting and checking the partition is encrypted")
+			vm.Reboot()
+			vm.EventuallyConnects(1200)
+			out2, err := vm.Sudo("blkid")
+			Expect(err).ToNot(HaveOccurred(), out2)
+			Expect(out2).To(MatchRegexp("TYPE=\"crypto_LUKS\" PARTLABEL=\"persistent\""), out2)
+			verifyPersistentFstabUsesMapper(vm)
+		})
+
+		It("installs once the stale entry's uuid is updated to the current partition UUID", func() {
+			Expect(installError).To(HaveOccurred(), installationOutput)
+			Expect(installationOutput).To(ContainSubstring(volumeName), installationOutput)
+
+			By("reading the current partition UUID the way an operator would")
+			m := regexp.MustCompile(`partition_uuid=\S*?([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})`).FindStringSubmatch(installationOutput)
+			Expect(m).ToNot(BeNil(), installationOutput)
+			currentUUID := m[1]
+			lsblk, err := vm.Sudo("lsblk -no PARTUUID /dev/vda")
+			Expect(err).ToNot(HaveOccurred(), lsblk)
+			Expect(lsblk).To(ContainSubstring(currentUUID), lsblk)
+
+			By("replacing the stale uuid in the entry")
+			out, err := exec.Command("kubectl", "patch", "sealedvolume", volumeName, "--type=json",
+				"-p", fmt.Sprintf(`[{"op":"replace","path":"/spec/partitions/0/uuid","value":%q}]`, currentUUID)).CombinedOutput()
+			Expect(err).ToNot(HaveOccurred(), string(out))
+
+			unmountTargetDisk(vm)
+
+			By("installing again")
+			installationOutput, installError = vm.Sudo("kairos-agent --debug manual-install --device auto /tmp/config.yaml")
+			Expect(installError).ToNot(HaveOccurred(), installationOutput)
+			Expect(installationOutput).ToNot(ContainSubstring("different UUID"), installationOutput)
 
 			By("rebooting and checking the partition is encrypted")
 			vm.Reboot()
@@ -618,4 +654,13 @@ func getTPMHash(vm VM) string {
 	// Extract only the hash (first line, trimmed) - ignore any error messages that may be appended
 	lines := strings.Split(strings.TrimSpace(tpmHashOutput), "\n")
 	return strings.TrimSpace(lines[0])
+}
+
+// unmountTargetDisk releases what a failed install left mounted from the
+// target disk, because the agent refuses to install on a disk with mounted
+// partitions.
+func unmountTargetDisk(vm VM) {
+	By("unmounting the partitions the failed install left mounted")
+	out, err := vm.Sudo(`for m in $(lsblk -nrpo MOUNTPOINT /dev/vda | grep . | sort -r); do umount -l "$m"; done; true`)
+	Expect(err).ToNot(HaveOccurred(), out)
 }
