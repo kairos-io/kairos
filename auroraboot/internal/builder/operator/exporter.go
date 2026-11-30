@@ -1,6 +1,8 @@
 package operator
 
 import (
+	"time"
+
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 )
@@ -16,10 +18,6 @@ const (
 	// Job is marked failed, so a transient network blip between the cluster
 	// and the AuroraBoot host does not lose an otherwise-successful build.
 	exporterBackoffLimit int32 = 3
-
-	// exporterActiveDeadlineSeconds caps the whole exporter Job, retries
-	// included, so a hung upload cannot keep the build in Exporting forever.
-	exporterActiveDeadlineSeconds int64 = 2 * 60 * 60
 
 	// uploadURLKey and uploadTokenKey are the Secret data keys the exporter
 	// container reads via envFrom. Names are uppercase to match the shell
@@ -38,13 +36,13 @@ func uploadSecretName(id string) string { return id + "-upload" }
 //
 // The operator itself injects the "artifacts" Volume (backed by the build's
 // artifacts PVC, read-only); we only declare the VolumeMount so the container
-// can see /artifacts.
-func uploadExporter(id string) batchv1.JobSpec {
+// can see /artifacts. The deadline covers the whole Job, retries included, so
+// a hung upload cannot keep the build in Exporting forever.
+func uploadExporter(id string, deadline time.Duration) batchv1.JobSpec {
 	backoff := exporterBackoffLimit
-	deadline := exporterActiveDeadlineSeconds
 	return batchv1.JobSpec{
 		BackoffLimit:          &backoff,
-		ActiveDeadlineSeconds: &deadline,
+		ActiveDeadlineSeconds: deadlineSeconds(deadline),
 		Template: corev1.PodTemplateSpec{
 			Spec: corev1.PodSpec{
 				RestartPolicy: corev1.RestartPolicyNever,

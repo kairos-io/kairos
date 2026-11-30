@@ -1,6 +1,8 @@
 package operator
 
 import (
+	"time"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -9,12 +11,12 @@ import (
 
 var _ = Describe("uploadExporter", func() {
 	It("emits a Job with the artifacts mount, upload env, and retries", func() {
-		spec := uploadExporter("build-42")
+		spec := uploadExporter("build-42", 90*time.Minute)
 
 		Expect(spec.Template.Spec.RestartPolicy).To(Equal(corev1.RestartPolicyNever))
 		Expect(spec.BackoffLimit).NotTo(BeNil(),
 			"BackoffLimit is nil; a transient network blip would fail the whole build")
-		Expect(spec.ActiveDeadlineSeconds).To(HaveValue(Equal(exporterActiveDeadlineSeconds)),
+		Expect(spec.ActiveDeadlineSeconds).To(HaveValue(Equal(int64(5400))),
 			"ActiveDeadlineSeconds is not set; a hung upload would never end")
 		Expect(spec.Template.Spec.Containers).To(HaveLen(1))
 

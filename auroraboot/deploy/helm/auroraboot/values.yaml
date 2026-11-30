@@ -49,10 +49,18 @@ builder:
   # traverse the ingress. Override only when the exporter pods can't
   # reach the release Service (e.g. cross-cluster setups).
   uploadURL: ""
-  # Longest an operator build pod may run, as a Go duration (e.g. 2h).
-  # When it runs out the pod is stopped and the build fails. Empty means
-  # no limit.
+  # Longest a build may run, as a Go duration (e.g. 2h). When it runs
+  # out the build is stopped and marked failed. Empty means no limit.
+  # With kind 'operator' the clock starts when the kubelet starts the
+  # build pod, so a pod stuck in Pending (for example, unschedulable)
+  # never times out. With kind 'local' it starts when the build is
+  # created, so it includes image pulls.
   timeout: ""
+  # Longest the upload exporter Job may run, retries included, as a Go
+  # duration. It is separate from timeout because the upload depends on
+  # artifact size and network speed, not on the build. Empty means 2h.
+  # Applies only with kind 'operator'; setting it with 'local' fails.
+  exportTimeout: ""
 
 persistence:
   # A single PVC mounted at /var/lib/auroraboot holds the SQLite store,
