@@ -2,8 +2,9 @@
 //
 // Nothing runs on the other node but what any Linux box has: the client runs
 // the ssh client of the system with plain commands: cat /proc/cmdline to find
-// out what the node booted from, stat for the size, sha256sum for the digest,
-// and cat or tail -c to read the file. The account used has to be able to read
+// out what the node booted from, stat for the size, the checksum file next to
+// the image or else sha256sum for the digest, and cat or tail -c to read the
+// file. The account used has to be able to read
 // the image.
 package sshimage
 
@@ -15,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/kairos-io/kairos/v4/sdk/imagesum"
 	"github.com/kairos-io/kairos/v4/sdk/types/images"
 )
 
@@ -123,4 +125,58 @@ func remoteSHA256(ctx context.Context, c *remote, p string) (string, error) {
 		return "", fmt.Errorf("unexpected digest output %q", strings.TrimSpace(out))
 	}
 	return strings.ToLower(f[0]), nil
+}
+
+// sidecarSHA256 returns the digest recorded in the checksum file next to the
+// image on the remote node, so the node does not have to read the whole image
+// to hash it. The file is only trusted when it records the size and mtime of
+// the image and both are still what they are now. Any other case is an error
+// that says why, and the caller hashes the image instead.
+func sidecarSHA256(ctx context.Context, c *remote, h Header) (string, error) {
+	sidecar := imagesum.SidecarPath(h.Path)
+	out, err := c.run(ctx, "cat "+quote(sidecar))
+	if err != nil {
+		return "", fmt.Errorf("%s is not readable: %w", sidecar, err)
+	}
+	sum, err := imagesum.Parse(sidecar, []byte(out))
+	if err != nil {
+		return "", err
+	}
+	if !sum.HasMeta {
+		return "", fmt.Errorf("%s does not record the size and mtime of the image", sidecar)
+	}
+	out, err = c.run(ctx, "stat -c '%s %.9Y' "+quote(h.Path))
+	if err != nil {
+		return "", fmt.Errorf("reading the mtime of %s: %w", h.Path, err)
+	}
+	size, mtime, err := parseSizeMtimeNs(out)
+	if err != nil {
+		return "", err
+	}
+	if size != sum.Size || mtime != sum.MtimeNs || size != h.Size {
+		return "", fmt.Errorf("%s is stale, the image changed after it was written", sidecar)
+	}
+	return sum.Digest, nil
+}
+
+// parseSizeMtimeNs reads "<size> <seconds>.<9 digits>" as printed by stat -c '%s %.9Y'.
+func parseSizeMtimeNs(out string) (int64, int64, error) {
+	f := strings.Fields(out)
+	if len(f) != 2 {
+		return 0, 0, fmt.Errorf("unexpected stat output %q", strings.TrimSpace(out))
+	}
+	size, err := strconv.ParseInt(f[0], 10, 64)
+	if err != nil {
+		return 0, 0, fmt.Errorf("unexpected stat output %q", strings.TrimSpace(out))
+	}
+	sec, frac, ok := strings.Cut(f[1], ".")
+	if !ok || len(frac) != 9 {
+		return 0, 0, fmt.Errorf("stat on the remote node does not give the mtime in nanoseconds (%q)", f[1])
+	}
+	s, err1 := strconv.ParseInt(sec, 10, 64)
+	ns, err2 := strconv.ParseInt(frac, 10, 64)
+	if err1 != nil || err2 != nil || s < 0 {
+		return 0, 0, fmt.Errorf("unexpected stat output %q", strings.TrimSpace(out))
+	}
+	return size, s*1e9 + ns, nil
 }

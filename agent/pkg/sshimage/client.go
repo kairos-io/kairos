@@ -118,9 +118,14 @@ func Fetch(ctx context.Context, o Options, t images.SSHTarget, dst *os.File) (He
 				if hdr, err = statRemote(ctx, c, p); err != nil {
 					return err
 				}
-				logf("Hashing %s on %s", hdr.Path, t.Host)
-				if hdr.SHA256, err = remoteSHA256(ctx, c, hdr.Path); err != nil {
-					return err
+				if sum, serr := sidecarSHA256(ctx, c, hdr); serr == nil {
+					hdr.SHA256 = sum
+					logf("Using the checksum recorded next to %s on %s", hdr.Path, t.Host)
+				} else {
+					logf("Hashing %s on %s, no usable checksum file: %s", hdr.Path, t.Host, serr)
+					if hdr.SHA256, err = remoteSHA256(ctx, c, hdr.Path); err != nil {
+						return err
+					}
 				}
 				logf("Fetching %s from %s (%d MiB, sha256 %s)", hdr.Path, t.Host, hdr.Size>>20, hdr.SHA256)
 			} else {

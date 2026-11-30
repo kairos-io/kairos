@@ -17,10 +17,12 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/twpayne/go-vfs/v5"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
 
 	"github.com/kairos-io/kairos/v4/agent/pkg/sshimage"
+	"github.com/kairos-io/kairos/v4/sdk/imagesum"
 	"github.com/kairos-io/kairos/v4/sdk/types/images"
 )
 
@@ -198,6 +200,99 @@ var _ = Describe("fetching over ssh", func() {
 		Expect(err).ToNot(HaveOccurred())
 		Expect(h.SHA256).To(Equal(sumOf(image)))
 		Expect(node.Commands()).To(ContainElement(HavePrefix("sha256sum ")))
+	})
+
+	Describe("the checksum file next to the image", func() {
+		var (
+			active  string
+			sidecar string
+			log     *recordingLogger
+		)
+		BeforeEach(func() {
+			active = filepath.Join(state, "cOS", "active.img")
+			sidecar = imagesum.SidecarPath(active)
+			log = &recordingLogger{}
+			opts.Logger = log
+		})
+		hashed := func() bool {
+			for _, c := range node.Commands() {
+				if strings.HasPrefix(c, "sha256sum ") {
+					return true
+				}
+			}
+			return false
+		}
+		logged := func(s string) bool {
+			log.mu.Lock()
+			defer log.mu.Unlock()
+			for _, l := range log.lines {
+				if strings.Contains(l, s) {
+					return true
+				}
+			}
+			return false
+		}
+
+		It("is used instead of hashing the image when it is fresh", func() {
+			Expect(imagesum.Write(vfs.OSFS, active, sumOf(image))).To(Succeed())
+			h, err := sshimage.Fetch(context.Background(), opts, target, dst)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(h.SHA256).To(Equal(sumOf(image)))
+			Expect(hashed()).To(BeFalse(), "%v", node.Commands())
+			Expect(logged("Using the checksum recorded next to")).To(BeTrue(), "%v", log.lines)
+			Expect(bytes.Equal(contents(), image)).To(BeTrue())
+		})
+
+		It("still lets the transfer resume after the connection drops", func() {
+			Expect(imagesum.Write(vfs.OSFS, active, sumOf(image))).To(Succeed())
+			node.DropAfter(1<<20+123, nil)
+			_, err := sshimage.Fetch(context.Background(), opts, target, dst)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(hashed()).To(BeFalse())
+			Expect(bytes.Equal(contents(), image)).To(BeTrue())
+		})
+
+		It("fails verification when a fresh one does not match the image", func() {
+			Expect(imagesum.Write(vfs.OSFS, active, sumOf([]byte("something else")))).To(Succeed())
+			_, err := sshimage.Fetch(context.Background(), opts, target, dst)
+			Expect(err).To(MatchError(sshimage.ErrVerification))
+		})
+
+		It("falls back to hashing when there is none", func() {
+			h, err := sshimage.Fetch(context.Background(), opts, target, dst)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(h.SHA256).To(Equal(sumOf(image)))
+			Expect(hashed()).To(BeTrue())
+			Expect(logged("no usable checksum file")).To(BeTrue(), "%v", log.lines)
+		})
+
+		It("falls back to hashing when it is stale", func() {
+			Expect(imagesum.Write(vfs.OSFS, active, sumOf([]byte("the image before")))).To(Succeed())
+			later := time.Now().Add(time.Hour)
+			Expect(os.Chtimes(active, later, later)).To(Succeed())
+			h, err := sshimage.Fetch(context.Background(), opts, target, dst)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(h.SHA256).To(Equal(sumOf(image)))
+			Expect(hashed()).To(BeTrue())
+			Expect(logged("stale")).To(BeTrue(), "%v", log.lines)
+		})
+
+		It("falls back to hashing when it records no size and mtime", func() {
+			Expect(os.WriteFile(sidecar, []byte(sumOf([]byte("unknown"))+"  active.img\n"), 0o644)).To(Succeed())
+			h, err := sshimage.Fetch(context.Background(), opts, target, dst)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(h.SHA256).To(Equal(sumOf(image)))
+			Expect(hashed()).To(BeTrue())
+		})
+
+		It("falls back to hashing when it cannot be parsed", func() {
+			Expect(os.WriteFile(sidecar, []byte("not a checksum\n# size=1 mtime_ns=1\n"), 0o644)).To(Succeed())
+			h, err := sshimage.Fetch(context.Background(), opts, target, dst)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(h.SHA256).To(Equal(sumOf(image)))
+			Expect(hashed()).To(BeTrue())
+			Expect(logged("malformed checksum file")).To(BeTrue(), "%v", log.lines)
+		})
 	})
 
 	It("fails clearly when the node cannot hash", func() {
