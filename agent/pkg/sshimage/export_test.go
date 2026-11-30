@@ -10,3 +10,6 @@ func SetRemoteLayout(cmdline, stateDir string) func() {
 
 // BootedImage exposes the command line parsing.
 func BootedImage(cmdline string) (string, error) { return bootedImage(cmdline) }
+
+// ParseSizeMtimeNs exposes the parsing of the remote stat output.
+func ParseSizeMtimeNs(out string) (int64, int64, error) { return parseSizeMtimeNs(out) }

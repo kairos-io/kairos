@@ -48,6 +48,27 @@ var _ = Describe("which image a node booted from", func() {
 	)
 })
 
+var _ = Describe("the size and mtime stat prints for an image", func() {
+	DescribeTable("are read to the nanosecond",
+		func(out string, wantSize, wantNs int64, wantErr string) {
+			size, ns, err := sshimage.ParseSizeMtimeNs(out)
+			if wantErr != "" {
+				Expect(err).To(MatchError(ContainSubstring(wantErr)))
+				return
+			}
+			Expect(err).ToNot(HaveOccurred())
+			Expect(size).To(Equal(wantSize))
+			Expect(ns).To(Equal(wantNs))
+		},
+		Entry("UTC", "4096 2026-11-30 14:04:58.143722586 +0000\n", int64(4096), int64(1796047498143722586), ""),
+		Entry("another zone", "4096 2026-11-30 15:04:58.143722586 +0100", int64(4096), int64(1796047498143722586), ""),
+		Entry("whole seconds", "1 2020-01-02 03:04:05.000000000 +0000", int64(1), int64(1577934245000000000), ""),
+		Entry("no nanoseconds", "1 2020-01-02 03:04:05 +0000", int64(0), int64(0), "nanoseconds"),
+		Entry("seconds since the epoch", "1 1577934245.000000000", int64(0), int64(0), "unexpected stat output"),
+		Entry("garbage", "x 2020-01-02 03:04:05.000000000 +0000", int64(0), int64(0), "unexpected stat output"),
+	)
+})
+
 var _ = Describe("fetching over ssh", func() {
 	var (
 		dir     string

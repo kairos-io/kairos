@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/kairos-io/kairos/v4/sdk/imagesum"
 	"github.com/kairos-io/kairos/v4/sdk/types/images"
@@ -145,7 +146,7 @@ func sidecarSHA256(ctx context.Context, c *remote, h Header) (string, error) {
 	if !sum.HasMeta {
 		return "", fmt.Errorf("%s does not record the size and mtime of the image", sidecar)
 	}
-	out, err = c.run(ctx, "stat -c '%s %.9Y' "+quote(h.Path))
+	out, err = c.run(ctx, "stat -c '%s %y' "+quote(h.Path))
 	if err != nil {
 		return "", fmt.Errorf("reading the mtime of %s: %w", h.Path, err)
 	}
@@ -159,24 +160,24 @@ func sidecarSHA256(ctx context.Context, c *remote, h Header) (string, error) {
 	return sum.Digest, nil
 }
 
-// parseSizeMtimeNs reads "<size> <seconds>.<9 digits>" as printed by stat -c '%s %.9Y'.
+// parseSizeMtimeNs reads "<size> <date> <time>.<nanoseconds> <zone offset>" as
+// printed by stat -c '%s %y'. %.9Y is not used: uutils stat formats it through
+// a float and rounds away the last digits of the nanoseconds.
 func parseSizeMtimeNs(out string) (int64, int64, error) {
 	f := strings.Fields(out)
-	if len(f) != 2 {
+	if len(f) != 4 {
 		return 0, 0, fmt.Errorf("unexpected stat output %q", strings.TrimSpace(out))
 	}
 	size, err := strconv.ParseInt(f[0], 10, 64)
 	if err != nil {
 		return 0, 0, fmt.Errorf("unexpected stat output %q", strings.TrimSpace(out))
 	}
-	sec, frac, ok := strings.Cut(f[1], ".")
-	if !ok || len(frac) != 9 {
-		return 0, 0, fmt.Errorf("stat on the remote node does not give the mtime in nanoseconds (%q)", f[1])
+	if _, frac, ok := strings.Cut(f[2], "."); !ok || len(frac) != 9 {
+		return 0, 0, fmt.Errorf("stat on the remote node does not give the mtime in nanoseconds (%q)", strings.Join(f[1:], " "))
 	}
-	s, err1 := strconv.ParseInt(sec, 10, 64)
-	ns, err2 := strconv.ParseInt(frac, 10, 64)
-	if err1 != nil || err2 != nil || s < 0 {
+	t, err := time.Parse("2006-01-02 15:04:05.999999999 -0700", strings.Join(f[1:], " "))
+	if err != nil {
 		return 0, 0, fmt.Errorf("unexpected stat output %q", strings.TrimSpace(out))
 	}
-	return size, s*1e9 + ns, nil
+	return size, t.UnixNano(), nil
 }
