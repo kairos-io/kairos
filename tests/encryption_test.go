@@ -658,9 +658,14 @@ func getTPMHash(vm VM) string {
 
 // unmountTargetDisk releases what a failed install left mounted from the
 // target disk, because the agent refuses to install on a disk with mounted
-// partitions.
+// partitions. A failing lsblk or umount fails the spec here, with its own
+// output, instead of later at the installer's mounted-partitions check. Mount
+// points are released deepest first, and a disk with nothing mounted is fine.
 func unmountTargetDisk(vm VM) {
 	By("unmounting the partitions the failed install left mounted")
-	out, err := vm.Sudo(`for m in $(lsblk -nrpo MOUNTPOINT /dev/vda | grep . | sort -r); do umount -l "$m"; done; true`)
+	out, err := vm.Sudo(`mounts=$(lsblk -nrpo MOUNTPOINT /dev/vda) || exit 1
+for m in $(printf '%s\n' "$mounts" | grep . | sort -r); do
+  umount -l "$m" || exit 1
+done`)
 	Expect(err).ToNot(HaveOccurred(), out)
 }
