@@ -205,3 +205,16 @@ next version is chosen.
   installation, only its URL in the secret
   (`gh secret set SLACK_RELEASE_WEBHOOK`). Without the secret the messages
   appear only as warnings in the workflow run, and the release still works.
+- The tag rulesets (Settings, Rules, Rulesets, New ruleset, Import a ruleset).
+  `.github/rulesets/release-tags-immutable.json` stops anyone, administrators
+  included, from moving or deleting a `v*` tag.
+  `.github/rulesets/release-tags-creation.json` lets only its bypass list create
+  one. The list holds the GitHub Actions app, which is what `weekly-release`
+  creates tags with (`gh release create --target` with the workflow's token).
+  Add the maintainers who cut a release by hand (see "Release by hand") to the
+  bypass list after importing it, or their `git push origin vX.Y.Z` is
+  refused. Both files carry the repository's expected state, so a change to
+  the rulesets in the settings should come with a change to them. Deleting a
+  tag, which "Failed release" and the quay.io reuse check mention as a last
+  resort, now means disabling `release-tags-immutable` for the time it takes,
+  and enabling it again.
