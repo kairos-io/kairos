@@ -29,6 +29,27 @@ import (
 )
 
 var _ = Describe("Spec accessors and uki specs", Label("types", "config"), func() {
+	Describe("UpgradeSpec diff source", func() {
+		It("refuses a diff for an ssh or p2p source, even when one is named", func() {
+			for _, uri := range []string{"ssh://root@node1/active", "p2p://node1/active"} {
+				src, err := sdkImages.NewSrcFromURI(uri)
+				Expect(err).ToNot(HaveOccurred())
+				sp := spec.UpgradeSpec{DiffSource: "oci:quay.io/kairos/hadron:v1.diff"}
+				sp.Active.Source = src
+				_, err = sp.ResolveDiffSource()
+				Expect(err).To(MatchError(ContainSubstring("ssh or p2p source")))
+			}
+		})
+
+		It("still finds the diff next to an oci source", func() {
+			sp := spec.UpgradeSpec{Diff: true}
+			sp.Active.Source = sdkImages.NewDockerSrc("quay.io/kairos/hadron:v1")
+			src, err := sp.ResolveDiffSource()
+			Expect(err).ToNot(HaveOccurred())
+			Expect(src.Value()).To(Equal("quay.io/kairos/hadron:v1.diff"))
+		})
+	})
+
 	Describe("InstallSpec", func() {
 		It("reports reboot and shutdown flags and accessors", func() {
 			sp := spec.InstallSpec{
