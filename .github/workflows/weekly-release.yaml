@@ -15,8 +15,8 @@ name: weekly-release
 #     the highest tag anywhere in the repository
 #   - fails when quay.io/kairos/kairos-init, quay.io/kairos/kcrypt-challenger
 #     or quay.io/kairos/auroraboot already has an image for that
-#     version, which means it was released before and its tag was deleted,
-#     and fails when quay.io cannot answer
+#     version, which means it was released before, and fails when quay.io
+#     cannot answer
 #   - creates the tag and a GitHub prerelease together with
 #     `gh release create --target`, so the tag is made through the API
 #     on exactly the chosen commit
@@ -245,7 +245,7 @@ jobs:
               stop "Weekly release stopped: could not ask quay.io whether $image exists. Run the workflow again later."
             fi
             if [[ "$found" != "0" ]]; then
-              stop "Weekly release stopped: $image already exists, so $VERSION was released before and its tag was deleted. Recreate the tag or release by hand."
+              stop "Weekly release stopped: $image already exists, so $VERSION was released before and is used up. Cut a newer version instead."
             fi
           done
           echo "None of \`quay.io/kairos/kairos-init:$VERSION\`, \`quay.io/kairos/kcrypt-challenger:$VERSION\` and \`quay.io/kairos/auroraboot:$VERSION\` exists, so \`$VERSION\` is unused." >> "$GITHUB_STEP_SUMMARY"
