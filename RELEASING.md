@@ -214,8 +214,10 @@ next version is chosen.
   moving or deleting a `v*` tag. The same file is applied in `kairos-io/hadron`.
   `releases.json` protects the `release/*` branches, where a backport is
   prepared before it is tagged: they cannot be deleted or force-pushed and keep
-  a linear history. It does not make them read-only and does not require signed
-  commits.
+  a linear history. They stay writable while a backport is prepared. Every
+  commit on them must carry a verified signature. A pull request merged in the
+  GitHub web interface is signed by GitHub, so only a direct push needs the
+  author's own signing key.
   A released tag is never deleted or moved, because the images of the version
   are already on quay.io and the version is used up whether or not the tag
   exists. A release cannot be removed together with its tag any more:
