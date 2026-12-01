@@ -17,10 +17,12 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/twpayne/go-vfs/v5"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
 
 	"github.com/kairos-io/kairos/v4/agent/pkg/sshimage"
+	"github.com/kairos-io/kairos/v4/sdk/imagesum"
 	"github.com/kairos-io/kairos/v4/sdk/types/images"
 )
 
@@ -43,6 +45,27 @@ var _ = Describe("which image a node booted from", func() {
 		Entry("recovery by label", "root=LABEL=COS_RECOVERY", "", "recovery"),
 		Entry("state reset", "root=LABEL=COS_RECOVERY kairos.reset", "", "reset"),
 		Entry("nothing useful", "quiet splash", "", "does not say"),
+	)
+})
+
+var _ = Describe("the size and mtime stat prints for an image", func() {
+	DescribeTable("are read to the nanosecond",
+		func(out string, wantSize, wantNs int64, wantErr string) {
+			size, ns, err := sshimage.ParseSizeMtimeNs(out)
+			if wantErr != "" {
+				Expect(err).To(MatchError(ContainSubstring(wantErr)))
+				return
+			}
+			Expect(err).ToNot(HaveOccurred())
+			Expect(size).To(Equal(wantSize))
+			Expect(ns).To(Equal(wantNs))
+		},
+		Entry("UTC", "4096 2026-11-30 14:04:58.143722586 +0000\n", int64(4096), int64(1796047498143722586), ""),
+		Entry("another zone", "4096 2026-11-30 15:04:58.143722586 +0100", int64(4096), int64(1796047498143722586), ""),
+		Entry("whole seconds", "1 2020-01-02 03:04:05.000000000 +0000", int64(1), int64(1577934245000000000), ""),
+		Entry("no nanoseconds", "1 2020-01-02 03:04:05 +0000", int64(0), int64(0), "nanoseconds"),
+		Entry("seconds since the epoch", "1 1577934245.000000000", int64(0), int64(0), "unexpected stat output"),
+		Entry("garbage", "x 2020-01-02 03:04:05.000000000 +0000", int64(0), int64(0), "unexpected stat output"),
 	)
 })
 
@@ -198,6 +221,99 @@ var _ = Describe("fetching over ssh", func() {
 		Expect(err).ToNot(HaveOccurred())
 		Expect(h.SHA256).To(Equal(sumOf(image)))
 		Expect(node.Commands()).To(ContainElement(HavePrefix("sha256sum ")))
+	})
+
+	Describe("the checksum file next to the image", func() {
+		var (
+			active  string
+			sidecar string
+			log     *recordingLogger
+		)
+		BeforeEach(func() {
+			active = filepath.Join(state, "cOS", "active.img")
+			sidecar = imagesum.SidecarPath(active)
+			log = &recordingLogger{}
+			opts.Logger = log
+		})
+		hashed := func() bool {
+			for _, c := range node.Commands() {
+				if strings.HasPrefix(c, "sha256sum ") {
+					return true
+				}
+			}
+			return false
+		}
+		logged := func(s string) bool {
+			log.mu.Lock()
+			defer log.mu.Unlock()
+			for _, l := range log.lines {
+				if strings.Contains(l, s) {
+					return true
+				}
+			}
+			return false
+		}
+
+		It("is used instead of hashing the image when it is fresh", func() {
+			Expect(imagesum.Write(vfs.OSFS, active, sumOf(image))).To(Succeed())
+			h, err := sshimage.Fetch(context.Background(), opts, target, dst)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(h.SHA256).To(Equal(sumOf(image)))
+			Expect(hashed()).To(BeFalse(), "%v", node.Commands())
+			Expect(logged("Using the checksum recorded next to")).To(BeTrue(), "%v", log.lines)
+			Expect(bytes.Equal(contents(), image)).To(BeTrue())
+		})
+
+		It("still lets the transfer resume after the connection drops", func() {
+			Expect(imagesum.Write(vfs.OSFS, active, sumOf(image))).To(Succeed())
+			node.DropAfter(1<<20+123, nil)
+			_, err := sshimage.Fetch(context.Background(), opts, target, dst)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(hashed()).To(BeFalse())
+			Expect(bytes.Equal(contents(), image)).To(BeTrue())
+		})
+
+		It("fails verification when a fresh one does not match the image", func() {
+			Expect(imagesum.Write(vfs.OSFS, active, sumOf([]byte("something else")))).To(Succeed())
+			_, err := sshimage.Fetch(context.Background(), opts, target, dst)
+			Expect(err).To(MatchError(sshimage.ErrVerification))
+		})
+
+		It("falls back to hashing when there is none", func() {
+			h, err := sshimage.Fetch(context.Background(), opts, target, dst)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(h.SHA256).To(Equal(sumOf(image)))
+			Expect(hashed()).To(BeTrue())
+			Expect(logged("no usable checksum file")).To(BeTrue(), "%v", log.lines)
+		})
+
+		It("falls back to hashing when it is stale", func() {
+			Expect(imagesum.Write(vfs.OSFS, active, sumOf([]byte("the image before")))).To(Succeed())
+			later := time.Now().Add(time.Hour)
+			Expect(os.Chtimes(active, later, later)).To(Succeed())
+			h, err := sshimage.Fetch(context.Background(), opts, target, dst)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(h.SHA256).To(Equal(sumOf(image)))
+			Expect(hashed()).To(BeTrue())
+			Expect(logged("stale")).To(BeTrue(), "%v", log.lines)
+		})
+
+		It("falls back to hashing when it records no size and mtime", func() {
+			Expect(os.WriteFile(sidecar, []byte(sumOf([]byte("unknown"))+"  active.img\n"), 0o644)).To(Succeed())
+			h, err := sshimage.Fetch(context.Background(), opts, target, dst)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(h.SHA256).To(Equal(sumOf(image)))
+			Expect(hashed()).To(BeTrue())
+		})
+
+		It("falls back to hashing when it cannot be parsed", func() {
+			Expect(os.WriteFile(sidecar, []byte("not a checksum\n# size=1 mtime_ns=1\n"), 0o644)).To(Succeed())
+			h, err := sshimage.Fetch(context.Background(), opts, target, dst)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(h.SHA256).To(Equal(sumOf(image)))
+			Expect(hashed()).To(BeTrue())
+			Expect(logged("malformed checksum file")).To(BeTrue(), "%v", log.lines)
+		})
 	})
 
 	It("fails clearly when the node cannot hash", func() {

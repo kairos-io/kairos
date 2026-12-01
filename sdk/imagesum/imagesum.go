@@ -170,6 +170,12 @@ func Read(fs sdkFs.KairosFS, img string) (sum Sum, found bool, err error) {
 		}
 		return Sum{}, false, err
 	}
+	sum, err = Parse(path, data)
+	return sum, true, err
+}
+
+// Parse reads the content of a sidecar file. path only names the file in errors.
+func Parse(path string, data []byte) (sum Sum, err error) {
 	for _, line := range strings.Split(string(data), "\n") {
 		line = strings.TrimSpace(line)
 		switch {
@@ -182,18 +188,18 @@ func Read(fs sdkFs.KairosFS, img string) (sum Sum, found bool, err error) {
 		case sum.Digest == "":
 			digest := strings.Fields(line)[0]
 			if len(digest) != sha256.Size*2 {
-				return Sum{}, true, fmt.Errorf("malformed checksum file %s: %q is not a sha256 digest", path, digest)
+				return Sum{}, fmt.Errorf("malformed checksum file %s: %q is not a sha256 digest", path, digest)
 			}
 			if _, err := hex.DecodeString(digest); err != nil {
-				return Sum{}, true, fmt.Errorf("malformed checksum file %s: %w", path, err)
+				return Sum{}, fmt.Errorf("malformed checksum file %s: %w", path, err)
 			}
 			sum.Digest = strings.ToLower(digest)
 		}
 	}
 	if sum.Digest == "" {
-		return Sum{}, true, fmt.Errorf("malformed checksum file %s: no digest found", path)
+		return Sum{}, fmt.Errorf("malformed checksum file %s: no digest found", path)
 	}
-	return sum, true, nil
+	return sum, nil
 }
 
 // Result is the outcome of checking an image.

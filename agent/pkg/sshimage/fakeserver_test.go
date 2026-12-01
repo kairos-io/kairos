@@ -169,7 +169,7 @@ func (n *fakeNode) handle(c net.Conn, cfg *ssh.ServerConfig) {
 				n.mu.Lock()
 				n.commands = append(n.commands, payload.Cmd)
 				n.users = append(n.users, sconn.User())
-				reads := strings.HasPrefix(payload.Cmd, "cat ") && !strings.Contains(payload.Cmd, "cmdline") || strings.HasPrefix(payload.Cmd, "tail ")
+				reads := strings.HasPrefix(payload.Cmd, "cat ") && !strings.Contains(payload.Cmd, "cmdline") && !strings.HasSuffix(payload.Cmd, ".sha256'") || strings.HasPrefix(payload.Cmd, "tail ")
 				drop := n.dropAfter > 0 && !n.dropped && reads
 				after, onDrop := n.dropAfter, n.onDrop
 				if drop {
