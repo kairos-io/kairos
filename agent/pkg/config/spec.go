@@ -624,11 +624,14 @@ func setUpgradeSourceSize(cfg *sdkConfig.Config, spec *spec.UpgradeSpec) error {
 	}
 
 	size, err = GetSourceSize(cfg, targetSpec.Source)
-	if err != nil && spec.DiffUpgrade() && !spec.RecoveryUpgrade() {
+	nodeSource := targetSpec.Source != nil && (targetSpec.Source.IsSSH() || targetSpec.Source.IsP2P())
+	if err != nil && spec.DiffUpgrade() && !spec.RecoveryUpgrade() && !nodeSource {
 		// A diff upgrade only reads the full image when the diff cannot be
 		// applied, so a full image that cannot be reached now, as on a
 		// node that only has the diff, must not stop it from starting. The
-		// fallback fails on its own if it ever needs the image.
+		// fallback fails on its own if it ever needs the image. An ssh or
+		// p2p source never uses a diff, so it is always needed, and the
+		// measuring is what proves the node is reachable and verified.
 		cfg.Logger.Warnf("Could not measure the full image %s, keeping %dMiB. It is only needed if the diff cannot be applied: %s",
 			targetSpec.Source.Value(), originalSize, err)
 		return nil
