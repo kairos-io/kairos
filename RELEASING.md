@@ -18,9 +18,10 @@ published.
 3. The workflow checks that none of `quay.io/kairos/kairos-init:<version>`,
    `quay.io/kairos/kcrypt-challenger:<version>` and
    `quay.io/kairos/auroraboot:<version>` exists. If one does, the
-   version was built before and its tag was deleted, so the run fails. It also
-   fails when quay.io cannot answer. A maintainer reruns it later, recreates
-   the tag or releases by hand.
+   version was built before and is used up, so the run fails. It also
+   fails when quay.io cannot answer, and a maintainer reruns it later. A
+   used-up version is never rebuilt: cut a newer one (see "Reject a
+   release").
 4. It creates the tag and a GitHub prerelease on the commit, starts
    `release.yaml` on the tag and posts to Slack that the release is building.
    `release.yaml` builds every image, pushes it to quay.io and attaches the
@@ -205,3 +206,21 @@ next version is chosen.
   installation, only its URL in the secret
   (`gh secret set SLACK_RELEASE_WEBHOOK`). Without the secret the messages
   appear only as warnings in the workflow run, and the release still works.
+- The rulesets in `.github/rulesets/` (Settings, Rules, Rulesets, New
+  ruleset, Import a ruleset). They carry the repository's expected state, so a
+  change to the rulesets in the settings should come with a change to the
+  files.
+  `release-tags-immutable.json` stops anyone, administrators included, from
+  moving or deleting a `v*` tag. The same file is applied in `kairos-io/hadron`.
+  `releases.json` protects the `release/*` branches, where a backport is
+  prepared before it is tagged: they cannot be deleted or force-pushed and keep
+  a linear history. They stay writable while a backport is prepared. Every
+  commit on them must carry a verified signature. A pull request merged in the
+  GitHub web interface is signed by GitHub, so only a direct push needs the
+  author's own signing key.
+  A released tag is never deleted or moved, because the images of the version
+  are already on quay.io and the version is used up whether or not the tag
+  exists. A release cannot be removed together with its tag any more:
+  `gh release delete --cleanup-tag` deletes the release and then fails on the
+  tag, which stays. To withdraw a release, reject it as described in "Reject a
+  release" and cut the next version.
