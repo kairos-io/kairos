@@ -273,7 +273,15 @@ func (u *UpgradeSpec) DiffUpgrade() bool { return u.Diff || u.DiffSource != "" }
 
 // ResolveDiffSource returns the diff to apply, either the one named in
 // DiffSource or the one next to the full image.
+//
+// An ssh or p2p source is the image of another node, taken whole and checked
+// as a whole (the host key, the sha256 pin). A diff would replace that image
+// with one built from the booted release, and skip those checks, so a diff is
+// refused for them, and the upgrade takes the image from the node.
 func (u *UpgradeSpec) ResolveDiffSource() (*images.ImageSource, error) {
+	if u.Active.Source != nil && (u.Active.Source.IsSSH() || u.Active.Source.IsP2P()) {
+		return nil, fmt.Errorf("a diff cannot be combined with an ssh or p2p source, the image of the node is used as it is")
+	}
 	if u.DiffSource != "" {
 		return images.NewSrcFromURI(u.DiffSource)
 	}
