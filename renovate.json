@@ -124,6 +124,13 @@
       "enabled": false
     },
     {
+      "description": "Files that updatecli bumps together with their checksums (see .updatecli/). Renovate would open a competing pull request that moves only the version, and the checksum check would then fail.",
+      "matchFileNames": [
+        "kairos-init/EDGEVPN_VERSION"
+      ],
+      "enabled": false
+    },
+    {
       "groupName": "repositories",
       "matchPackageNames": [
         "/^quay.io/kairos/packages*/"
