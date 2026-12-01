@@ -42,6 +42,11 @@ if [ -z "$EDGEVPN_VERSION" ]; then
     exit 1
 fi
 
+# Expected sha256 of each edgevpn release tarball, in sha256sum format. A
+# version bump must add the new tarballs' checksums here, taken from a release
+# the bumper has looked at; a tarball with no entry is refused.
+EDGEVPN_SHA256SUMS_FILE="${EDGEVPN_SHA256SUMS_FILE:-$REPO_ROOT/kairos-init/EDGEVPN_SHA256SUMS}"
+
 cp "$BIN_SOURCE/kairos" "$DEST_ROOT/kairos"
 cp "$BIN_SOURCE/kairos-installer" "$DEST_ROOT/kairos-installer"
 cp "$BIN_SOURCE/provider-kairos" "$DEST_ROOT/provider-kairos"
@@ -58,6 +63,24 @@ fi
 # --- Fetch defaults from external repos (edgevpn only) ---
 tmpdir=$(mktemp -d)
 trap 'rm -rf "$tmpdir"' EXIT
+
+# verify_checksum <file> <asset name>: fail unless the sha256 of <file> is the
+# one pinned for <asset name> in EDGEVPN_SHA256SUMS_FILE. The pin lives in this
+# repository so that a replaced release asset is caught, which a checksum
+# downloaded from the same release would not do.
+verify_checksum() {
+    local file=$1 asset=$2 want got
+    want=$(awk -v a="$asset" '$2 == a { print $1 }' "$EDGEVPN_SHA256SUMS_FILE" 2>/dev/null)
+    if [ -z "$want" ]; then
+        echo "  no pinned sha256 for $asset in $EDGEVPN_SHA256SUMS_FILE" >&2
+        return 1
+    fi
+    got=$(sha256sum "$file" | awk '{ print $1 }')
+    if [ "$got" != "$want" ]; then
+        echo "  sha256 mismatch for $asset: expected $want, got $got" >&2
+        return 1
+    fi
+}
 
 fetch() {
     # $1 = project name (used in owner/repo and tarball prefix)
@@ -93,6 +116,8 @@ fetch() {
         echo "  its release assets may still be uploading; retry once they are up" >&2
         return 1
     fi
+
+    verify_checksum "$tarball" "$(basename "$url")" || return 1
 
     tar -xzf "$tarball" -C "$staging"
     rm -f "$tarball"
