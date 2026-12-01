@@ -42,9 +42,9 @@ if [ -z "$EDGEVPN_VERSION" ]; then
     exit 1
 fi
 
-# Expected sha256 of each edgevpn release tarball, in sha256sum format. A
-# version bump must add the new tarballs' checksums here, taken from a release
-# the bumper has looked at; a tarball with no entry is refused.
+# Expected sha256 of each edgevpn release tarball, in sha256sum format.
+# .updatecli/edgevpn.yaml rewrites this file together with EDGEVPN_VERSION; a
+# tarball with no entry is refused.
 EDGEVPN_SHA256SUMS_FILE="${EDGEVPN_SHA256SUMS_FILE:-$REPO_ROOT/kairos-init/EDGEVPN_SHA256SUMS}"
 
 cp "$BIN_SOURCE/kairos" "$DEST_ROOT/kairos"
