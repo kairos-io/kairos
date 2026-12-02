@@ -407,8 +407,8 @@ jobs:
       actions: read
       security-events: write
       models: none
-      # packages: write is required for the "Build and push Kairos image
-      # by digest" step to push the built OS image to ghcr or quay when the caller
+      # packages: write is required for the "Push Kairos image" step
+      # to push the built OS image to ghcr or quay when the caller
       # opts into push_images. Job-level permissions here override
       # workflow-level and any permissions the caller declares, so
       # omitting this caps GITHUB_TOKEN to packages:none regardless
@@ -911,11 +911,12 @@ jobs:
         env:
           INPUTS_OCI_CONTEXT_NAME: ${{ inputs.oci_context_name }}
 
-      # One build produces the image that is scanned, tagged and turned into
+      # One build produces the image that is scanned, pushed and turned into
       # the ISO and RAW artifacts, so all of them describe the same bytes.
-      # Without a registry the image is loaded into the local daemon. With
-      # one it is pushed by digest, which leaves it without a tag in the
-      # registry until the scans have passed ("Tag Kairos image").
+      # The image is loaded into the local daemon in both cases. With a
+      # registry it is built into an OCI archive first, which keeps the SBOM
+      # attestation, and nothing is published until the scans have passed
+      # ("Push Kairos image").
       - name: Build Kairos image
         id: build
         if: inputs.registry_domain == ''
@@ -939,8 +940,8 @@ jobs:
             VERSION=${{ steps.setup.outputs.version }}
             ${{ inputs.build_args }}
 
-      - name: Build and push Kairos image by digest
-        id: build-push
+      - name: Build Kairos image as an OCI archive
+        id: build-oci
         if: inputs.registry_domain != ''
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
         with:
@@ -949,7 +950,7 @@ jobs:
           platforms: linux/${{ inputs.arch }}
           no-cache: ${{ inputs.no_cache }}
           sbom: ${{ inputs.sbom }}
-          outputs: type=image,name=${{ steps.setup.outputs.image_repo }},push-by-digest=true,name-canonical=true,push=true
+          outputs: type=oci,dest=${{ runner.temp }}/kairos-image.tar,name=${{ steps.setup.outputs.image_tag }}
           build-contexts: ${{ inputs.oci_context_artifact != '' && format('{0}=oci-layout://{1}/oci-context/layout', inputs.oci_context_name, runner.temp) || '' }}
           labels: ${{ inputs.image_labels }}
           build-args: |
@@ -961,35 +962,32 @@ jobs:
             VERSION=${{ steps.setup.outputs.version }}
             ${{ inputs.build_args }}
 
-      # IMAGE_REF is what every later step uses: the digest reference of the
-      # pushed image, or the local tag when nothing is pushed. The pushed
-      # image is pulled into the local daemon by digest, which is where the
-      # scanners and AuroraBoot read it from.
-      - name: Select the image reference
+      # The digest is read from the archive's index, which is the digest the
+      # registry will report for the pushed image. The runner has the
+      # architecture of inputs.arch, so the load picks the right platform.
+      - name: Load the built image
         id: image-ref
+        if: inputs.registry_domain != ''
         shell: bash
         env:
           IMAGE_TAG: ${{ steps.setup.outputs.image_tag }}
           IMAGE_REPO: ${{ steps.setup.outputs.image_repo }}
-          PUSHED_DIGEST: ${{ steps.build-push.outputs.digest }}
-          INPUTS_REGISTRY_DOMAIN: ${{ inputs.registry_domain }}
+          ARCHIVE: ${{ runner.temp }}/kairos-image.tar
         run: |
           set -euo pipefail
-          if [[ -n "$INPUTS_REGISTRY_DOMAIN" ]]; then
-            if [[ ! "$PUSHED_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-              echo "::error::the build did not report a sha256 digest for the pushed image (got '$PUSHED_DIGEST')"
-              exit 1
-            fi
-            ref="${IMAGE_REPO}@${PUSHED_DIGEST}"
-            docker pull "$ref"
-            digest="$PUSHED_DIGEST"
-          else
-            ref="$IMAGE_TAG"
-            digest=""
+          digest="$(tar -xOf "$ARCHIVE" index.json | jq -er '.manifests | if length == 1 then .[0].digest else error("expected one manifest in index.json") end')"
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::the archive index has no sha256 digest (got '$digest')"
+            exit 1
           fi
-          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          docker load -i "$ARCHIVE"
+          if ! docker image inspect "$IMAGE_TAG" > /dev/null; then
+            echo "::error::loading the archive did not create the image $IMAGE_TAG"
+            exit 1
+          fi
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
-          echo "Image reference used by the scans and the artifacts: $ref" >> "$GITHUB_STEP_SUMMARY"
+          echo "ref=${IMAGE_REPO}@${digest}" >> "$GITHUB_OUTPUT"
+          echo "Built \`$IMAGE_TAG\` as \`$digest\`" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Check for Grype config
         if: inputs.grype || inputs.grype_sarif
@@ -1034,7 +1032,7 @@ jobs:
         continue-on-error: ${{ inputs.security_scan_mode == 'report-only' }}
         uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6  # v7.4.3
         with:
-          image: ${{ steps.image-ref.outputs.ref }}
+          image: ${{ steps.setup.outputs.image_tag }}
           output-format: json
           severity-cutoff: critical
           add-cpes-if-none: true
@@ -1088,7 +1086,7 @@ jobs:
         continue-on-error: ${{ inputs.security_scan_mode != 'enforce' }}
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
         with:
-          image-ref: ${{ steps.image-ref.outputs.ref }}
+          image-ref: ${{ steps.setup.outputs.image_tag }}
           format: json
           output: trivy.json
           severity: CRITICAL
@@ -1217,7 +1215,7 @@ jobs:
         continue-on-error: true
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
         with:
-          image-ref: ${{ steps.image-ref.outputs.ref }}
+          image-ref: ${{ steps.setup.outputs.image_tag }}
           format: sarif
           output: trivy.sarif
           severity: CRITICAL
@@ -1229,7 +1227,7 @@ jobs:
         continue-on-error: ${{ !inputs.grype_sarif_fail_build }}
         uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6  # v7.4.3
         with:
-          image: ${{ steps.image-ref.outputs.ref }}
+          image: ${{ steps.setup.outputs.image_tag }}
           output-format: sarif
           output-file: grype.sarif
           severity-cutoff: critical
@@ -1280,25 +1278,27 @@ jobs:
           sarif_file: 'grype.sarif'
           category: ${{ steps.setup.outputs.flavor }}-${{ steps.setup.outputs.flavor_release }}-${{ steps.setup.outputs.variant }}-${{ inputs.arch }}-${{ inputs.model }}${{ steps.setup.outputs.k8s }}${{ inputs.trusted_boot && '-uki' || '' }}
 
-      # The image is already in the registry under its digest. Tagging it
-      # copies that manifest, so the tag points at exactly the image that was
-      # scanned, without a second build. It happens after the scans so that
-      # an image that fails the gate never gets a tag.
-      - name: Tag Kairos image
+      # The archive that was scanned and loaded is copied to the registry
+      # as it is, with its attestations and its digest, only now that the
+      # gates have passed. An image that fails them is never published.
+      # skopeo reads the credentials docker/login-action wrote to
+      # ~/.docker/config.json.
+      - name: Push Kairos image
         if: inputs.registry_domain != ''
         shell: bash
         env:
           IMAGE_TAG: ${{ steps.setup.outputs.image_tag }}
-          IMAGE_REF: ${{ steps.image-ref.outputs.ref }}
+          DIGEST: ${{ steps.image-ref.outputs.digest }}
+          ARCHIVE: ${{ runner.temp }}/kairos-image.tar
         run: |
           set -euo pipefail
-          docker buildx imagetools create --tag "$IMAGE_TAG" "$IMAGE_REF"
-          tagged="$(docker buildx imagetools inspect "$IMAGE_TAG" --format '{{ .Manifest.Digest }}')"
-          if [[ "$tagged" != "${IMAGE_REF##*@}" ]]; then
-            echo "::error::$IMAGE_TAG points at $tagged, not at ${IMAGE_REF##*@}"
+          skopeo copy --all --preserve-digests "oci-archive:$ARCHIVE" "docker://$IMAGE_TAG"
+          pushed="sha256:$(skopeo inspect --raw "docker://$IMAGE_TAG" | sha256sum | cut -d' ' -f1)"
+          if [[ "$pushed" != "$DIGEST" ]]; then
+            echo "::error::$IMAGE_TAG points at $pushed, not at the built $DIGEST"
             exit 1
           fi
-          echo "Tagged \`$IMAGE_TAG\` as \`${IMAGE_REF##*@}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "Pushed \`$IMAGE_TAG\` as \`$DIGEST\`" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Download the AuroraBoot image
         if: inputs.auroraboot_artifact != ''
@@ -1380,17 +1380,17 @@ jobs:
           KEYS_DIR_INPUT: ${{ steps.test-artifacts.outputs.keys_dir || inputs.keys_dir }}
           SYSEXT_DIR_INPUT: ${{ steps.test-artifacts.outputs.sysext_dir || inputs.sysext_dir }}
           INPUTS_MODEL: ${{ inputs.model }}
-          STEPS_IMAGE_REF_OUTPUTS_REF: ${{ steps.image-ref.outputs.ref }}
+          STEPS_SETUP_OUTPUTS_IMAGE_TAG: ${{ steps.setup.outputs.image_tag }}
           INPUTS_CLOUD_CONFIG: ${{ inputs.cloud_config }}
           AURORABOOT_IMAGE: ${{ steps.aurora.outputs.image }}
           INPUTS_SINGLE_EFI_CMDLINE: ${{ inputs.single_efi_cmdline }}
         run: |
           echo "🔍 Debug: Starting ISO generation step"
           echo "   Inputs: iso=${{ inputs.iso }}, model=${INPUTS_MODEL}"
-          echo "   Image reference: ${STEPS_IMAGE_REF_OUTPUTS_REF}"
+          echo "   Image tag: ${STEPS_SETUP_OUTPUTS_IMAGE_TAG}"
 
           mkdir -p artifacts
-          echo "   Using image: ${STEPS_IMAGE_REF_OUTPUTS_REF}"
+          echo "   Using image: ${STEPS_SETUP_OUTPUTS_IMAGE_TAG}"
 
           echo "📦 Building ISO ..."
           # The command is a bash array run as "${cmd[@]}", not a string
@@ -1469,7 +1469,7 @@ jobs:
           fi
 
           cmd+=("${cloud_config_args[@]}")
-          cmd+=("docker:${STEPS_IMAGE_REF_OUTPUTS_REF}")
+          cmd+=("docker:${STEPS_SETUP_OUTPUTS_IMAGE_TAG}")
 
           echo "🔧 Executing: ${cmd[*]}"
           "${cmd[@]}"
@@ -1520,7 +1520,7 @@ jobs:
           cmd+=("${cloud_config_args[@]}")
           cmd+=(--set "disable_http_server=true")
           cmd+=(--set "disable_netboot=true")
-          cmd+=(--set "container_image=docker:${STEPS_IMAGE_REF_OUTPUTS_REF}")
+          cmd+=(--set "container_image=docker:${STEPS_SETUP_OUTPUTS_IMAGE_TAG}")
           cmd+=(--set "state_dir=/output")
           cmd+=(--set "disk.raw=true")
           if [[ "${{ inputs.allow_insecure_registries }}" == "true" ]]; then
@@ -1543,7 +1543,7 @@ jobs:
         env:
           INPUTS_CLOUD_CONFIG: ${{ inputs.cloud_config }}
           AURORABOOT_IMAGE: ${{ steps.aurora.outputs.image }}
-          STEPS_IMAGE_REF_OUTPUTS_REF: ${{ steps.image-ref.outputs.ref }}
+          STEPS_SETUP_OUTPUTS_IMAGE_TAG: ${{ steps.setup.outputs.image_tag }}
 
       - name: Create OCI artifact from RAW image
         if: inputs.raw && inputs.registry_domain != ''
