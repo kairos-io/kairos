@@ -287,11 +287,15 @@ jobs:
           echo "IMAGE_NAME=${PREFIX}:${FLAVOR}-${FLAVOR_RELEASE}-${VARIANT}-${ARCH}-${MODEL}${K8S}-${VERSION}-uki" >> "$GITHUB_ENV"
 
       - name: Download UKI ISO artifact
-        # standard-fallback builds its own UKI ISO below.
+        # standard-fallback builds its own UKI ISO below. The ISO goes to
+        # the runner's temporary directory, not the checkout, so that it
+        # cannot overwrite anything that later steps run (CodeQL
+        # actions/artifact-poisoning). Run tests moves it into build/.
         if: inputs.test != 'standard-fallback'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           name: kairos-${{ steps.split.outputs.flavor }}-${{ steps.split.outputs.flavor_release }}-${{ inputs.variant }}-${{ inputs.arch }}-${{ inputs.model }}-uki.iso.zip
+          path: ${{ runner.temp }}/uki-iso-download
 
       # The keys artifact is kept for one day, so re-running this job later
       # needs a re-run of the build that produced the ISO. It goes to the
@@ -447,9 +451,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$PWD/build"
-          # ISO from download-artifact lands in $PWD; the ginkgo
+          # ISO from download-artifact lands in $RUNNER_TEMP; the ginkgo
           # tests look for it under $PWD/build/ so move it there.
-          mv "$PWD"/kairos-*-uki.iso "$PWD/build/" 2>/dev/null || true
+          mv "$RUNNER_TEMP"/uki-iso-download/kairos-*-uki.iso "$PWD/build/" 2>/dev/null || true
           ISO=$(ls "$PWD"/build/kairos-*-uki.iso)
           export ISO
           if [ "$TEST_LABEL" = 'install-upgrade' ]; then
