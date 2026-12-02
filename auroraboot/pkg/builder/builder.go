@@ -45,6 +45,10 @@ type OutputOptions struct {
 	MAAS        bool
 	FIPS        bool
 	TrustedBoot bool
+	// StandardInstaller adds the standard (GRUB) installer of the same OS to
+	// the UKI ISO, so the ISO also installs on legacy BIOS, with Secure Boot
+	// off, or from its own boot menu entry. It needs TrustedBoot and ISO.
+	StandardInstaller bool
 }
 
 // UKIISO reports whether the ISO this build produces is the signed UKI

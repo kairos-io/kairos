@@ -321,6 +321,9 @@ type ArtifactOutputs struct {
 	MAAS        bool `json:"maas,omitempty"`
 	FIPS        bool `json:"fips,omitempty"`
 	TrustedBoot bool `json:"trustedBoot,omitempty"`
+	// StandardInstaller adds the standard installer to the Trusted Boot ISO,
+	// so it also installs on legacy BIOS and on UEFI without Secure Boot.
+	StandardInstaller bool `json:"standardInstaller,omitempty"`
 }
 
 // ArtifactSigning describes UKI SecureBoot signing options. Builds are

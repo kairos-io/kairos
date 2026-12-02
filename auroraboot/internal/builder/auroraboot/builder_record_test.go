@@ -208,6 +208,26 @@ var _ = Describe("AuroraBoot Builder record persistence of catalog extensions", 
 		Expect(rec.Extensions).To(Equal([]string{"tailscale", "k3s@v1.31.4"}))
 		Expect(rec.ExtensionsCatalogs).To(Equal([]string{"https://example.com/releases.json"}))
 	})
+
+	// The handler skips its own store.Create when this row exists, so a field
+	// left out here never reaches the artifact page or the clone flow.
+	It("persists the standard installer of a Trusted Boot ISO", func() {
+		s := newRecStore()
+		b := auroraboot.New(GinkgoT().TempDir(), noopDeploy, s).WithKairosifyFunc(noopKairosify)
+		DeferCleanup(func() { Expect(b.Shutdown(context.Background())).To(Succeed()) })
+
+		_, err := b.Build(context.Background(), builder.BuildOptions{
+			ID:          "with-standard-installer",
+			BaseImage:   "quay.io/kairos/hadron:latest",
+			TrustedBoot: true,
+			Outputs:     builder.OutputOptions{ISO: true, TrustedBoot: true, StandardInstaller: true},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		rec, err := s.GetByID(context.Background(), "with-standard-installer")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(rec.StandardInstaller).To(BeTrue())
+	})
 })
 
 var _ = Describe("AuroraBoot Builder Cancel of a finished build", func() {

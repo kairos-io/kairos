@@ -26,6 +26,8 @@ export type BuildSummaryData = {
   commands: string[];
   fips: boolean;
   trustedBoot: boolean;
+  // The Trusted Boot ISO also carries the standard installer.
+  standardInstaller?: boolean;
   outputs: string[];
   overlayFiles: number;
   // Set when an overlay is attached but its file names are not known, as for
@@ -134,7 +136,14 @@ function sections(d: BuildSummaryData): Section[] {
       title: "Output",
       step: "output",
       rows: [
-        { label: "Boot mode", value: d.trustedBoot ? "Trusted Boot" : "Standard" },
+        {
+          label: "Boot mode",
+          value: d.trustedBoot
+            ? d.standardInstaller
+              ? "Trusted Boot, with the standard installer"
+              : "Trusted Boot"
+            : "Standard",
+        },
         { label: "Formats", value: list(d.outputs) },
         {
           label: "Overlay files",
@@ -239,6 +248,7 @@ export function summaryFromArtifact(a: Artifact): BuildSummaryData {
     commands: [],
     fips: !!a.fips,
     trustedBoot: !!a.trustedBoot,
+    standardInstaller: !!a.standardInstaller,
     // There is one ISO option and the boot mode says which ISO it is, so the
     // summary names the one this build produces rather than leaving the
     // reader to infer it from the Trusted Boot row.

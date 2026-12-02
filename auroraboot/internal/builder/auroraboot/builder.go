@@ -3,6 +3,7 @@ package auroraboot
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -300,6 +301,7 @@ func (b *Builder) Build(ctx context.Context, opts builder.BuildOptions) (*builde
 			Netboot:                 opts.Netboot,
 			FIPS:                    opts.FIPS,
 			TrustedBoot:             opts.TrustedBoot,
+			StandardInstaller:       opts.Outputs.StandardInstaller,
 			Arch:                    opts.Source.Arch,
 			Variant:                 opts.Source.Variant,
 			AllowInsecureRegistries: opts.Source.AllowInsecureRegistries,
@@ -414,6 +416,10 @@ func (b *Builder) run(ctx context.Context, bs *buildState, opts builder.BuildOpt
 		fmt.Fprintf(logWriter, "=== Using base image: %s ===\n\n", containerImage)
 		logWriter.Flush()
 	}
+
+	// The standard installer is derived from the same image, before
+	// kairos-init turns it into the Trusted Boot one.
+	standardBase := containerImage
 
 	// Step 1.5: Direct base images must always be derived so requested provider
 	// and variant settings are applied. Dockerfile images only need derivation
@@ -558,13 +564,44 @@ func (b *Builder) run(ctx context.Context, bs *buildState, opts builder.BuildOpt
 		}
 	}
 
+	// Step 2.65: Build the standard installer that the UKI ISO carries. It
+	// lives in its own directory, which is removed once the UKI ISO holds it,
+	// before the artifacts are collected, so it is never listed as one.
+	standardISO := ""
+	standardDir := filepath.Join(outputDir, "standard-installer")
+	if opts.Outputs.UKIISO() && opts.Outputs.StandardInstaller {
+		if logWriter != nil {
+			fmt.Fprintf(logWriter, "\n=== Building the standard installer ===\n")
+			logWriter.Flush()
+		}
+		// Covers the failure paths below; the success path removes it
+		// before collecting artifacts.
+		defer os.RemoveAll(standardDir)
+		standardISO, err = b.buildStandardISO(ctx, opts, standardBase, standardDir, logWriter)
+		if err != nil {
+			if b.stopped(ctx, bs, logWriter) {
+				return
+			}
+			msg := fmt.Sprintf("standard installer build failed: %v", err)
+			if logWriter != nil {
+				fmt.Fprintf(logWriter, "%s\n", msg)
+				logWriter.Flush()
+			}
+			b.setPhase(bs, builder.BuildError, msg)
+			if b.store != nil {
+				_ = b.updateDBPhase(context.Background(), bs.status.ID, store.ArtifactError, msg)
+			}
+			return
+		}
+	}
+
 	// Step 2.7: Build UKI (Unified Kernel Image) if requested.
 	if opts.Outputs.UKIISO() {
 		if logWriter != nil {
 			fmt.Fprintf(logWriter, "\n=== Building UKI (Unified Kernel Image) ===\n")
 			logWriter.Flush()
 		}
-		if err := b.buildUKI(ctx, opts, containerImage, outputDir, logWriter); err != nil {
+		if err := b.buildUKI(ctx, opts, containerImage, outputDir, standardISO, logWriter); err != nil {
 			if b.stopped(ctx, bs, logWriter) {
 				return
 			}
@@ -584,6 +621,12 @@ func (b *Builder) run(ctx context.Context, bs *buildState, opts builder.BuildOpt
 	// A cancelled or timed out build stays in Error; do not overwrite it with Ready.
 	if b.stopped(ctx, bs, logWriter) {
 		return
+	}
+
+	if standardISO != "" {
+		if err := os.RemoveAll(standardDir); err != nil && logWriter != nil {
+			fmt.Fprintf(logWriter, "Warning: could not remove the standard installer build directory: %v\n", err)
+		}
 	}
 
 	// Step 3: Collect artifact paths.
@@ -853,7 +896,7 @@ func (b *Builder) assembleConfig(opts builder.BuildOptions, containerImage, outp
 }
 
 // buildUKI invokes AuroraBoot's pkg/uki library to produce a UKI ISO.
-func (b *Builder) buildUKI(ctx context.Context, opts builder.BuildOptions, containerImage, outputDir string, logWriter *dbLogWriter) error {
+func (b *Builder) buildUKI(ctx context.Context, opts builder.BuildOptions, containerImage, outputDir, standardISO string, logWriter *dbLogWriter) error {
 	signing := opts.Signing
 	if signing.UKISecureBootKey == "" || signing.UKISecureBootCert == "" || signing.UKITPMPCRKey == "" {
 		return fmt.Errorf("UKI requires SecureBoot keys: sb-key, sb-cert, and tpm-pcr-private-key must all be provided")
@@ -888,6 +931,7 @@ func (b *Builder) buildUKI(ctx context.Context, opts builder.BuildOptions, conta
 		Extensions:              extensionRequests,
 		ExtensionsCatalogs:      opts.ExtensionsCatalogs,
 		CloudConfig:             opts.CloudConfig,
+		StandardISO:             standardISO,
 		Logger:                  &log,
 	}
 
@@ -899,6 +943,56 @@ func (b *Builder) buildUKI(ctx context.Context, opts builder.BuildOptions, conta
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// buildStandardISO builds the standard (GRUB) installer ISO of the same OS as
+// the Trusted Boot build: base derived without kairos-init -t, deployed with
+// the ISO as its only output, into dir. It returns the path of the ISO.
+func (b *Builder) buildStandardISO(ctx context.Context, opts builder.BuildOptions, base, dir string, logWriter *dbLogWriter) (string, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	std := opts
+	std.ID = opts.ID + "-standard"
+	std.TrustedBoot = false
+	std.ISO, std.CloudImage, std.Netboot = true, false, false
+	std.Outputs = builder.OutputOptions{ISO: true, FIPS: opts.Outputs.FIPS}
+
+	image := base
+	switch {
+	case b.kairosifyFn != nil || (b.store != nil && opts.Dockerfile == ""):
+		var err error
+		if image, err = b.kairosify(ctx, base, std, dir, logWriter); err != nil {
+			return "", err
+		}
+	case b.store != nil:
+		// A Dockerfile that already built a complete Kairos image leaves no
+		// image without kairos-init to derive the standard installer from.
+		if _, ok := b.kairosRelease(ctx, base); ok {
+			return "", errors.New("the Dockerfile builds a complete Kairos image, so there is no base image to build the standard installer from: build that installer from a base image, or turn outputs.standardInstaller off")
+		}
+		var err error
+		if image, err = b.kairosify(ctx, base, std, dir, logWriter); err != nil {
+			return "", err
+		}
+	}
+
+	config, artifact, err := b.assembleConfig(std, image, dir)
+	if err != nil {
+		return "", err
+	}
+	var sink io.Writer
+	if logWriter != nil {
+		sink = logWriter
+	}
+	if err := b.deployFunc(ctx, config, artifact, dir, sink); err != nil {
+		return "", err
+	}
+	isos, _ := filepath.Glob(filepath.Join(dir, "*.iso"))
+	if len(isos) != 1 {
+		return "", fmt.Errorf("the standard installer build produced %d ISO files, expected one", len(isos))
+	}
+	return isos[0], nil
 }
 
 // dockerBuild runs `docker build` when a Dockerfile is provided.

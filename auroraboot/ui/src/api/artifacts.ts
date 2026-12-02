@@ -26,6 +26,8 @@ export interface Artifact {
   maas: boolean;
   fips: boolean;
   trustedBoot: boolean;
+  // The Trusted Boot ISO also carries the standard (GRUB) installer.
+  standardInstaller?: boolean;
   kairosInitImage?: string;
   autoInstall: boolean;
   registerAuroraBoot: boolean;
@@ -68,6 +70,9 @@ export interface CreateArtifactOutputs {
   maas: boolean;
   fips: boolean;
   trustedBoot: boolean;
+  // Adds the standard installer to the Trusted Boot ISO, so the ISO also
+  // installs on legacy BIOS and on UEFI with Secure Boot off.
+  standardInstaller?: boolean;
 }
 
 export interface CreateArtifactSigning {
