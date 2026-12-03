@@ -151,6 +151,7 @@ func GenerateKeySet(opts Options) error {
 			log.Infof("Generating %s", keyType)
 			args := []string{
 				"req", "-nodes", "-x509", "-subj", fmt.Sprintf("/CN=%s-%s/", opts.Name, keyType),
+				"-newkey", secureBootKeyAlgorithm, secureBootDigest,
 				"-keyout", key,
 				"-out", pem,
 			}
@@ -199,6 +200,17 @@ func GenerateKeySet(opts Options) error {
 
 	return nil
 }
+
+// secureBootKeyAlgorithm and secureBootDigest are passed to openssl for the
+// PK, KEK and db key pairs. Without them openssl falls back to default_bits and
+// default_md from whatever openssl.cnf the host has, so two machines could
+// produce different keys from the same command. RSA 2048 with SHA-256 is what
+// the UEFI specification requires every firmware to verify; larger RSA keys
+// are optional for firmware and some boards refuse them at enrollment.
+const (
+	secureBootKeyAlgorithm = "rsa:2048"
+	secureBootDigest       = "-sha256"
+)
 
 // pcrKeyName is the TPM PCR policy key that UKI builds sign their measurements with.
 const pcrKeyName = "tpm2-pcr-private.pem"
