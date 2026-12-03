@@ -231,6 +231,20 @@ func RebootOrWait(msg string, err error) {
 	}
 }
 
+// RebootWithMessage writes msg to every console and restarts the machine. It
+// is for a planned reboot, not a failure: the caller has already told the boot
+// loader what to start next. It blocks if the reboot syscall fails, so the
+// boot never continues past it.
+func RebootWithMessage(msg string) {
+	KLog.Logger.Info().Msg(msg)
+	announceOnConsoles(ConsoleDevices(), msg+" - Rebooting")
+	syscall.Sync()
+	if err := syscall.Reboot(syscall.LINUX_REBOOT_CMD_RESTART); err != nil {
+		KLog.Logger.Err(err).Msg("reboot syscall failed; blocking to avoid boot continuation")
+		select {}
+	}
+}
+
 // failureLine is the operator-facing one-liner for a RebootOrWait failure.
 // err is included because on a headless boot it is the only diagnostic there
 // is: the structured log goes to the journal, which nobody can read from a
