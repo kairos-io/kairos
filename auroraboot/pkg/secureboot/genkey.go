@@ -193,7 +193,7 @@ func GenerateKeySet(opts Options) error {
 		return nil
 	}
 	log.Infof("Generating policy encryption key")
-	cmd := exec.Command("openssl", "genrsa", "-out", tpmPrivate, "2048")
+	cmd := exec.Command("openssl", "genrsa", "-out", tpmPrivate, pcrKeyBits)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("generating tpm2-pcr-private.pem: %w / %s", err, string(out))
 	}
@@ -214,6 +214,19 @@ const (
 
 // pcrKeyName is the TPM PCR policy key that UKI builds sign their measurements with.
 const pcrKeyName = "tpm2-pcr-private.pem"
+
+// pcrKeyBits is the size of the generated PCR policy key. The signature it
+// makes is not checked by firmware but by the TPM itself: at unlock time the
+// public key is loaded into the TPM and the signed PCR policy goes through
+// TPM2_PolicyAuthorize. So the key can only use an algorithm the TPM
+// implements. RSA 2048 is the one every TPM 2.0 that meets the TCG PC Client
+// profile has; RSA 3072 and ECC P-384 exist only on some newer chips. The
+// signing side (go-ukify) and checkPCRKey also accept RSA keys only.
+//
+// No TPM 2.0 in the field can verify a post-quantum signature, so moving this
+// key to ML-DSA has to wait for TPM hardware and firmware that support it. A
+// larger RSA key does not change that and can fail to load on older TPMs.
+const pcrKeyBits = "2048"
 
 // copyExistingKeys checks the PK, KEK and db key pairs in srcDir and copies
 // them into dstDir, together with tpm2-pcr-private.pem when srcDir has one
