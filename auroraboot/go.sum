@@ -390,6 +390,8 @@ github.com/mudler/yip v1.27.2-0.20261203082755-65dcfca30fd6 h1:drGGH+d3lcP490jJL
 github.com/mudler/yip v1.27.2-0.20261203082755-65dcfca30fd6/go.mod h1:U43wuq9dYA9J7686w+lhPKX5fCLGocUZ/6XUwlQWYcQ=
 github.com/mudler/yip v1.27.2-0.20261203101433-9a9bbebfbf6d h1:64hpsBzEFxL9Eszb+DT2rusef40VlJpHFidKEvsxyfA=
 github.com/mudler/yip v1.27.2-0.20261203101433-9a9bbebfbf6d/go.mod h1:U43wuq9dYA9J7686w+lhPKX5fCLGocUZ/6XUwlQWYcQ=
+github.com/mudler/yip v1.27.2-0.20261203104803-73af2cd3ab73 h1:S54ao68Rp4EdP2rOnmZgcYkoN+cRZB3aZ2LkP4bjY+E=
+github.com/mudler/yip v1.27.2-0.20261203104803-73af2cd3ab73/go.mod h1:U43wuq9dYA9J7686w+lhPKX5fCLGocUZ/6XUwlQWYcQ=
 github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 h1:C3w9PqII01/Oq1c1nUAm88MOHcQC9l5mIlSMApZMrHA=
 github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822/go.mod h1:+n7T8mK8HuQTcFwEeznm/DIxMOiR9yIdICNftLE1DvQ=
 github.com/nfnt/resize v0.0.0-20180221191011-83c6a9932646 h1:zYyBkD/k9seD2A7fsi6Oo2LfFZAehjjQMERAvZLEDnQ=
