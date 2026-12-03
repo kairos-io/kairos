@@ -746,6 +746,8 @@ github.com/mudler/yip v1.27.2-0.20261203104803-73af2cd3ab73 h1:S54ao68Rp4EdP2rOn
 github.com/mudler/yip v1.27.2-0.20261203104803-73af2cd3ab73/go.mod h1:U43wuq9dYA9J7686w+lhPKX5fCLGocUZ/6XUwlQWYcQ=
 github.com/mudler/yip v1.27.2-0.20261203125801-ef8db50ebaa8 h1:uoNvQ3L6I18dYUQqfksW4kWuch6Ihgylt+l6uMMzwp8=
 github.com/mudler/yip v1.27.2-0.20261203125801-ef8db50ebaa8/go.mod h1:U43wuq9dYA9J7686w+lhPKX5fCLGocUZ/6XUwlQWYcQ=
+github.com/mudler/yip v1.27.2-0.20261203160528-f66f298d567b h1:R8dntA1f7l41ZfGVwr72lAc81fu0JZT4/a+VyB8stNI=
+github.com/mudler/yip v1.27.2-0.20261203160528-f66f298d567b/go.mod h1:U43wuq9dYA9J7686w+lhPKX5fCLGocUZ/6XUwlQWYcQ=
 github.com/muesli/ansi v0.0.0-20230316100256-276c6243b2f6 h1:ZK8zHtRHOkbHy6Mmr5D264iyp3TiX5OmNcI5cIARiQI=
 github.com/muesli/ansi v0.0.0-20230316100256-276c6243b2f6/go.mod h1:CJlz5H+gyd6CUWT45Oy4q24RdLyn7Md9Vj2/ldJBSIo=
 github.com/muesli/cancelreader v0.2.2 h1:3I4Kt4BQjOR54NavqnDogx/MIoWBFa0StPA8ELUXHmA=
