@@ -120,6 +120,8 @@ const TRUSTED_BOOT_OUTPUTS: OutputField[] = ["iso", "tar"];
 // so a clone or an import still sends a request the server takes.
 function withBootModeOutputs(outputs: CreateArtifactOutputs): CreateArtifactOutputs {
   const next = { ...outputs };
+  // The standard installer rides on the Trusted Boot ISO.
+  if (!next.trustedBoot || !next.iso) next.standardInstaller = false;
   if (!next.trustedBoot) return next;
   for (const group of OUTPUT_GROUPS) {
     for (const { field } of group.items) {
@@ -1180,6 +1182,7 @@ export function ArtifactBuilder() {
               maas: a.maas ?? false,
               fips: a.fips,
               trustedBoot: a.trustedBoot,
+              standardInstaller: !!a.standardInstaller,
             }),
             signing: { ...EMPTY_SIGNING },
             // Already on the artifact response, so the clone has this in hand.
@@ -1235,6 +1238,7 @@ export function ArtifactBuilder() {
             maas: a.maas ?? false,
             fips: a.fips,
             trustedBoot: a.trustedBoot,
+            standardInstaller: !!a.standardInstaller,
           }),
           signing: { ...EMPTY_SIGNING },
           // Same restore as the Hadron branch above: the hierarchies are on
@@ -1688,6 +1692,7 @@ export function ArtifactBuilder() {
     commands: form.provisioning.registerAuroraBoot ? (form.provisioning.allowedCommands ?? []) : [],
     fips: form.outputs.fips,
     trustedBoot: form.outputs.trustedBoot,
+    standardInstaller: !!form.outputs.standardInstaller,
     // One ISO option, and the boot mode says which ISO it is. Name the one
     // this build produces rather than leave it to the Trusted Boot row.
     outputs: selectedOutputItems.map((i) =>
@@ -3231,6 +3236,32 @@ export function ArtifactBuilder() {
                       </div>
                     </div>
                   ))}
+
+                  {form.outputs.trustedBoot && form.outputs.iso && (
+                    <label className="flex gap-3 rounded-lg border border-border p-3 cursor-pointer hover:border-primary/40">
+                      <input
+                        type="checkbox"
+                        aria-label="Also install without Trusted Boot"
+                        checked={!!form.outputs.standardInstaller}
+                        onChange={(e) =>
+                          setForm((prev) => ({
+                            ...prev,
+                            outputs: withBootModeOutputs({ ...prev.outputs, standardInstaller: e.target.checked }),
+                          }))
+                        }
+                        className="mt-1"
+                      />
+                      <span>
+                        <span className="block font-medium text-sm">Also install without Trusted Boot</span>
+                        <span className="block text-xs text-muted-foreground mt-0.5">
+                          Adds the standard installer to the ISO. Legacy BIOS boots it, UEFI starts it on its
+                          own when Secure Boot is off, and the boot menu offers it on every machine. The build
+                          derives a standard image from the same base, so it takes longer. Not available when
+                          a Dockerfile builds the complete Kairos image.
+                        </span>
+                      </span>
+                    </label>
+                  )}
 
                   {form.outputs.trustedBoot && form.outputs.iso && (
                     <div className="rounded-md bg-amber-500/10 border border-amber-500/25 p-3 flex gap-2">

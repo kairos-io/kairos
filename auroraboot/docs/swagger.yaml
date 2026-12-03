@@ -35,6 +35,13 @@ definitions:
         type: boolean
       rawDisk:
         type: boolean
+      standardInstaller:
+        description: |-
+          Adds the standard (GRUB) installer to the Trusted Boot ISO. The ISO
+          then also installs on legacy BIOS, on UEFI with Secure Boot off, and
+          from its own boot menu entry. Needs trustedBoot and iso, and a base
+          image rather than a Dockerfile that builds a complete Kairos image.
+        type: boolean
       tar:
         type: boolean
       trustedBoot:
@@ -699,6 +706,8 @@ definitions:
       registerAuroraBoot:
         type: boolean
       saved:
+        type: boolean
+      standardInstaller:
         type: boolean
       tar:
         type: boolean

@@ -247,6 +247,11 @@ type APIArtifactOutputs struct {
 	MAAS        bool `json:"maas"`
 	FIPS        bool `json:"fips"`
 	TrustedBoot bool `json:"trustedBoot"`
+	// Adds the standard (GRUB) installer to the Trusted Boot ISO. The ISO
+	// then also installs on legacy BIOS, on UEFI with Secure Boot off, and
+	// from its own boot menu entry. Needs trustedBoot and iso, and a base
+	// image rather than a Dockerfile that builds a complete Kairos image.
+	StandardInstaller bool `json:"standardInstaller"`
 }
 
 // APIArtifactSigning holds SecureBoot signing options for UKI builds.

@@ -141,6 +141,13 @@ type Options struct {
 	// CloudConfig holds the raw cloud-config YAML.
 	CloudConfig string
 
+	// StandardISO is the path to a standard installer ISO, built by build-iso
+	// from the same OS without Trusted Boot. With it, the ISO output also
+	// carries that installer: legacy BIOS boots it, and UEFI boots it from
+	// its own boot menu entry, or on its own when Secure Boot is off. Only
+	// honored for IsoOutput.
+	StandardISO string
+
 	// Logger is the kairos-sdk logger used for progress messages. If nil, a
 	// default info-level logger is used.
 	Logger *logger.KairosLogger
@@ -177,7 +184,7 @@ func absolutizePaths(opts *Options) error {
 		}
 	}
 
-	for _, p := range []*string{&opts.SBCert, &opts.PublicKeysDir, &opts.Splash, &opts.OverlayRootfs, &opts.OverlayISO, &opts.OutputDir} {
+	for _, p := range []*string{&opts.SBCert, &opts.PublicKeysDir, &opts.Splash, &opts.OverlayRootfs, &opts.OverlayISO, &opts.OutputDir, &opts.StandardISO} {
 		if err := absIfNeeded(p); err != nil {
 			return err
 		}
@@ -320,6 +327,15 @@ func Build(opts Options) (err error) {
 	if err != nil {
 		return err
 	}
+	if opts.StandardISO != "" {
+		// Every UKI on this media boots the standard installer when the
+		// machine cannot run Trusted Boot. The installer copies the UKI to
+		// the installed system with this flag, where immucore ignores it.
+		baseCmdline = baseCmdline + " " + standardFallbackCmdline()
+		if secureBootEnroll == "force" || secureBootEnroll == "if-safe" {
+			log.Warnf("secure-boot-enroll is %s: systemd-boot enrolls the keys before it can tell whether the machine has a TPM, and once Secure Boot is on the standard installer cannot boot until it is turned off again", secureBootEnroll)
+		}
+	}
 
 	entries := append(
 		getUkiCmdline(baseCmdline, opts.ExtendCmdline, bootBranding, opts.ExtraCmdlines, opts.CmdLinesV2),
@@ -394,7 +410,7 @@ func Build(opts Options) (err error) {
 
 	switch outputType {
 	case string(constants.IsoOutput):
-		if err := createISO(e, sourceDir, outputDir, opts.OverlayISO, opts.CloudConfig, opts.PublicKeysDir, outputName, opts.Name, entries, *log, config.Arch, opts.ExtensionsCatalogs, opts.Extensions, opts.AllowInsecureRegistries); err != nil {
+		if err := createISO(e, sourceDir, outputDir, opts.OverlayISO, opts.CloudConfig, opts.PublicKeysDir, outputName, opts.Name, entries, *log, config.Arch, opts.ExtensionsCatalogs, opts.Extensions, opts.AllowInsecureRegistries, opts.StandardISO, bootBranding); err != nil {
 			return err
 		}
 	case string(constants.ContainerOutput):
@@ -469,6 +485,19 @@ func (o Options) validate() error {
 		}
 		if outputType != string(constants.IsoOutput) {
 			return errors.New("overlay-iso is only supported for iso artifacts")
+		}
+	}
+
+	if o.StandardISO != "" {
+		if outputType != string(constants.IsoOutput) {
+			return errors.New("standard-iso is only supported for iso artifacts")
+		}
+		st, err := os.Stat(o.StandardISO)
+		if err != nil {
+			return fmt.Errorf("standard ISO does not exist: %s", o.StandardISO)
+		}
+		if st.IsDir() {
+			return fmt.Errorf("standard ISO is a directory: %s", o.StandardISO)
 		}
 	}
 
@@ -849,12 +878,35 @@ func createSystemdConf(dir, secureBootEnroll string) error {
 	return nil
 }
 
-func createISO(e *elemental.Elemental, sourceDir, outputDir, overlayISO, cloudConfig, keysDir, outputName, artifactName string, entries []utils.BootEntry, log logger.KairosLogger, arch string, extensionsCatalogs []string, extensionRequests []extensions.Request, insecure bool) error {
+func createISO(e *elemental.Elemental, sourceDir, outputDir, overlayISO, cloudConfig, keysDir, outputName, artifactName string, entries []utils.BootEntry, log logger.KairosLogger, arch string, extensionsCatalogs []string, extensionRequests []extensions.Request, insecure bool, standardISOPath, bootBranding string) error {
 	isoDir, err := os.MkdirTemp("", "auroraboot-iso-dir-")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(isoDir)
+
+	// The standard installer goes in first, so everything below lands on top
+	// of it.
+	var standard standardISO
+	var standardEntry string
+	if standardISOPath != "" {
+		log.Infof("Adding the standard installer from %s", standardISOPath)
+		workDir, err := os.MkdirTemp("", "auroraboot-standard-iso-")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(workDir)
+		if standard, err = stageStandardISO(standardISOPath, isoDir, workDir, arch); err != nil {
+			return err
+		}
+		standardEntry = filepath.Join(workDir, standardEntryID)
+		if err := os.WriteFile(standardEntry, []byte(standardEntryConf(bootBranding, standard.grubEFIName)), 0o644); err != nil {
+			return fmt.Errorf("writing the standard installer boot entry: %w", err)
+		}
+		if !standard.bios {
+			log.Infof("The standard ISO has no BIOS boot image, the ISO boots on UEFI only")
+		}
+	}
 
 	if err := stageExtensions(context.Background(), extensionsCatalogs, extensionRequests, arch, isoDir, insecure); err != nil {
 		return err
@@ -863,6 +915,10 @@ func createISO(e *elemental.Elemental, sourceDir, outputDir, overlayISO, cloudCo
 	filesMap, err := imageFiles(sourceDir, keysDir, entries, arch)
 	if err != nil {
 		return err
+	}
+	if standardEntry != "" {
+		filesMap["EFI/BOOT"] = append(filesMap["EFI/BOOT"], standard.grubEFI)
+		filesMap["loader/entries"] = append(filesMap["loader/entries"], standardEntry)
 	}
 
 	log.Info("Calculating the size of the img file")
@@ -926,8 +982,7 @@ func createISO(e *elemental.Elemental, sourceDir, outputDir, overlayISO, cloudCo
 	log.Debugf("Got output name: %s", isoName)
 
 	log.Info("Creating the iso files with xorriso")
-	cmd := exec.Command("xorriso", "-as", "mkisofs", "-V", "UKI_ISO_INSTALL", "-isohybrid-gpt-basdat",
-		"-e", filepath.Base(imgFile), "-no-emul-boot", "-o", filepath.Join(outputDir, isoName), isoDir)
+	cmd := exec.Command("xorriso", isoXorrisoArgs(isoDir, filepath.Base(imgFile), filepath.Join(outputDir, isoName), standard.bios)...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("error creating iso file: %w\n%s", err, string(out))

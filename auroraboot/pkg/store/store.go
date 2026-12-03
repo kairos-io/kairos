@@ -418,6 +418,7 @@ type ArtifactRecord struct {
 	Netboot                 bool                 `json:"netboot"`
 	FIPS                    bool                 `json:"fips"`
 	TrustedBoot             bool                 `json:"trustedBoot"`
+	StandardInstaller       bool                 `json:"standardInstaller"`
 	Arch                    string               `json:"arch,omitempty"`
 	Variant                 string               `json:"variant,omitempty"`
 	AllowInsecureRegistries bool                 `json:"allow-insecure-registries" gorm:"column:insecure"`

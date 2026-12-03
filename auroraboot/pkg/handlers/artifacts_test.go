@@ -258,6 +258,15 @@ var _ = Describe("ArtifactHandler", func() {
 				Expect(fb.lastOpts.Signing.UKITPMPCRKey).To(Equal("/keys/prod/tpm2-pcr-private.pem"))
 			})
 
+			It("passes the standard installer of a Trusted Boot ISO to the builder", func() {
+				rec := create(`{"baseImage":"quay.io/kairos/ubuntu:24.04","outputs":{"iso":true,"trustedBoot":true,"standardInstaller":true},"signing":{"ukiKeySetId":"ks-1"}}`)
+
+				Expect(rec.Code).To(Equal(http.StatusCreated))
+				Expect(fb.builds).To(HaveLen(1))
+				Expect(fb.lastOpts.Outputs.StandardInstaller).To(BeTrue())
+				Expect(fb.lastOpts.Outputs.UKIISO()).To(BeTrue())
+			})
+
 			// The UKI step needs all three keys and would otherwise fail
 			// minutes into the build, or fail to start on the operator backend.
 			DescribeTable("returns 400 for a Trusted Boot ISO it cannot sign",

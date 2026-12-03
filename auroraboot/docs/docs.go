@@ -2409,6 +2409,10 @@ const docTemplate = `{
                 "rawDisk": {
                     "type": "boolean"
                 },
+                "standardInstaller": {
+                    "description": "Adds the standard (GRUB) installer to the Trusted Boot ISO. The ISO\nthen also installs on legacy BIOS, on UEFI with Secure Boot off, and\nfrom its own boot menu entry. Needs trustedBoot and iso, and a base\nimage rather than a Dockerfile that builds a complete Kairos image.",
+                    "type": "boolean"
+                },
                 "tar": {
                     "type": "boolean"
                 },
@@ -3316,6 +3320,9 @@ const docTemplate = `{
                     "type": "boolean"
                 },
                 "saved": {
+                    "type": "boolean"
+                },
+                "standardInstaller": {
                     "type": "boolean"
                 },
                 "tar": {

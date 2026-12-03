@@ -167,6 +167,8 @@ type artifactOutputs struct {
 	MAAS        bool `json:"maas"`
 	FIPS        bool `json:"fips"`
 	TrustedBoot bool `json:"trustedBoot"`
+	// StandardInstaller adds the standard installer to the Trusted Boot ISO.
+	StandardInstaller bool `json:"standardInstaller"`
 }
 
 type signingConfig struct {
@@ -407,6 +409,8 @@ func (h *ArtifactHandler) Create(c echo.Context) error {
 		MAAS:        req.Outputs.MAAS,
 		FIPS:        req.Outputs.FIPS,
 		TrustedBoot: req.Outputs.TrustedBoot,
+
+		StandardInstaller: req.Outputs.StandardInstaller,
 	}
 	opts.Signing = builder.SigningOptions{
 		UKISecureBootKey:  ukiSBKey,
@@ -518,6 +522,7 @@ func (h *ArtifactHandler) Create(c echo.Context) error {
 			Netboot:                 req.Outputs.Netboot,
 			FIPS:                    req.Outputs.FIPS,
 			TrustedBoot:             req.Outputs.TrustedBoot,
+			StandardInstaller:       req.Outputs.StandardInstaller,
 			Arch:                    req.Arch,
 			Variant:                 req.Variant,
 			AllowInsecureRegistries: req.AllowInsecureRegistries,

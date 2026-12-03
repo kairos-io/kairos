@@ -545,6 +545,9 @@ jobs:
         include:
           - {test: 'install-upgrade', variant: 'standard', kubernetes_distro: 'k3s'}
           - {test: 'boot-assessment', variant: 'core', kubernetes_distro: ''}
+          # Builds the UKI ISO again with the amd64-core ISO inside it, and
+          # boots it with Secure Boot off and no TPM.
+          - {test: 'standard-fallback', variant: 'core', kubernetes_distro: ''}
     name: test-uki / ${{ matrix.test }}
     uses: ./.github/workflows/_uki-test.yaml
     permissions:
@@ -561,6 +564,8 @@ jobs:
       kubernetes_distro: ${{ matrix.kubernetes_distro }}
       auroraboot_artifact: auroraboot-image
       base_image: 'ghcr.io/kairos-io/hadron-trusted:v0.6.3'
+      # The amd64-core cell's ISO, for the standard-fallback test.
+      standard_base_image: 'ghcr.io/kairos-io/hadron:v0.6.3'
       arch: 'amd64'
       model: 'generic'
       container_image_prefix: 'ghcr.io/kairos-io/kairos/${flavor}'
