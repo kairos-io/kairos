@@ -75,8 +75,8 @@ sshd-01:
   run: false
   justification: >-
     Kairos-init ships the OpenSSH 10.x post-quantum-first cipher list
-    (aes256-gcm@openssh.com,chacha20-poly1305@openssh.com,aes256-ctr,
-    aes128-gcm@openssh.com,aes128-ctr). The DevSec profile's expected
+    (aes256-gcm@openssh.com,chacha20-poly1305@openssh.com,aes256-ctr),
+    with no 128-bit AES since kairos-io/kairos#6278. The DevSec profile's expected
     value is the pre-10.x list, so its literal string comparison fails
     even though the shipped list is a strict subset of secure AEAD and
     CTR ciphers.
