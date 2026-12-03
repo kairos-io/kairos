@@ -116,12 +116,28 @@ func (s *State) persistentVolume() (what, where string, ok bool) {
 // Ordinary volumes are read-only and the persistent volume is read-write, on
 // write-protected media too: by the time this runs OpPersistentSnapshot has
 // replaced the persistent device in s.CustomMounts with its copy-on-write
-// snapshot, which accepts writes, so the mount is the same as on any disk.
+// snapshot, which accepts writes, so the mount is the same as on any disk,
+// with one exception.
+//
+// On write-protected media an ext4 persistent volume is mounted with
+// noinit_itable. mkfs.ext4 leaves the inode tables to be zeroed after the
+// first mount, by the kernel's ext4lazyinit thread, and the persistent
+// partition is usually first mounted for real on the first boot. Through the
+// snapshot every zeroed block is a chunk copied into the store: a 45G
+// partition has about 700M of inode tables, more than a 512M store holds, so
+// the store overflows within seconds of boot and the filesystem goes
+// read-only. The zeroing would be thrown away at power-off and start again on
+// the next boot anyway. The tables are left as they are on any ext4 whose
+// lazy init has not finished yet, which the kernel handles.
 func (s *State) customMountPlan(what, where string) (target string, options func(fstype string) []string) {
 	if s.isPersistentVolume(what, where) {
-		// TODO: Are custom mounts always rw?ro?depends? Clarify.
 		// Persistent needs to be RW
-		return s.path(where), func(string) []string { return []string{"rw"} }
+		return s.path(where), func(fstype string) []string {
+			if s.WriteProtected && fstype == "ext4" {
+				return []string{"rw", "noinit_itable"}
+			}
+			return []string{"rw"}
+		}
 	}
 	return s.path(where), func(string) []string { return []string{"ro"} }
 }

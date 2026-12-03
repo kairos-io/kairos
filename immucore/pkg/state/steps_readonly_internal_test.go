@@ -109,9 +109,10 @@ var _ = Describe("isPersistentVolume", func() {
 
 var _ = Describe("customMountPlan", func() {
 	// Where the persistent volume lands and with which options, for every way
-	// of declaring it. The answer does not depend on the media: on a
-	// write-protected disk the snapshot step has already swapped the device
-	// for its copy-on-write view, and that is mounted like any other disk.
+	// of declaring it. On a write-protected disk the snapshot step has already
+	// swapped the device for its copy-on-write view, and that is mounted like
+	// any other disk, except that ext4 does not zero its inode tables through
+	// the snapshot.
 	root := "/sysroot"
 
 	DescribeTable("the persistent volume is mounted read-write in place",
@@ -120,7 +121,8 @@ var _ = Describe("customMountPlan", func() {
 				s := &State{WriteProtected: ro, Rootdir: root, StateDir: cnst.PersistentStateTarget}
 				target, options := s.customMountPlan(device, "/usr/local")
 				Expect(target).To(Equal(filepath.Join(root, "usr/local")))
-				Expect(options("ext4")).To(Equal([]string{"rw"}))
+				Expect(options("ext4")).To(ContainElement("rw"))
+				Expect(options("xfs")).To(Equal([]string{"rw"}))
 			}
 		},
 		Entry("declared by label", "/dev/disk/by-label/COS_PERSISTENT"),
@@ -128,6 +130,22 @@ var _ = Describe("customMountPlan", func() {
 		Entry("declared by device path", "/dev/sda5"),
 		Entry("already swapped for the snapshot", "/dev/mapper/"+cnst.PersistentSnapshotName),
 	)
+
+	It("does not let ext4 zero its inode tables into the copy-on-write store", func() {
+		// The kernel's lazy inode table init writes the whole table area of a
+		// fresh ext4 after its first mount. Through the snapshot that fills the
+		// store within seconds of boot and the persistent filesystem goes
+		// read-only, so it is turned off on write-protected media only.
+		device := "/dev/mapper/" + cnst.PersistentSnapshotName
+		s := &State{WriteProtected: true, Rootdir: root, StateDir: cnst.PersistentStateTarget}
+		_, options := s.customMountPlan(device, "/usr/local")
+		Expect(options("ext4")).To(Equal([]string{"rw", "noinit_itable"}))
+		Expect(options("ext2")).To(Equal([]string{"rw"}))
+
+		s = &State{WriteProtected: false, Rootdir: root, StateDir: cnst.PersistentStateTarget}
+		_, options = s.customMountPlan("/dev/disk/by-label/COS_PERSISTENT", "/usr/local")
+		Expect(options("ext4")).To(Equal([]string{"rw"}))
+	})
 
 	It("mounts any other volume read-only in place, whatever the media", func() {
 		for _, ro := range []bool{true, false} {
