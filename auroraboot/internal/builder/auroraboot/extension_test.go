@@ -327,6 +327,23 @@ var _ = Describe("ExtensionBuilder.Build — source resolution", func() {
 		Expect(dbCalls.Load()).To(Equal(int32(1)))
 	})
 
+	It("allows native RUN stages with a foreign COPY-only final image", func() {
+		probed = []string{"linux/amd64"}
+		_, err := eb.Build(context.Background(), builder.ExtensionBuildOptions{
+			ID: "e-native-build-stage", Name: "ts", Type: "sysext", Arch: "arm64",
+			Source: builder.ExtensionSource{
+				Mode: "dockerfile",
+				Dockerfile: "FROM --platform=$BUILDPLATFORM alpine:3.20 AS build\n" +
+					"RUN echo artifact > /artifact\n" +
+					"FROM scratch\nCOPY --from=build /artifact /artifact",
+			},
+		})
+		Expect(err).ToNot(HaveOccurred())
+		awaitReady("e-native-build-stage")
+		Expect(probeCalls.Load()).To(Equal(int32(0)))
+		Expect(dbCalls.Load()).To(Equal(int32(1)))
+	})
+
 	It("docker-builds Mode=artifact with ExtraSteps and uses the resulting tag", func() {
 		_, err := eb.Build(context.Background(), builder.ExtensionBuildOptions{
 			ID: "e-4", Name: "ts", Type: "sysext", Arch: "amd64",
