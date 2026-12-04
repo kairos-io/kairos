@@ -45,6 +45,8 @@ type RootSchema struct {
 	Cosign                    bool                     `json:"cosign,omitempty" mapstructure:"cosign"`
 	Verify                    bool                     `json:"verify,omitempty" mapstructure:"verify"`
 	CosignPubKey              string                   `json:"cosign-key,omitempty" mapstructure:"cosign-key"`
+	CosignCertIdentity        string                   `json:"cosign-cert-identity,omitempty" mapstructure:"cosign-cert-identity"`
+	CosignCertOIDCIssuer      string                   `json:"cosign-oidc-issuer,omitempty" mapstructure:"cosign-oidc-issuer"`
 	Arch                      string                   `json:"arch,omitempty" mapstructure:"arch"`
 	SquashFsCompressionConfig []string                 `json:"squash-compression,omitempty" mapstructure:"squash-compression"`
 	SquashFsNoCompression     bool                     `json:"squash-no-compression,omitempty" mapstructure:"squash-no-compression"`

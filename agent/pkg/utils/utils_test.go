@@ -256,21 +256,35 @@ var _ = Describe("Utils", Label("utils"), func() {
 		})
 	})
 	Describe("CosignVerify", Label("cosign"), func() {
-		It("runs a keyless verification", func() {
-			_, err := utils.CosignVerify(fs, runner, "some/image:latest", "")
-			Expect(err).To(BeNil())
-			Expect(runner.CmdsMatch([][]string{{"cosign", "verify", "some/image:latest"}})).To(BeNil())
+		Describe("keyless path", func() {
+			It("rejects a tag reference (digest required)", func() {
+				// The keyless path calls fetchOCISignatureBundles which requires a
+				// digest reference produced by pinToDigest. A bare tag is rejected
+				// before any network call is made.
+				err := utils.CosignVerify(fs, runner, "some/image:latest", "", "", "")
+				Expect(err).NotTo(BeNil())
+				Expect(err.Error()).To(ContainSubstring("digest"))
+			})
+			It("accepts explicit cert identity and issuer without touching the runner", func() {
+				// Even with an explicit identity the keyless path uses sigstore-go,
+				// not the runner. The call will fail on a fake image reference but
+				// must not record any runner commands.
+				_ = utils.CosignVerify(fs, runner, "registry.example.com/img@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "", "my-identity", "my-issuer")
+				Expect(runner.CmdsMatch([][]string{})).To(BeNil())
+			})
 		})
-		It("runs a verification using a public key", func() {
-			_, err := utils.CosignVerify(fs, runner, "some/image:latest", "https://mykey.pub")
-			Expect(err).To(BeNil())
-			Expect(runner.CmdsMatch(
-				[][]string{{"cosign", "verify", "--key", "https://mykey.pub", "some/image:latest"}},
-			)).To(BeNil())
-		})
-		It("Fails to to create temporary directories", func() {
-			_, err := utils.CosignVerify(vfs.NewReadOnlyFS(fs), runner, "some/image:latest", "")
-			Expect(err).NotTo(BeNil())
+		Describe("keyed path", func() {
+			It("passes the key flag to the cosign binary", func() {
+				err := utils.CosignVerify(fs, runner, "some/image:latest", "https://mykey.pub", "", "")
+				Expect(err).To(BeNil())
+				Expect(runner.CmdsMatch(
+					[][]string{{"cosign", "verify", "--key", "https://mykey.pub", "some/image:latest"}},
+				)).To(BeNil())
+			})
+			It("fails when the temp directory cannot be created", func() {
+				err := utils.CosignVerify(vfs.NewReadOnlyFS(fs), runner, "some/image:latest", "mykey.pub", "", "")
+				Expect(err).NotTo(BeNil())
+			})
 		})
 	})
 	Describe("Reboot and shutdown", Label("reboot", "shutdown"), func() {

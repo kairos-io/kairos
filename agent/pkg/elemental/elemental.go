@@ -539,12 +539,13 @@ func (e *Elemental) DumpSource(target string, imgSrc *sdkImages.ImageSource, exc
 				return nil, err
 			}
 			e.config.Logger.Infof("Running cosign verification for %s", ref)
-			out, err := utils.CosignVerify(
+			if err := utils.CosignVerify(
 				e.config.Fs, e.config.Runner, ref,
 				e.config.CosignPubKey,
-			)
-			if err != nil {
-				e.config.Logger.Errorf("Cosign verification failed: %s", out)
+				e.config.CosignCertIdentity,
+				e.config.CosignCertOIDCIssuer,
+			); err != nil {
+				e.config.Logger.Errorf("Cosign verification failed: %v", err)
 				return nil, err
 			}
 		}

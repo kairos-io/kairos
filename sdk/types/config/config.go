@@ -51,6 +51,8 @@ type Config struct {
 	Cosign                    bool                            `yaml:"cosign,omitempty" mapstructure:"cosign"`
 	Verify                    bool                            `yaml:"verify,omitempty" mapstructure:"verify"`
 	CosignPubKey              string                          `yaml:"cosign-key,omitempty" mapstructure:"cosign-key"`
+	CosignCertIdentity        string                          `yaml:"cosign-cert-identity,omitempty" mapstructure:"cosign-cert-identity"`
+	CosignCertOIDCIssuer      string                          `yaml:"cosign-oidc-issuer,omitempty" mapstructure:"cosign-oidc-issuer"`
 	Arch                      string                          `yaml:"arch,omitempty" mapstructure:"arch"`
 	SquashFsCompressionConfig []string                        `yaml:"squash-compression,omitempty" mapstructure:"squash-compression"`
 	SquashFsNoCompression     bool                            `yaml:"squash-no-compression,omitempty" mapstructure:"squash-no-compression"`
