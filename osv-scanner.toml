@@ -69,16 +69,36 @@ reason = "upstream-fix-pending: golang.org/x/crypto/openpgp is unmaintained. In 
 # major-upgrade-required -- fixed only in a new major version.
 # ---------------------------------------------------------------------------
 
-# provider-kairos links labstack/echo/v4 v4.16.1. Both advisories are fixed
-# only in echo v5 (no v4 release carries the fix), so clearing them means
-# moving provider-kairos to echo/v5. Same advisories as AuroraBoot, tracked
-# in https://github.com/kairos-io/kairos/issues/5763.
+# provider-kairos links labstack/echo/v4 v4.16.1 through mudler/edgevpn/api,
+# which provider/internal/cli imports (root go.mod pins echo/v4 as an indirect
+# dependency; the installer already uses echo/v5 directly). Both advisories are
+# fixed only in echo v5 (no v4 release carries the fix), so clearing them means
+# moving mudler/edgevpn/api, and with it provider-kairos, to echo/v5. Same
+# advisories as AuroraBoot, formerly tracked in
+# https://github.com/kairos-io/kairos/issues/5763 (closed).
 [[IgnoredVulns]]
 id = "GHSA-246p-cpwv-v3jq"
-ignoreUntil = 2026-12-03
-reason = "major-upgrade-required: labstack/echo/v4 RealIP() trusts client X-Forwarded-For/X-Real-IP when no IPExtractor is set; fixed only in echo v5.1.0. In the bundle via provider-kairos (echo/v4 v4.16.1). Tracking: kairos-io/kairos#5763. AuroraBoot (auroraboot/) is not affected: pkg/server sets Echo#IPExtractor to the TCP peer, or to X-Forwarded-For from --trusted-proxy ranges only."
+ignoreUntil = 2027-01-03
+reason = "major-upgrade-required: labstack/echo/v4 RealIP() trusts client X-Forwarded-For/X-Real-IP when no IPExtractor is set; fixed only in echo v5.1.0. In the bundle via provider-kairos (echo/v4 v4.16.1). Formerly tracked in kairos-io/kairos#5763 (closed). AuroraBoot (auroraboot/) is not affected: pkg/server sets Echo#IPExtractor to the TCP peer, or to X-Forwarded-For from --trusted-proxy ranges only."
 
 [[IgnoredVulns]]
 id = "GHSA-99jh-6h7p-pp36"
-ignoreUntil = 2026-12-03
-reason = "major-upgrade-required: labstack/echo/v4 middleware.Proxy issue, fixed only in echo v5.4.0. In the bundle via provider-kairos (echo/v4 v4.16.1). Tracking: kairos-io/kairos#5763. AuroraBoot (auroraboot/) does not use middleware.Proxy or ProxyWithConfig, so it does not reach the vulnerable code."
+ignoreUntil = 2027-01-03
+reason = "major-upgrade-required: labstack/echo/v4 middleware.Proxy issue, fixed only in echo v5.4.0. In the bundle via provider-kairos (echo/v4 v4.16.1). Formerly tracked in kairos-io/kairos#5763 (closed). AuroraBoot (auroraboot/) does not use middleware.Proxy or ProxyWithConfig, so it does not reach the vulnerable code."
+
+# ---------------------------------------------------------------------------
+# upstream-fix-pending -- the fix is submitted upstream but not released.
+# ---------------------------------------------------------------------------
+
+# edgevpn v0.37.3 (kairos-init/EDGEVPN_VERSION) pins pion/dtls/v3 v3.1.13.
+# Both advisories are fixed in dtls v3.1.14 and later. Delete both entries once
+# edgevpn releases with the bump and EDGEVPN_VERSION points at that release.
+[[IgnoredVulns]]
+id = "GHSA-cqhp-ggp7-58qj"
+ignoreUntil = 2027-01-03
+reason = "upstream-fix-pending: github.com/pion/dtls/v3 v3.1.13, fixed in v3.1.14. In the bundle via the prebuilt edgevpn v0.37.3 binary (provider-kairos is already on v3.1.16). Fix for edgevpn, bumping dtls to v3.1.16, is submitted at https://github.com/mudler/edgevpn/pull/1102. Bump EDGEVPN_VERSION once edgevpn releases with it, then delete this entry."
+
+[[IgnoredVulns]]
+id = "GHSA-hhpj-h56m-9f2p"
+ignoreUntil = 2027-01-03
+reason = "upstream-fix-pending: github.com/pion/dtls/v3 v3.1.13, fixed in v3.1.14. In the bundle via the prebuilt edgevpn v0.37.3 binary (provider-kairos is already on v3.1.16). Fix for edgevpn, bumping dtls to v3.1.16, is submitted at https://github.com/mudler/edgevpn/pull/1102. Bump EDGEVPN_VERSION once edgevpn releases with it, then delete this entry."
