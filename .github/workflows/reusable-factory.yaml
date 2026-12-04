@@ -772,6 +772,9 @@ jobs:
           if [[ -n "$NAMESPACE" ]]; then
             IMAGE_TAG="$IMAGE_TAG$NAMESPACE/"
           fi
+          # The repository is the image name without its tag. The pushed
+          # image is addressed by digest within it.
+          IMAGE_REPO="${IMAGE_TAG}${REPOSITORY}"
           if [[ -n "$REPOSITORY" ]]; then
             IMAGE_TAG="$IMAGE_TAG$REPOSITORY:"
           fi
@@ -825,6 +828,7 @@ jobs:
           echo "flavor=$FLAVOR" >> $GITHUB_OUTPUT
           echo "flavor_release=$FLAVOR_RELEASE" >> $GITHUB_OUTPUT
           echo "image_tag=$IMAGE_TAG" >> $GITHUB_OUTPUT
+          echo "image_repo=$IMAGE_REPO" >> $GITHUB_OUTPUT
           echo "tag=$TAG" >> $GITHUB_OUTPUT
           echo "artifact_name=$ARTIFACT_NAME" >> $GITHUB_OUTPUT
           echo "keys_dir=$KEYS_DIR" >> $GITHUB_OUTPUT
@@ -907,7 +911,15 @@ jobs:
         env:
           INPUTS_OCI_CONTEXT_NAME: ${{ inputs.oci_context_name }}
 
+      # One build produces the image that is scanned, pushed and turned into
+      # the ISO and RAW artifacts, so all of them describe the same bytes.
+      # The image is loaded into the local daemon in both cases. With a
+      # registry it is built into an OCI archive first, which keeps the SBOM
+      # attestation, and nothing is published until the scans have passed
+      # ("Push Kairos image").
       - name: Build Kairos image
+        id: build
+        if: inputs.registry_domain == ''
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
         with:
           context: .
@@ -927,6 +939,55 @@ jobs:
             TRUSTED_BOOT=${{ inputs.trusted_boot }}
             VERSION=${{ steps.setup.outputs.version }}
             ${{ inputs.build_args }}
+
+      - name: Build Kairos image as an OCI archive
+        id: build-oci
+        if: inputs.registry_domain != ''
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
+        with:
+          context: .
+          file: ${{ env.DOCKERFILE_PATH }}
+          platforms: linux/${{ inputs.arch }}
+          no-cache: ${{ inputs.no_cache }}
+          sbom: ${{ inputs.sbom }}
+          outputs: type=oci,dest=${{ runner.temp }}/kairos-image.tar,name=${{ steps.setup.outputs.image_tag }}
+          build-contexts: ${{ inputs.oci_context_artifact != '' && format('{0}=oci-layout://{1}/oci-context/layout', inputs.oci_context_name, runner.temp) || '' }}
+          labels: ${{ inputs.image_labels }}
+          build-args: |
+            BASE_IMAGE=${{ inputs.base_image }}
+            MODEL=${{ inputs.model }}
+            KUBERNETES_VERSION=${{ steps.setup.outputs.kubernetes_version }}
+            KUBERNETES_DISTRO=${{ inputs.kubernetes_distro }}
+            TRUSTED_BOOT=${{ inputs.trusted_boot }}
+            VERSION=${{ steps.setup.outputs.version }}
+            ${{ inputs.build_args }}
+
+      # The digest is read from the archive's index, which is the digest the
+      # registry will report for the pushed image. The runner has the
+      # architecture of inputs.arch, so the load picks the right platform.
+      - name: Load the built image
+        id: image-ref
+        if: inputs.registry_domain != ''
+        shell: bash
+        env:
+          IMAGE_TAG: ${{ steps.setup.outputs.image_tag }}
+          IMAGE_REPO: ${{ steps.setup.outputs.image_repo }}
+          ARCHIVE: ${{ runner.temp }}/kairos-image.tar
+        run: |
+          set -euo pipefail
+          digest="$(tar -xOf "$ARCHIVE" index.json | jq -er '.manifests | if length == 1 then .[0].digest else error("expected one manifest in index.json") end')"
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::the archive index has no sha256 digest (got '$digest')"
+            exit 1
+          fi
+          docker load -i "$ARCHIVE"
+          if ! docker image inspect "$IMAGE_TAG" > /dev/null; then
+            echo "::error::loading the archive did not create the image $IMAGE_TAG"
+            exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "ref=${IMAGE_REPO}@${digest}" >> "$GITHUB_OUTPUT"
+          echo "Built \`$IMAGE_TAG\` as \`$digest\`" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Check for Grype config
         if: inputs.grype || inputs.grype_sarif
@@ -1217,29 +1278,27 @@ jobs:
           sarif_file: 'grype.sarif'
           category: ${{ steps.setup.outputs.flavor }}-${{ steps.setup.outputs.flavor_release }}-${{ steps.setup.outputs.variant }}-${{ inputs.arch }}-${{ inputs.model }}${{ steps.setup.outputs.k8s }}${{ inputs.trusted_boot && '-uki' || '' }}
 
-      # The step name no longer promises an SBOM, because `sbom` is now an
-      # input. A step called "with SBOM" that pushed without one would be the
-      # kind of small lie that costs someone an afternoon.
+      # The archive that was scanned and loaded is copied to the registry
+      # as it is, with its attestations and its digest, only now that the
+      # gates have passed. An image that fails them is never published.
+      # skopeo reads the credentials docker/login-action wrote to
+      # ~/.docker/config.json.
       - name: Push Kairos image
         if: inputs.registry_domain != ''
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
-        with:
-          context: .
-          file: ${{ env.DOCKERFILE_PATH }}
-          platforms: linux/${{ inputs.arch }}
-          push: true
-          sbom: ${{ inputs.sbom }}
-          tags: ${{ steps.setup.outputs.image_tag }}
-          build-contexts: ${{ inputs.oci_context_artifact != '' && format('{0}=oci-layout://{1}/oci-context/layout', inputs.oci_context_name, runner.temp) || '' }}
-          labels: ${{ inputs.image_labels }}
-          build-args: |
-            BASE_IMAGE=${{ inputs.base_image }}
-            MODEL=${{ inputs.model }}
-            KUBERNETES_VERSION=${{ steps.setup.outputs.kubernetes_version }}
-            KUBERNETES_DISTRO=${{ inputs.kubernetes_distro }}
-            TRUSTED_BOOT=${{ inputs.trusted_boot }}
-            VERSION=${{ steps.setup.outputs.version }}
-            ${{ inputs.build_args }}
+        shell: bash
+        env:
+          IMAGE_TAG: ${{ steps.setup.outputs.image_tag }}
+          DIGEST: ${{ steps.image-ref.outputs.digest }}
+          ARCHIVE: ${{ runner.temp }}/kairos-image.tar
+        run: |
+          set -euo pipefail
+          skopeo copy --all --preserve-digests "oci-archive:$ARCHIVE" "docker://$IMAGE_TAG"
+          pushed="sha256:$(skopeo inspect --raw "docker://$IMAGE_TAG" | sha256sum | cut -d' ' -f1)"
+          if [[ "$pushed" != "$DIGEST" ]]; then
+            echo "::error::$IMAGE_TAG points at $pushed, not at the built $DIGEST"
+            exit 1
+          fi
+          echo "Pushed \`$IMAGE_TAG\` as \`$DIGEST\`" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Download the AuroraBoot image
         if: inputs.auroraboot_artifact != ''
@@ -1558,12 +1617,13 @@ jobs:
         env:
           COSIGN_YES: true
           STEPS_SETUP_OUTPUTS_IMAGE_TAG: ${{ steps.setup.outputs.image_tag }}
+          STEPS_IMAGE_REF_OUTPUTS_REF: ${{ steps.image-ref.outputs.ref }}
         shell: bash
         run: |
           set -euo pipefail
 
-          echo "🔏 Signing image in registry: ${STEPS_SETUP_OUTPUTS_IMAGE_TAG}"
-          cosign sign "${STEPS_SETUP_OUTPUTS_IMAGE_TAG}"
+          echo "🔏 Signing image in registry: ${STEPS_IMAGE_REF_OUTPUTS_REF}"
+          cosign sign "${STEPS_IMAGE_REF_OUTPUTS_REF}"
 
           echo "🔏 Signing artifact checksums"
           # The bundle holds the signature and the certificate. .sigstore.json
@@ -1688,6 +1748,9 @@ jobs:
           echo "## 🏭 Kairos Factory Build Summary" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "**Image:** \`${STEPS_SETUP_OUTPUTS_IMAGE_TAG}\`" >> $GITHUB_STEP_SUMMARY
+          if [[ -n "${STEPS_IMAGE_REF_OUTPUTS_DIGEST}" ]]; then
+            echo "**Digest:** \`${STEPS_IMAGE_REF_OUTPUTS_DIGEST}\`" >> $GITHUB_STEP_SUMMARY
+          fi
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "**Configuration:**" >> $GITHUB_STEP_SUMMARY
           echo "- Base Image: \`${INPUTS_BASE_IMAGE}\`" >> $GITHUB_STEP_SUMMARY
@@ -1818,6 +1881,7 @@ jobs:
           fi
         env:
           STEPS_SETUP_OUTPUTS_IMAGE_TAG: ${{ steps.setup.outputs.image_tag }}
+          STEPS_IMAGE_REF_OUTPUTS_DIGEST: ${{ steps.image-ref.outputs.digest }}
           INPUTS_BASE_IMAGE: ${{ inputs.base_image }}
           INPUTS_MODEL: ${{ inputs.model }}
           INPUTS_ARCH: ${{ inputs.arch }}
