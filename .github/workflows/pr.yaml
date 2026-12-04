@@ -1,5 +1,10 @@
 name: PR
 
+# TEMPORARY, drop this commit before the pull request leaves draft. It
+# trims the PR pipeline to the build and the diff-upgrade suite, and the
+# other workflows that run on pull requests are deleted in the same
+# commit, so iterating on kairos-io/kairos#5574 does not start the rest.
+
 # The default PR pipeline: a small smoke run that needs no secrets and
 # no approval.
 #
@@ -49,12 +54,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  unit-tests:
-    uses: ./.github/workflows/_unit-tests.yaml
-
-  lint:
-    uses: ./.github/workflows/_lint.yaml
-
   # Says which parts the change reaches. A change that only touches Markdown,
   # the docs, or the AuroraBoot web UI or Helm chart cannot change a Kairos
   # image, so the image builds and the boot tests skip themselves. A job that
@@ -79,16 +78,6 @@ jobs:
   # The AuroraBoot tests run only when the change can affect AuroraBoot. Only
   # the fast ones (unit tests, vet, Helm chart) run here: the e2e, raw disk, UI
   # and phone-home jobs boot the image and run on master only (master.yaml).
-  auroraboot-tests:
-    needs: [changes, build-image-auroraboot]
-    if: needs.changes.outputs.auroraboot == 'true'
-    uses: ./.github/workflows/_auroraboot-tests.yaml
-    permissions:
-      contents: read
-    with:
-      image_artifact: auroraboot-image-amd64
-      e2e: false
-
   # The slim pipeline only builds and tests a non-FIPS amd64 ISO, so the
   # builds below skip arm64 and FIPS (pr-full.yaml keeps both).
   build-kairos:
@@ -104,17 +93,10 @@ jobs:
     with:
       matrix_scope: pr
 
-  build-kcrypt-challenger:
-    needs: changes
-    if: needs.changes.outputs.kairos == 'true'
-    uses: ./.github/workflows/_build-kcrypt-challenger.yaml
-    with:
-      matrix_scope: pr
-
   # Builds the kairos-init image (amd64 only here) and uploads it as an OCI
   # layout instead of pushing it. The tag is only a local name.
   build-image-kairos-init:
-    needs: [build-kairos-init, unit-tests, lint]
+    needs: build-kairos-init
     uses: ./.github/workflows/_build-image-kairos-init.yaml
     permissions:
       contents: read
@@ -166,8 +148,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {test: 'install'}
-          - {test: 'acceptance'}
+          - {test: 'diff-upgrade'}
     name: test-core / ${{ matrix.test }}
     uses: ./.github/workflows/reusable-qemu-test.yaml
     # reusable-qemu-test.yaml declares packages: write for its bundles
@@ -186,80 +167,10 @@ jobs:
 
   # Tests for the scripts the release workflows run. They need only
   # bash, git and jq, so they do not wait for any build.
-  release-scripts:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Test the release version script
-        run: scripts/release-version_test.sh
-      - name: Test the green commit script
-        run: scripts/green-commit_test.sh
-      - name: Test the advisory severity script
-        run: scripts/osv-findings_test.sh
-      - name: Test the approval notification script
-        run: scripts/notify-approval_test.sh
-      - name: Test the changed parts script
-        run: scripts/changed-parts_test.sh
-      - name: Test the AuroraBoot chart release values script
-        run: scripts/auroraboot-release-values_test.sh
-      - name: Test the factory base_image parsing
-        run: scripts/factory-base-image_test.sh
-      - name: Test the edgevpn checksum verification
-        run: scripts/prepare-kairos-init-binaries_test.sh
-
   # Per-PR ISO size signal against the last green master run. It is an
   # informational report and never gates the PR. This run builds no UKI
   # ISO, so the UKI size gate lives in pr-full.yaml; the script's own
   # test still runs here, on every PR.
-  size-diff:
-    name: iso-size-diff
-    needs: build-iso
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      actions: read
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install xorriso and mtools
-        # The test builds small UKI ISOs and reads them back.
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y xorriso mtools
-      - name: Test the size diff script
-        run: scripts/iso-size-diff_test.sh
-      - name: Download PR ISOs
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
-        with:
-          pattern: "kairos-hadron-*-amd64-generic.iso.zip"
-          path: candidate
-      - name: Download last master ISOs
-        # A hiccup finding or fetching the baseline should never fail the
-        # PR; the script falls back to a PR-only report when baseline is
-        # empty.
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          run_id="$(gh run list --repo "$GITHUB_REPOSITORY" \
-            --workflow master.yaml --branch master --status success \
-            --limit 1 --json databaseId --jq '.[0].databaseId // empty')"
-          if [[ -z "$run_id" ]]; then
-            echo "No successful master build found; reporting PR sizes only."
-            exit 0
-          fi
-          echo "Using master build $run_id as the size baseline."
-          gh run download "$run_id" --repo "$GITHUB_REPOSITORY" \
-            --pattern "kairos-hadron-*-amd64-generic.iso.zip" \
-            --dir baseline || echo "Baseline artifacts unavailable (expired?)."
-      - name: Compare ISO sizes
-        run: scripts/iso-size-diff.sh baseline candidate | tee -a "$GITHUB_STEP_SUMMARY"
-
   # The one check the merge queue waits for. It runs whatever happened to the
   # jobs above, and passes when each of them succeeded or was skipped, which is
   # what a change that skips the image builds produces. A failed or cancelled
@@ -267,19 +178,13 @@ jobs:
   pr-gate:
     if: always()
     needs:
-      - unit-tests
-      - lint
       - changes
       - build-image-auroraboot
-      - auroraboot-tests
       - build-kairos
       - build-kairos-init
-      - build-kcrypt-challenger
       - build-image-kairos-init
       - build-iso
       - test-core
-      - release-scripts
-      - size-diff
     runs-on: ubuntu-latest
     steps:
       - name: Require every job to have succeeded or been skipped
