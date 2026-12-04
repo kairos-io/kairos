@@ -963,8 +963,12 @@ jobs:
             ${{ inputs.build_args }}
 
       # The digest is read from the archive's index, which is the digest the
-      # registry will report for the pushed image. The runner has the
-      # architecture of inputs.arch, so the load picks the right platform.
+      # registry will report for the pushed image. The image goes into the
+      # local daemon with skopeo, because `docker load` on the classic image
+      # store does not read an OCI archive. Skopeo picks the platform image
+      # from the archive's index and leaves the attestation out of the daemon,
+      # where the scans and AuroraBoot read it. The runner has the
+      # architecture of inputs.arch.
       - name: Load the built image
         id: image-ref
         if: inputs.registry_domain != ''
@@ -980,7 +984,7 @@ jobs:
             echo "::error::the archive index has no sha256 digest (got '$digest')"
             exit 1
           fi
-          docker load -i "$ARCHIVE"
+          skopeo copy "oci-archive:$ARCHIVE" "docker-daemon:$IMAGE_TAG"
           if ! docker image inspect "$IMAGE_TAG" > /dev/null; then
             echo "::error::loading the archive did not create the image $IMAGE_TAG"
             exit 1
