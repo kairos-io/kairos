@@ -29,7 +29,17 @@ const (
 	Recovery  Boot = "recovery_boot"
 	LiveCD    Boot = "livecd_boot"
 	AutoReset Boot = "autoreset_boot"
-	Unknown   Boot = "unknown"
+	// MicroVM is a boot under a virtual machine monitor that loads the kernel
+	// itself (no firmware, no bootloader), with the system image attached as a
+	// read-only drive and every write kept in RAM. See MicroVMCmdline.
+	MicroVM Boot = "microvm_boot"
+	Unknown Boot = "unknown"
+
+	// MicroVMCmdline is the kernel command line word that selects the microvm
+	// boot mode. It has a word of its own, and is not folded into the live
+	// words, because a live boot also means the installer stages and a root
+	// autologin on the console, and a microvm guest wants neither.
+	MicroVMCmdline = "rd.immucore.microvm"
 
 	UEFICurrentEntryFile = "/sys/firmware/efi/efivars/LoaderEntrySelected-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
 
@@ -223,6 +233,8 @@ func getUKIBootState(logger zerolog.Logger) Boot {
 
 func getNonUKIBootState(cmdline string) Boot {
 	switch {
+	case DetectMicroVM(cmdline):
+		return MicroVM
 	// The automatic state-reset boot (the statereset GRUB entry) boots the
 	// recovery system with `kairos.reset` on the command line; match it before
 	// the COS_RECOVERY case below, which it also satisfies. The UKI path already
@@ -240,6 +252,18 @@ func getNonUKIBootState(cmdline string) Boot {
 	default:
 		return Unknown
 	}
+}
+
+// DetectMicroVM reports whether the kernel command line selects the microvm
+// boot mode. The word has to stand on its own: a longer word that merely
+// starts with it does not count.
+func DetectMicroVM(cmdline string) bool {
+	for _, word := range strings.Fields(cmdline) {
+		if word == MicroVMCmdline {
+			return true
+		}
+	}
+	return false
 }
 
 // Detects if we are on uki mode.
@@ -339,6 +363,8 @@ func DetectBootWithVFS(fs fs.KairosFS) (Boot, error) {
 	}
 	cmdlineS := string(cmdline)
 	switch {
+	case DetectMicroVM(cmdlineS):
+		return MicroVM, nil
 	// kairos.ram wins over everything else: the medium may still be an ISO
 	// (live:LABEL...) but the running system is treated as Active. See
 	// detectBoot for the same rule.

@@ -79,7 +79,9 @@ func BootStateToLabelDevice() string {
 func GetRootDir() string {
 	cmdline, _ := os.ReadFile(GetHostProcCmdline())
 	switch {
-	case state.DetectUKIboot(string(cmdline)):
+	case state.DetectUKIboot(string(cmdline)), state.DetectMicroVM(string(cmdline)):
+		// Under UKI and on a microvm boot immucore moves into the real root
+		// before the stages run.
 		return "/"
 	default:
 		// Default is sysroot for normal no-pivot boot
@@ -169,7 +171,7 @@ func CleanupSlice(slice []string) []string {
 
 // GetTarget gets the target image and device to mount in /sysroot.
 func GetTarget(dryRun bool) (string, string, error) {
-	if IsUKI() {
+	if IsUKI() || IsMicroVM() {
 		return "", "", nil
 	}
 
@@ -767,6 +769,23 @@ func GetState() string {
 
 	KLog.Logger.Debug().Str("what", label).Msg("Get state label")
 	return filepath.Join("/dev/disk/by-label/", label)
+}
+
+// IsMicroVM reports whether this boot selected the microvm mode on the kernel
+// command line.
+func IsMicroVM() bool {
+	cmdline, err := os.ReadFile(GetHostProcCmdline())
+	if err != nil {
+		return false
+	}
+	return state.DetectMicroVM(string(cmdline))
+}
+
+// RootIsFinal reports whether immucore runs inside the root the system will
+// boot, and not in an initramfs next to a /sysroot. That is the case under UKI
+// and on a microvm boot.
+func RootIsFinal() bool {
+	return IsUKI() || IsMicroVM()
 }
 
 func IsUKI() bool {

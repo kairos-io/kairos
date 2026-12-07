@@ -123,6 +123,7 @@ The immutable rootfs can be configured with the following kernel parameters:
 * `rd.immucore.debug`: Enables debug logging
 
 * `rd.immucore.uki`: Enables UKI booting
+* `rd.immucore.microvm`: Enables the microvm boot mode, for a virtual machine monitor that loads the kernel itself (no firmware, no bootloader). immucore is the init of the initramfs. It mounts the read-only system image named by `root=` (a device path such as `/dev/vda`; `rootfstype=` defaults to `squashfs`) with an overlay on tmpfs, moves into it, runs the `rootfs` and `initramfs` stages there, and starts the init of the image. The kernel needs the block, image filesystem and overlayfs drivers built in, and the initramfs needs `/dev/console` and `/dev/null` nodes. The sentinel is `/run/cos/microvm_mode`. Nothing persists: there is no OEM or persistent partition in this mode.
 
 * `rd.immucore.break=<step>`: Stops the boot right before `<step>` and hands the
   console to an interactive shell, like dracut's `rd.break`. The boot resumes

@@ -56,6 +56,8 @@ func (s *State) WriteSentinelDagStep(g *herd.Graph, deps ...string) error {
 				sentinel = "autoreset_mode"
 			case state.LiveCD:
 				sentinel = "live_mode"
+			case state.MicroVM:
+				sentinel = cnst.MicroVMSentinelName
 			case state.Unknown:
 				sentinel = string(state.Unknown)
 			default:
@@ -145,7 +147,7 @@ func (s *State) RunStageOp(stage string) func(context.Context) error {
 	return func(_ context.Context) error {
 		switch stage {
 		case "rootfs":
-			if !internalUtils.IsUKI() {
+			if !internalUtils.RootIsFinal() {
 				if _, err := os.Stat("/system"); os.IsNotExist(err) {
 					err = os.Symlink("/sysroot/system", "/system")
 					if err != nil {
@@ -166,7 +168,7 @@ func (s *State) RunStageOp(stage string) func(context.Context) error {
 		case "initramfs":
 			// Not sure if it will work under UKI where the s.Rootdir is the current root already
 			internalUtils.KLog.Logger.Info().Msg("Running initramfs stage")
-			if internalUtils.IsUKI() {
+			if internalUtils.RootIsFinal() {
 				_ = internalUtils.RunStage("initramfs")
 				return nil
 			} else {
