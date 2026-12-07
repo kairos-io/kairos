@@ -18,8 +18,10 @@ package utils
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"debug/pe"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -258,17 +260,29 @@ const KairosSigningWorkflowSANRegexp = `^https://github\.com/kairos-io/kairos/\.
 // KairosSigningOIDCIssuer is the OIDC token issuer for GitHub Actions keyless signing.
 const KairosSigningOIDCIssuer = "https://token.actions.githubusercontent.com"
 
+// signatureEntry pairs a Sigstore signed entity with the raw cosign simple signing payload
+// bytes that the entity's signature covers. The payload is the OCI layer blob.
+type signatureEntry struct {
+	entity  verify.SignedEntity
+	payload []byte
+}
+
 // CosignVerify verifies that image carries a valid Sigstore signature.
 //
-// When publicKey is non-empty the keyed path is used: the cosign binary must be present on the
-// node and the signature is verified against the supplied PEM public key.
+// When publicKey is non-empty the keyed path is used: the cosign binary must be present on
+// the node and the signature is verified against the supplied PEM public key.
 //
 // When publicKey is empty the keyless path is used via the sigstore-go library (no binary
-// required). certIdentity is a regexp matched against the signing certificate SAN; certOIDCIssuer
-// is matched exactly against the OIDC issuer. When either is empty the Kairos release signing
-// identity and GitHub Actions issuer are used as the defaults, so "cosign: true" on its own
-// verifies official images without any additional configuration.
+// required). certIdentity is a regexp matched against the signing certificate SAN;
+// certOIDCIssuer is matched exactly against the OIDC issuer. When either is empty the Kairos
+// release signing identity and GitHub Actions issuer are used as defaults, so "cosign: true"
+// on its own verifies official images without additional configuration.
+//
+// Supplying publicKey together with certIdentity or certOIDCIssuer is a configuration error.
 func CosignVerify(fs sdkFs.KairosFS, runner sdkRunner.Runner, image, publicKey, certIdentity, certOIDCIssuer string) error {
+	if publicKey != "" && (certIdentity != "" || certOIDCIssuer != "") {
+		return fmt.Errorf("cosign-key and cosign-cert-identity/cosign-oidc-issuer are mutually exclusive; use one or the other")
+	}
 	if publicKey != "" {
 		return cosignVerifyKeyed(fs, runner, image, publicKey)
 	}
@@ -295,21 +309,18 @@ func cosignVerifyKeyed(fs sdkFs.KairosFS, runner sdkRunner.Runner, image, public
 // cosignVerifyKeyless verifies image against the Sigstore transparency log using the
 // sigstore-go library. No cosign binary is required on the node.
 func cosignVerifyKeyless(image, certIdentity, certOIDCIssuer string) error {
-	bundles, err := fetchOCISignatureBundles(image)
+	ref, err := name.ParseReference(image)
 	if err != nil {
-		return fmt.Errorf("fetching signatures for %s: %w", image, err)
+		return err
 	}
-	if len(bundles) == 0 {
-		return fmt.Errorf("no sigstore bundles found for %s; image may not be signed or may use an unsupported bundle format", image)
+	digestRef, ok := ref.(name.Digest)
+	if !ok {
+		return fmt.Errorf("expected a digest reference, got tag %q; ensure pinToDigest ran first", ref.String())
 	}
 
-	identity := certIdentity
-	if identity == "" {
-		identity = KairosSigningWorkflowSANRegexp
-	}
-	issuer := certOIDCIssuer
-	if issuer == "" {
-		issuer = KairosSigningOIDCIssuer
+	entries, err := fetchOCISignatureBundles(digestRef)
+	if err != nil {
+		return fmt.Errorf("fetching signatures for %s: %w", image, err)
 	}
 
 	trustedRoot, err := root.FetchTrustedRoot()
@@ -317,9 +328,32 @@ func cosignVerifyKeyless(image, certIdentity, certOIDCIssuer string) error {
 		return fmt.Errorf("fetching Sigstore trusted root: %w", err)
 	}
 
-	verifier, err := verify.NewVerifier(trustedRoot,
-		verify.WithSignedCertificateTimestamps(1),
+	return cosignVerifyEntries(entries, certIdentity, certOIDCIssuer, digestRef.DigestStr(), trustedRoot)
+}
+
+// cosignVerifyEntries is the pure verification logic, separated from OCI and TUF network calls
+// so it can be exercised in tests with a VirtualSigstore trusted root.
+func cosignVerifyEntries(entries []signatureEntry, certIdentity, certOIDCIssuer, imageDigest string, trusted root.TrustedMaterial) error {
+	if len(entries) == 0 {
+		return fmt.Errorf("no sigstore bundles found; image may not be signed or may use an unsupported bundle format")
+	}
+
+	// User-supplied regexp must be anchored to prevent substring matches.
+	// The built-in default is already anchored end-to-end.
+	identity := certIdentity
+	if identity == "" {
+		identity = KairosSigningWorkflowSANRegexp
+	} else {
+		identity = `^(?:` + identity + `)$`
+	}
+	issuer := certOIDCIssuer
+	if issuer == "" {
+		issuer = KairosSigningOIDCIssuer
+	}
+
+	verifier, err := verify.NewVerifier(trusted,
 		verify.WithTransparencyLog(1),
+		verify.WithObserverTimestamps(1),
 	)
 	if err != nil {
 		return err
@@ -330,35 +364,44 @@ func cosignVerifyKeyless(image, certIdentity, certOIDCIssuer string) error {
 		return err
 	}
 
-	policy := verify.NewPolicy(
-		verify.WithoutArtifactUnsafe(),
-		verify.WithCertificateIdentity(certID),
-	)
-
 	var lastErr error
-	for _, b := range bundles {
-		if _, err := verifier.Verify(b, policy); err != nil {
+	for _, e := range entries {
+		policy := verify.NewPolicy(
+			verify.WithArtifact(bytes.NewReader(e.payload)),
+			verify.WithCertificateIdentity(certID),
+		)
+		if _, err := verifier.Verify(e.entity, policy); err != nil {
 			lastErr = err
+			continue
+		}
+		// Confirm the signed payload claims the same manifest digest as the image
+		// reference we are verifying. This prevents a bundle signed for image A
+		// from satisfying a verification request for image B.
+		var cp struct {
+			Critical struct {
+				Image struct {
+					DockerManifestDigest string `json:"docker-manifest-digest"`
+				} `json:"image"`
+			} `json:"critical"`
+		}
+		if err := json.Unmarshal(e.payload, &cp); err != nil {
+			lastErr = fmt.Errorf("parsing cosign payload: %w", err)
+			continue
+		}
+		if cp.Critical.Image.DockerManifestDigest != imageDigest {
+			lastErr = fmt.Errorf("payload manifest digest %q does not match image digest %q",
+				cp.Critical.Image.DockerManifestDigest, imageDigest)
 			continue
 		}
 		return nil
 	}
-	return fmt.Errorf("no valid signature found for %s: %w", image, lastErr)
+	return fmt.Errorf("no valid signature found: %w", lastErr)
 }
 
 // fetchOCISignatureBundles retrieves the cosign OCI signature bundles stored at the
-// well-known sig tag for imageRef (which must be a digest reference).
-func fetchOCISignatureBundles(imageRef string) ([]*bundle.Bundle, error) {
-	ref, err := name.ParseReference(imageRef)
-	if err != nil {
-		return nil, err
-	}
-
-	digestRef, ok := ref.(name.Digest)
-	if !ok {
-		return nil, fmt.Errorf("expected a digest reference, got tag %q; ensure pinToDigest ran first", ref.String())
-	}
-
+// well-known sig tag for digestRef, returning one entry per layer that carries a bundle
+// annotation. Each entry includes the layer blob as the cosign simple signing payload.
+func fetchOCISignatureBundles(digestRef name.Digest) ([]signatureEntry, error) {
 	hexDigest := strings.TrimPrefix(digestRef.DigestStr(), "sha256:")
 	sigTagRef, err := name.ParseReference(fmt.Sprintf("%s:sha256-%s.sig", digestRef.Context().String(), hexDigest))
 	if err != nil {
@@ -375,9 +418,14 @@ func fetchOCISignatureBundles(imageRef string) ([]*bundle.Bundle, error) {
 		return nil, err
 	}
 
-	var bundles []*bundle.Bundle
-	for _, layer := range manifest.Layers {
-		bundleJSON, ok := layer.Annotations[cosignBundleAnnotation]
+	layers, err := sigImage.Layers()
+	if err != nil {
+		return nil, err
+	}
+
+	var entries []signatureEntry
+	for i, desc := range manifest.Layers {
+		bundleJSON, ok := desc.Annotations[cosignBundleAnnotation]
 		if !ok {
 			continue
 		}
@@ -385,9 +433,18 @@ func fetchOCISignatureBundles(imageRef string) ([]*bundle.Bundle, error) {
 		if err := b.UnmarshalJSON([]byte(bundleJSON)); err != nil {
 			continue
 		}
-		bundles = append(bundles, &b)
+		rc, err := layers[i].Uncompressed()
+		if err != nil {
+			continue
+		}
+		payload, readErr := io.ReadAll(rc)
+		_ = rc.Close()
+		if readErr != nil {
+			continue
+		}
+		entries = append(entries, signatureEntry{entity: &b, payload: payload})
 	}
-	return bundles, nil
+	return entries, nil
 }
 
 // CreateSquashFS creates a squash file at destination from a source, with options
