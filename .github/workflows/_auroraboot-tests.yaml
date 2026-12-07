@@ -112,7 +112,7 @@ jobs:
       - name: Set up Helm
         uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e  # v5
         with:
-          version: v4.3.2
+          version: v4.3.3
       - name: Install helm-unittest plugin
         run: helm plugin install https://github.com/helm-unittest/helm-unittest --version 1.2.1 --verify=false
       - name: Lint chart
