@@ -358,24 +358,37 @@ the address in [SECURITY.md](../../SECURITY.md). Private vulnerability
 reporting is on. The project does not run a bug bounty, and credits the
 reporter.
 
-**(Maintainer input)** The
+The email contact is members@kairos.io. The
 [SECURITY.md of the community repository](https://github.com/kairos-io/community/blob/main/SECURITY.md)
-gives a different email address. Choose one contact and use it in both
-files.
+still gives a different address;
+[kairos-io/community#54](https://github.com/kairos-io/community/pull/54)
+aligns it.
 
 ### Vulnerability response process
 
-**(Maintainer input)** This section needs the maintainers to decide and
-write down:
+This process is proposed in
+[kairos-io/community#54](https://github.com/kairos-io/community/pull/54)
+and waits for the agreement of the maintainers.
 
-* Who is on the security response team (names), and who triages a new
-  report.
-* The target time to acknowledge a report, and to triage it.
-* How the team agrees on severity (for example with CVSS), and who
-  requests a CVE (GitHub is the CNA for advisories on GitHub).
-* The escalation path when the first responder does not answer.
-* The embargo rules, and whether the project gives early notice to
-  downstream users or vendors.
+* **Team.** The Security Response Team is the Administrators: Ettore Di
+  Giacinto, Dimitris Karakasilis, Itxaka Serrano Garcia and Mauro Morales.
+* **Person in charge.** Mauro Morales makes sure that every report is
+  acknowledged and has an owner. The person in charge does not have to be
+  the one who fixes the problem or makes the decisions.
+* **Acknowledgement.** A team member replies to the reporter within 3
+  working days.
+* **Severity and CVE.** The owner of the report rates the severity with
+  [CVSS](https://www.first.org/cvss/). The team publishes the advisory and
+  requests a CVE when one is needed.
+* **Escalation.** A reporter with no reply within 3 working days can write
+  to cncf-kairos-maintainers@lists.cncf.io. If the owner of a report cannot
+  continue, another team member takes it over and tells the reporter. If the
+  team cannot agree, the maintainers decide in a private channel.
+* **Disclosure.** The target is to disclose within 90 days of the report, or
+  earlier if the problem is already public or being exploited.
+
+**(Maintainer input)** Set the target time to triage a report, and say
+whether the project gives early notice to downstream users or vendors.
 
 ### Incident response
 
