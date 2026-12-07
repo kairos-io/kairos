@@ -191,6 +191,19 @@
       "versioningTemplate": "semver"
     },
     {
+      "description": "updatecli-action only moves with its own pin, and the updatecli release it installs is the version: input below it. The updatecli workflow cannot bump that line itself, because GitHub refuses a push from its app token that edits a workflow file.",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/updatecli\\.yaml$/"
+      ],
+      "matchStrings": [
+        "uses: updatecli/updatecli-action@[^\\n]*\\n\\s+with:\\n\\s+version: (?<currentValue>v[0-9]+\\.[0-9]+\\.[0-9]+)"
+      ],
+      "datasourceTemplate": "github-releases",
+      "depNameTemplate": "updatecli/updatecli",
+      "versioningTemplate": "semver"
+    },
+    {
       "description": "zizmor-action runs whichever zizmor release it is given, and a new release can bring new audits, so the version is pinned in the workflow.",
       "customType": "regex",
       "managerFilePatterns": [

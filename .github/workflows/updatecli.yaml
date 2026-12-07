@@ -4,6 +4,9 @@ name: updatecli
 # changed. A dependency that Renovate cannot bump on its own, because its pin
 # has a checksum that moves with it, gets a manifest there and no change here.
 # Each manifest must also be excluded from Renovate in renovate.json.
+# The updatecli version pinned below is bumped by Renovate (renovate.json), not
+# by a manifest: a push that edits a workflow file is refused for this
+# workflow's token.
 
 on:
   schedule:
