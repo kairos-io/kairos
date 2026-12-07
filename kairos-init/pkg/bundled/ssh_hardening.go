@@ -61,12 +61,12 @@ const SshdHardeningPath = "/etc/ssh/sshd_config.d/05-kairos-hardening.conf"
 // listed so clients that only know the older @openssh.com spelling still
 // land on a PQ hybrid.
 //
-// Ciphers lists only 256-bit keys (kairos-io/kairos#6278). A quantum
-// search attack halves the effective strength of a symmetric key, which
-// leaves AES-128 at about 64 bits and AES-256 at about 128. OpenSSH
-// clients have offered aes256-ctr by default since 3.7 (2003), as do
-// libssh, Paramiko and golang.org/x/crypto/ssh, so only a client that was
-// explicitly restricted to AES-128 loses access.
+// Ciphers lists only 256-bit keys (kairos-io/kairos#6278). Grover's
+// algorithm lets a quantum computer search a symmetric key space in about
+// the square root of the classical effort, so AES-128 drops to about 64
+// bits of security and AES-256 to about 128. OpenSSH clients have offered
+// aes256-ctr by default since 3.7 (2003), as does golang.org/x/crypto/ssh,
+// so only a client that was explicitly restricted to AES-128 loses access.
 const SshdHardeningConfig = `# Managed by kairos-init. Baseline sshd hardening for every Kairos base
 # image. Draws on the DevSec ssh-baseline (https://github.com/dev-sec/ssh-baseline)
 # for the general shape, tightened where CIS Distribution Independent Linux
