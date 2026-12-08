@@ -225,7 +225,7 @@ func genericTests(vm VM) {
 		time.Sleep(10 * time.Second)
 	})
 	By("Ejecting Cdrom", func() {
-		vm.DetachCD()
+		Expect(vm.DetachCD()).To(Succeed())
 	})
 	By("waiting for VM to reboot", func() {
 		vm.Reboot(1200)
