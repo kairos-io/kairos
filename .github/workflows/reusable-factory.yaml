@@ -1906,6 +1906,10 @@ jobs:
             # Check if any artifacts exist for signing
             if ls artifacts/*.iso artifacts/*.raw artifacts/*.vhd artifacts/*.tar 2>/dev/null | grep -q .; then
               echo "- ✅ Artifacts signed with cosign" >> $GITHUB_STEP_SUMMARY
+            fi
+            # Only the outcome of the attest step says it happened: it is
+            # skipped without checksum files and can fail.
+            if [[ "${ATTEST_ARTIFACTS_OUTCOME}" == "success" ]]; then
               echo "- ✅ Artifact build provenance attested" >> $GITHUB_STEP_SUMMARY
             fi
           elif [[ "${{ inputs.cosign }}" == "true" && "${INPUTS_REGISTRY_DOMAIN}" == "" ]]; then
@@ -2014,6 +2018,7 @@ jobs:
           STEPS_TRIVY_RESULTS_OUTPUTS_STATUS: ${{ steps.trivy-results.outputs.status }}
           STEPS_GRYPE_OUTPUTS_JSON: ${{ steps.grype.outputs.json }}
           INPUTS_SECURITY_SCAN_MODE: ${{ inputs.security_scan_mode }}
+          ATTEST_ARTIFACTS_OUTCOME: ${{ steps.attest-artifacts.outcome }}
 
       - name: Upload ISO artifacts
         if: inputs.iso
