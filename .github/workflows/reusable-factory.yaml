@@ -892,6 +892,37 @@ jobs:
           username: ${{ secrets.registry_username }}
           password: ${{ secrets.registry_password }}
 
+      # A tag can move between the moment a build starts and the moment the
+      # image is published, so a release build resolves the base image once
+      # and builds from that digest. BuildKit then records the same digest
+      # in the provenance. The tag stays in inputs.base_image, which only
+      # names the image.
+      - name: Pin the base image by digest
+        id: base-image
+        if: inputs.registry_domain != ''
+        shell: bash
+        env:
+          BASE_IMAGE: ${{ inputs.base_image }}
+        run: |
+          set -euo pipefail
+          # Drop a digest first, then a tag, but only from the last path
+          # component, so a registry port (localhost:5000/...) stays.
+          repo="${BASE_IMAGE%%@*}"
+          if [[ "${repo##*/}" == *:* ]]; then
+            repo="${repo%:*}"
+          fi
+          if [[ "$BASE_IMAGE" == *@sha256:* ]]; then
+            digest="sha256:${BASE_IMAGE##*@sha256:}"
+          else
+            digest="$(docker buildx imagetools inspect "$BASE_IMAGE" --format '{{.Manifest.Digest}}')"
+          fi
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::could not resolve $BASE_IMAGE to a sha256 digest (got '$digest')"
+            exit 1
+          fi
+          echo "ref=${repo}@${digest}" >> "$GITHUB_OUTPUT"
+          echo "Base image \`$BASE_IMAGE\` resolved to \`${repo}@${digest}\`" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Download OCI build context
         if: inputs.oci_context_artifact != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
@@ -957,7 +988,7 @@ jobs:
           build-contexts: ${{ inputs.oci_context_artifact != '' && format('{0}=oci-layout://{1}/oci-context/layout', inputs.oci_context_name, runner.temp) || '' }}
           labels: ${{ inputs.image_labels }}
           build-args: |
-            BASE_IMAGE=${{ inputs.base_image }}
+            BASE_IMAGE=${{ steps.base-image.outputs.ref }}
             MODEL=${{ inputs.model }}
             KUBERNETES_VERSION=${{ steps.setup.outputs.kubernetes_version }}
             KUBERNETES_DISTRO=${{ inputs.kubernetes_distro }}
@@ -1319,12 +1350,23 @@ jobs:
         env:
           AURORABOOT_ARTIFACT: ${{ inputs.auroraboot_artifact }}
           AURORABOOT_VERSION: ${{ inputs.auroraboot_version }}
+          REGISTRY_DOMAIN: ${{ inputs.registry_domain }}
           IMAGE_DIR: ${{ runner.temp }}/auroraboot-image
         run: |
           set -euo pipefail
           if [[ -n "$AURORABOOT_ARTIFACT" ]]; then
             docker load -i "$IMAGE_DIR/auroraboot-image.tar"
             echo "image=auroraboot:ci" >> "$GITHUB_OUTPUT"
+          elif [[ -n "$REGISTRY_DOMAIN" ]]; then
+            # A release build runs the AuroraBoot it resolved, by digest.
+            tagged="quay.io/kairos/auroraboot:$AURORABOOT_VERSION"
+            digest="$(docker buildx imagetools inspect "$tagged" --format '{{.Manifest.Digest}}')"
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::could not resolve $tagged to a sha256 digest (got '$digest')"
+              exit 1
+            fi
+            echo "image=quay.io/kairos/auroraboot@$digest" >> "$GITHUB_OUTPUT"
+            echo "AuroraBoot \`$tagged\` resolved to \`$digest\`" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "image=quay.io/kairos/auroraboot:$AURORABOOT_VERSION" >> "$GITHUB_OUTPUT"
           fi

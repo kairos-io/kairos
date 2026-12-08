@@ -52,6 +52,9 @@ published.
    get the same attestation, and the bundle for an ISO is attached to the
    release as `<name>.provenance.sigstore.json`. Check an ISO with
    `gh attestation verify <file>.iso --owner kairos-io --signer-workflow kairos-io/kairos/.github/workflows/reusable-factory.yaml`.
+   A build that pushes resolves the base image and the AuroraBoot image to
+   digests before it uses them. The job summary lists both digests, and the
+   provenance of the OS image names the base image by digest.
 
 The run ends successfully without a release when `master.yaml` did not
 succeed, when no run has finished, when no commit landed since the newest
