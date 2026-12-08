@@ -77,8 +77,8 @@ func useFakeWizardEnv(env wizard.Env) {
 	DeferCleanup(func() { wizardEnv = old })
 }
 
-// TestMain keeps the whole package offline, including the plain testing.T
-// tests that no ginkgo BeforeEach reaches: the fake env stands in for the
+// TestMain keeps the whole package offline, including anything that runs before
+// the first spec's BeforeEach: the fake env stands in for the
 // disk scan, the advanced-disabled branding switch, the extension catalog and
 // the provider bus.
 func TestMain(m *testing.M) {
