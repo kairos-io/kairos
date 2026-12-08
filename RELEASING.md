@@ -44,6 +44,10 @@ published.
    `upload-release` signs `checksums.txt` and attests the build provenance of
    every archive in it, in a job that cannot write to the release. A second job
    checks the archives against that `checksums.txt` and uploads them.
+   The factory (`reusable-factory.yaml`) attests the build provenance of each
+   OS image it pushes, in the job that builds it, after the push and on the
+   digest the registry holds. Check an image with
+   `gh attestation verify oci://<image>:<tag> --owner kairos-io --signer-workflow kairos-io/kairos/.github/workflows/reusable-factory.yaml`.
 
 The run ends successfully without a release when `master.yaml` did not
 succeed, when no run has finished, when no commit landed since the newest
