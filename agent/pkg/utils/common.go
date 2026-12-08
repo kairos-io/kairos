@@ -302,8 +302,11 @@ func cosignVerifyKeyed(fs sdkFs.KairosFS, runner sdkRunner.Runner, image, public
 		_ = fs.RemoveAll(tmpDir)
 		_ = os.Unsetenv("TUF_ROOT")
 	}()
-	_, err = runner.Run("cosign", "verify", "--key", publicKey, image)
-	return err
+	out, err := runner.Run("cosign", "verify", "--key", publicKey, image)
+	if err != nil {
+		return fmt.Errorf("cosign verify: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }
 
 // cosignVerifyKeyless verifies image against the Sigstore transparency log using the
