@@ -1,39 +1,57 @@
 package disks
 
-import "testing"
+import (
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+)
 
-func TestExcluded(t *testing.T) {
-	// Virtual devices are never installation targets. A frontend that offered
-	// one would let a person, or an agent, install onto a ramdisk.
-	for _, name := range []string{"loop0", "loop12", "ram0", "sr0", "zram0"} {
-		if !excluded(name) {
-			t.Errorf("%s is offered as an installation target", name)
-		}
-	}
+var _ = Describe("disks", func() {
+	Describe("excluded", func() {
+		// Virtual devices are never installation targets. A frontend that
+		// offered one would let a person, or an agent, install onto a ramdisk.
+		DescribeTable("virtual devices",
+			func(name string) {
+				Expect(excluded(name)).To(BeTrue(), "%s is offered as an installation target", name)
+			},
+			Entry("loop0", "loop0"),
+			Entry("loop12", "loop12"),
+			Entry("ram0", "ram0"),
+			Entry("sr0", "sr0"),
+			Entry("zram0", "zram0"),
+		)
 
-	for _, name := range []string{"sda", "nvme0n1", "vda", "mmcblk0"} {
-		if excluded(name) {
-			t.Errorf("%s is not offered as an installation target", name)
-		}
-	}
-}
+		DescribeTable("real disks",
+			func(name string) {
+				Expect(excluded(name)).To(BeFalse(), "%s is not offered as an installation target", name)
+			},
+			Entry("sda", "sda"),
+			Entry("nvme0n1", "nvme0n1"),
+			Entry("vda", "vda"),
+			Entry("mmcblk0", "mmcblk0"),
+		)
+	})
 
-// ghw says "unknown" rather than nothing when the kernel does not report a
-// model, which reads as a disk whose model is called "unknown".
-func TestModelDropsGHWsUnknown(t *testing.T) {
-	for _, in := range []string{"unknown", "Unknown", " unknown ", ""} {
-		if got := model(in); got != "" {
-			t.Errorf("model(%q) = %q, want empty", in, got)
-		}
-	}
+	Describe("model", func() {
+		// ghw says "unknown" rather than nothing when the kernel does not
+		// report a model, which reads as a disk whose model is called "unknown".
+		DescribeTable("drops ghw's placeholder",
+			func(in string) {
+				Expect(model(in)).To(BeEmpty())
+			},
+			Entry("lowercase", "unknown"),
+			Entry("capitalised", "Unknown"),
+			Entry("padded", " unknown "),
+			Entry("empty", ""),
+		)
 
-	if got := model(" Samsung SSD 990 PRO "); got != "Samsung SSD 990 PRO" {
-		t.Errorf("model = %q, want the trimmed model", got)
-	}
-}
+		It("returns the trimmed model", func() {
+			Expect(model(" Samsung SSD 990 PRO ")).To(Equal("Samsung SSD 990 PRO"))
+		})
+	})
 
-func TestHumanSize(t *testing.T) {
-	if got := HumanSize(20 << 30); got != "20.00 GiB" {
-		t.Errorf("HumanSize = %q, want 20.00 GiB", got)
-	}
-}
+	Describe("HumanSize", func() {
+		It("formats bytes as GiB", func() {
+			Expect(HumanSize(20 << 30)).To(Equal("20.00 GiB"))
+		})
+	})
+})
