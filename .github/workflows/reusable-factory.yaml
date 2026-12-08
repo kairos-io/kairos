@@ -403,6 +403,8 @@ jobs:
   build:
     permissions:
       id-token: write  # OIDC support
+      attestations: write  # build provenance attestation
+      artifact-metadata: write  # storage record for push-to-registry
       contents: write
       actions: read
       security-events: write
@@ -950,6 +952,7 @@ jobs:
           platforms: linux/${{ inputs.arch }}
           no-cache: ${{ inputs.no_cache }}
           sbom: ${{ inputs.sbom }}
+          provenance: mode=max
           outputs: type=oci,dest=${{ runner.temp }}/kairos-image.tar,name=${{ steps.setup.outputs.image_tag }}
           build-contexts: ${{ inputs.oci_context_artifact != '' && format('{0}=oci-layout://{1}/oci-context/layout', inputs.oci_context_name, runner.temp) || '' }}
           labels: ${{ inputs.image_labels }}
@@ -1615,6 +1618,17 @@ jobs:
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab  # v4.1.4
         with:
           cosign-release: "v3.1.6"
+
+      # Runs after the push, on the digest the registry now holds, so the
+      # attestation names the bytes users pull. push-to-registry stores it
+      # next to the image, where `gh attestation verify oci://...` finds it.
+      - name: Attest build provenance of the image
+        if: inputs.cosign && inputs.registry_domain != ''
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-name: ${{ steps.setup.outputs.image_repo }}
+          subject-digest: ${{ steps.image-ref.outputs.digest }}
+          push-to-registry: true
 
       - name: Sign image and artifact checksums with cosign
         if: inputs.cosign && inputs.registry_domain != ''
