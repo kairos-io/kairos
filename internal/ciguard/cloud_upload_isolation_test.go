@@ -74,4 +74,28 @@ var _ = Describe("Cloud image upload isolation", func() {
 		Expect(problems).To(BeEmpty(), "jobs that build an image hold cloud access:\n  %s",
 			strings.Join(problems, "\n  "))
 	})
+
+	// download-artifact extracts into the workspace by default and replaces
+	// files that exist, so an artifact from the build job could overwrite the
+	// upload script that runs with the cloud login.
+	It("downloads artifacts away from the checked-out scripts in jobs that log in", func() {
+		var problems []string
+		for name, j := range workflow.Jobs {
+			if !logsIn(j) {
+				continue
+			}
+			for _, s := range j.Steps {
+				if !strings.HasPrefix(s.Uses, "actions/download-artifact@") {
+					continue
+				}
+				path, _ := s.With["path"].(string)
+				if path == "" || path == "." || path == "./" {
+					problems = append(problems, name+": step "+s.Name+" extracts into the workspace root")
+				}
+			}
+		}
+		sort.Strings(problems)
+		Expect(problems).To(BeEmpty(), "artifacts overwrite checked-out files:\n  %s",
+			strings.Join(problems, "\n  "))
+	})
 })

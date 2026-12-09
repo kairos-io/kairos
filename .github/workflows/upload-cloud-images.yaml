@@ -185,13 +185,15 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           name: gcp-image
+          # A directory of its own, so the artifact cannot replace a checked-out script.
+          path: image-in
       - name: Push the GCP image
         env:
           GCP_PROJECT: palette-kairos
           GCS_BUCKET: kairos-cloud-images
           LATEST_TAG: ${{ needs.check-gcp.outputs.tag }}
         run: |
-          .github/public-cloud/upload-image-to-gcp.sh $(ls *.tar.gz) "$LATEST_TAG"
+          .github/public-cloud/upload-image-to-gcp.sh $(ls image-in/*.tar.gz) "$LATEST_TAG"
 
   # https://docs.github.com/en/actions/security-for-github-actions/security-hardening-your-deployments/configuring-openid-connect-in-amazon-web-services
   check-aws:
@@ -325,6 +327,8 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           name: aws-image
+          # A directory of its own, so the artifact cannot replace a checked-out script.
+          path: image-in
       - name: Push the AWS image
         env:
           AWS_S3_BUCKET: kairos-cloud-images
@@ -332,7 +336,7 @@ jobs:
           LATEST_TAG: ${{ needs.check-aws.outputs.tag }}
         run: |
           set -e
-          .github/public-cloud/upload-image-to-aws.sh $(ls *.raw) "$LATEST_TAG"
+          .github/public-cloud/upload-image-to-aws.sh $(ls image-in/*.raw) "$LATEST_TAG"
 
   check-azure:
     name: Check Azure
@@ -466,6 +470,8 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           name: azure-image
+          # A directory of its own, so the artifact cannot replace a checked-out script.
+          path: image-in
       - name: Azure CLI script
         uses: azure/cli@9eb25b8360668fb0ecbafa808d40e2197b2f5f52  # v3
         env:
@@ -480,4 +486,4 @@ jobs:
             # Install openssh-clients to be able to use ssh-keygen
             tdnf install -y openssh-clients
 
-            .github/public-cloud/upload-image-to-azure.sh $(ls *.vhd) "$LATEST_TAG"
+            .github/public-cloud/upload-image-to-azure.sh $(ls image-in/*.vhd) "$LATEST_TAG"
