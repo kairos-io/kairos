@@ -34,6 +34,7 @@ import (
 	ggcrv1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/layout"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
 	cnst "github.com/kairos-io/kairos/v4/agent/pkg/constants"
 	"github.com/kairos-io/kairos/v4/agent/pkg/partitioner"
@@ -539,11 +540,20 @@ func (e *Elemental) DumpSource(target string, imgSrc *sdkImages.ImageSource, exc
 				return nil, err
 			}
 			e.config.Logger.Infof("Running cosign verification for %s", ref)
+			// Build registry remote options from the extractor so that signature
+			// fetches authenticate the same way as the image pull itself.
+			var cosignRemoteOpts []remote.Option
+			if extractor, ok := e.config.ImageExtractor.(sdkImage.OCIImageExtractor); ok {
+				if parsed, parseErr := name.ParseReference(ref); parseErr == nil {
+					cosignRemoteOpts = extractor.RemoteOptions(parsed.Context().RegistryStr())
+				}
+			}
 			if err := utils.CosignVerify(
 				e.config.Fs, e.config.Runner, ref,
 				e.config.CosignPubKey,
 				e.config.CosignCertIdentity,
 				e.config.CosignCertOIDCIssuer,
+				cosignRemoteOpts...,
 			); err != nil {
 				e.config.Logger.Errorf("Cosign verification failed: %v", err)
 				return nil, err

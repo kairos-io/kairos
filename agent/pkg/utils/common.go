@@ -408,14 +408,18 @@ type signatureEntry struct {
 // on its own verifies official images without additional configuration.
 //
 // Supplying publicKey together with certIdentity or certOIDCIssuer is a configuration error.
-func CosignVerify(fs sdkFs.KairosFS, runner sdkRunner.Runner, image, publicKey, certIdentity, certOIDCIssuer string) error {
+//
+// remoteOpts are passed to every go-containerregistry call that fetches signature data.
+// When omitted the default container keychain is used. Use this to supply credentials for
+// private registries.
+func CosignVerify(fs sdkFs.KairosFS, runner sdkRunner.Runner, image, publicKey, certIdentity, certOIDCIssuer string, remoteOpts ...remote.Option) error {
 	if publicKey != "" && (certIdentity != "" || certOIDCIssuer != "") {
 		return fmt.Errorf("cosign-key and cosign-cert-identity/cosign-oidc-issuer are mutually exclusive; use one or the other")
 	}
 	if publicKey != "" {
 		return cosignVerifyKeyed(fs, runner, image, publicKey)
 	}
-	return cosignVerifyKeyless(image, certIdentity, certOIDCIssuer)
+	return cosignVerifyKeyless(image, certIdentity, certOIDCIssuer, remoteOpts)
 }
 
 // cosignVerifyKeyed shells out to the cosign binary for key-based verification.
@@ -440,7 +444,7 @@ func cosignVerifyKeyed(fs sdkFs.KairosFS, runner sdkRunner.Runner, image, public
 
 // cosignVerifyKeyless verifies image against the Sigstore transparency log using the
 // sigstore-go library. No cosign binary is required on the node.
-func cosignVerifyKeyless(image, certIdentity, certOIDCIssuer string) error {
+func cosignVerifyKeyless(image, certIdentity, certOIDCIssuer string, remoteOpts []remote.Option) error {
 	ref, err := name.ParseReference(image)
 	if err != nil {
 		return err
@@ -450,7 +454,7 @@ func cosignVerifyKeyless(image, certIdentity, certOIDCIssuer string) error {
 		return fmt.Errorf("expected a digest reference, got tag %q; ensure pinToDigest ran first", ref.String())
 	}
 
-	entries, err := fetchOCISignatureBundles(digestRef)
+	entries, err := fetchOCISignatureBundles(digestRef, remoteOpts)
 	if err != nil {
 		return fmt.Errorf("fetching signatures for %s: %w", image, err)
 	}
@@ -534,13 +538,13 @@ func cosignVerifyEntries(entries []signatureEntry, certIdentity, certOIDCIssuer,
 // the well-known sig tag (cosign 1.x/2.x) and OCI referrers (cosign 3.x). It returns
 // entries from whichever path(s) succeed; it only returns an error when both paths fail
 // and no entries were collected at all.
-func fetchOCISignatureBundles(digestRef name.Digest) ([]signatureEntry, error) {
+func fetchOCISignatureBundles(digestRef name.Digest, remoteOpts []remote.Option) ([]signatureEntry, error) {
 	var entries []signatureEntry
 
-	tagEntries, tagErr := fetchSigTagBundles(digestRef)
+	tagEntries, tagErr := fetchSigTagBundles(digestRef, remoteOpts)
 	entries = append(entries, tagEntries...)
 
-	refEntries, refErr := fetchReferrerBundles(digestRef)
+	refEntries, refErr := fetchReferrerBundles(digestRef, remoteOpts)
 	entries = append(entries, refEntries...)
 
 	if len(entries) == 0 {
@@ -552,14 +556,14 @@ func fetchOCISignatureBundles(digestRef name.Digest) ([]signatureEntry, error) {
 
 // fetchSigTagBundles fetches signature bundles from the sha256-<hex>.sig tag written
 // by cosign 1.x and 2.x.
-func fetchSigTagBundles(digestRef name.Digest) ([]signatureEntry, error) {
+func fetchSigTagBundles(digestRef name.Digest, remoteOpts []remote.Option) ([]signatureEntry, error) {
 	hexDigest := strings.TrimPrefix(digestRef.DigestStr(), "sha256:")
 	sigTagRef, err := name.ParseReference(fmt.Sprintf("%s:sha256-%s.sig", digestRef.Context().String(), hexDigest))
 	if err != nil {
 		return nil, err
 	}
 
-	sigImage, err := remote.Image(sigTagRef)
+	sigImage, err := remote.Image(sigTagRef, remoteOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("fetching signature image %s: %w", sigTagRef.String(), err)
 	}
@@ -569,8 +573,9 @@ func fetchSigTagBundles(digestRef name.Digest) ([]signatureEntry, error) {
 
 // fetchReferrerBundles fetches signature bundles from OCI referrers attached to
 // digestRef. This is the default attachment method used by cosign 3.x.
-func fetchReferrerBundles(digestRef name.Digest) ([]signatureEntry, error) {
-	idx, err := remote.Referrers(digestRef, remote.WithFilter("artifactType", cosignSigArtifactType))
+func fetchReferrerBundles(digestRef name.Digest, remoteOpts []remote.Option) ([]signatureEntry, error) {
+	opts := append([]remote.Option{remote.WithFilter("artifactType", cosignSigArtifactType)}, remoteOpts...)
+	idx, err := remote.Referrers(digestRef, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("fetching OCI referrers for %s: %w", digestRef.String(), err)
 	}
@@ -586,7 +591,7 @@ func fetchReferrerBundles(digestRef name.Digest) ([]signatureEntry, error) {
 			continue
 		}
 		ref := digestRef.Context().Digest(desc.Digest.String())
-		img, err := remote.Image(ref)
+		img, err := remote.Image(ref, remoteOpts...)
 		if err != nil {
 			continue
 		}
