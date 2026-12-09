@@ -90,7 +90,10 @@ When several approvals land within seconds, GitHub may cancel a waiting
 
 `upload-cloud-images.yaml` uploads the Latest release to the cloud providers.
 It runs every night and on demand, so the images appear up to a day after
-approval.
+approval. Each job builds the disk image with the AuroraBoot image of that
+release. It resolves the tag to a digest, checks that `_attest-image.yaml` of
+the same tag signed it, and runs the digest. A release whose AuroraBoot image
+is unsigned fails the job and is not uploaded.
 
 ## Known advisories
 

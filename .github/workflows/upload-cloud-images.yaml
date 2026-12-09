@@ -50,6 +50,10 @@ jobs:
       - name: Install deps
         run: |
           sudo apt update && sudo apt install -y qemu-utils gdisk
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab  # v4.1.4
+        with:
+          cosign-release: "v3.1.6"
       - name: Build and push GCP image
         env:
           GCP_PROJECT: palette-kairos
@@ -88,7 +92,9 @@ jobs:
           # Resolve the hadron container image this kairos release was built with
           # (version discovered from the published hadron tags, not hardcoded).
           containerImage=$(.github/public-cloud/resolve-hadron-container-image.sh "$latestTag")
-          aurora="quay.io/kairos/auroraboot:${latestTag}"
+          # Run the AuroraBoot image of this release by digest, after its signature
+          # was verified.
+          aurora=$(.github/public-cloud/resolve-auroraboot-image.sh "$latestTag")
           docker run -v /var/run/docker.sock:/var/run/docker.sock --net host \
             --privileged \
             -v $PWD:/aurora --rm "$aurora" \
@@ -144,6 +150,10 @@ jobs:
           aws-region: eu-central-1
           role-to-assume: arn:aws:iam::171987620676:role/github-actions
           role-session-name: AWSCIPush
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab  # v4.1.4
+        with:
+          cosign-release: "v3.1.6"
       - name: Build and push AWS image
         env:
           AWS_S3_BUCKET: kairos-cloud-images
@@ -180,7 +190,9 @@ jobs:
           # Resolve the hadron container image this kairos release was built with
           # (version discovered from the published hadron tags, not hardcoded).
           containerImage=$(.github/public-cloud/resolve-hadron-container-image.sh "$latestTag")
-          aurora="quay.io/kairos/auroraboot:${latestTag}"
+          # Run the AuroraBoot image of this release by digest, after its signature
+          # was verified.
+          aurora=$(.github/public-cloud/resolve-auroraboot-image.sh "$latestTag")
           docker run -v /var/run/docker.sock:/var/run/docker.sock --net host \
             --privileged \
             -v $PWD:/aurora --rm "$aurora" \
@@ -259,6 +271,11 @@ jobs:
             echo "Image for $latestTag is not pushed or 'force' was true. Will build."
           fi
 
+      - name: Install cosign
+        if: ${{ steps.checkPushed.outputs.shouldBuild == 'true' }}
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab  # v4.1.4
+        with:
+          cosign-release: "v3.1.6"
       - name: Build the image
         if: ${{ steps.checkPushed.outputs.shouldBuild == 'true' }}
         run: |
@@ -266,7 +283,9 @@ jobs:
             # Resolve the hadron container image this kairos release was built with
             # (version discovered from the published hadron tags, not hardcoded).
             containerImage=$(.github/public-cloud/resolve-hadron-container-image.sh "$latestTag")
-            aurora="quay.io/kairos/auroraboot:${latestTag}"
+            # Run the AuroraBoot image of this release by digest, after its signature
+            # was verified.
+            aurora=$(.github/public-cloud/resolve-auroraboot-image.sh "$latestTag")
             docker run -v /var/run/docker.sock:/var/run/docker.sock --net host \
               --privileged \
               -v $PWD:/aurora --rm "$aurora" \
