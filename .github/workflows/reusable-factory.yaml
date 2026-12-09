@@ -403,6 +403,8 @@ jobs:
   build:
     permissions:
       id-token: write  # OIDC support
+      attestations: write  # build provenance attestation
+      artifact-metadata: write  # storage record for push-to-registry
       contents: write
       actions: read
       security-events: write
@@ -890,6 +892,37 @@ jobs:
           username: ${{ secrets.registry_username }}
           password: ${{ secrets.registry_password }}
 
+      # A tag can move between the moment a build starts and the moment the
+      # image is published, so a release build resolves the base image once
+      # and builds from that digest. BuildKit then records the same digest
+      # in the provenance. The tag stays in inputs.base_image, which only
+      # names the image.
+      - name: Pin the base image by digest
+        id: base-image
+        if: inputs.registry_domain != ''
+        shell: bash
+        env:
+          BASE_IMAGE: ${{ inputs.base_image }}
+        run: |
+          set -euo pipefail
+          # Drop a digest first, then a tag, but only from the last path
+          # component, so a registry port (localhost:5000/...) stays.
+          repo="${BASE_IMAGE%%@*}"
+          if [[ "${repo##*/}" == *:* ]]; then
+            repo="${repo%:*}"
+          fi
+          if [[ "$BASE_IMAGE" == *@sha256:* ]]; then
+            digest="sha256:${BASE_IMAGE##*@sha256:}"
+          else
+            digest="$(docker buildx imagetools inspect "$BASE_IMAGE" --format '{{.Manifest.Digest}}')"
+          fi
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::could not resolve $BASE_IMAGE to a sha256 digest (got '$digest')"
+            exit 1
+          fi
+          echo "ref=${repo}@${digest}" >> "$GITHUB_OUTPUT"
+          echo "Base image \`$BASE_IMAGE\` resolved to \`${repo}@${digest}\`" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Download OCI build context
         if: inputs.oci_context_artifact != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
@@ -950,11 +983,12 @@ jobs:
           platforms: linux/${{ inputs.arch }}
           no-cache: ${{ inputs.no_cache }}
           sbom: ${{ inputs.sbom }}
+          provenance: mode=max
           outputs: type=oci,dest=${{ runner.temp }}/kairos-image.tar,name=${{ steps.setup.outputs.image_tag }}
           build-contexts: ${{ inputs.oci_context_artifact != '' && format('{0}=oci-layout://{1}/oci-context/layout', inputs.oci_context_name, runner.temp) || '' }}
           labels: ${{ inputs.image_labels }}
           build-args: |
-            BASE_IMAGE=${{ inputs.base_image }}
+            BASE_IMAGE=${{ steps.base-image.outputs.ref }}
             MODEL=${{ inputs.model }}
             KUBERNETES_VERSION=${{ steps.setup.outputs.kubernetes_version }}
             KUBERNETES_DISTRO=${{ inputs.kubernetes_distro }}
@@ -1316,12 +1350,23 @@ jobs:
         env:
           AURORABOOT_ARTIFACT: ${{ inputs.auroraboot_artifact }}
           AURORABOOT_VERSION: ${{ inputs.auroraboot_version }}
+          REGISTRY_DOMAIN: ${{ inputs.registry_domain }}
           IMAGE_DIR: ${{ runner.temp }}/auroraboot-image
         run: |
           set -euo pipefail
           if [[ -n "$AURORABOOT_ARTIFACT" ]]; then
             docker load -i "$IMAGE_DIR/auroraboot-image.tar"
             echo "image=auroraboot:ci" >> "$GITHUB_OUTPUT"
+          elif [[ -n "$REGISTRY_DOMAIN" ]]; then
+            # A release build runs the AuroraBoot it resolved, by digest.
+            tagged="quay.io/kairos/auroraboot:$AURORABOOT_VERSION"
+            digest="$(docker buildx imagetools inspect "$tagged" --format '{{.Manifest.Digest}}')"
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::could not resolve $tagged to a sha256 digest (got '$digest')"
+              exit 1
+            fi
+            echo "image=quay.io/kairos/auroraboot@$digest" >> "$GITHUB_OUTPUT"
+            echo "AuroraBoot \`$tagged\` resolved to \`$digest\`" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "image=quay.io/kairos/auroraboot:$AURORABOOT_VERSION" >> "$GITHUB_OUTPUT"
           fi
@@ -1550,6 +1595,7 @@ jobs:
           STEPS_SETUP_OUTPUTS_IMAGE_TAG: ${{ steps.setup.outputs.image_tag }}
 
       - name: Create OCI artifact from RAW image
+        id: raw-oci
         if: inputs.raw && inputs.registry_domain != ''
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
         with:
@@ -1616,12 +1662,24 @@ jobs:
         with:
           cosign-release: "v3.1.6"
 
+      # Runs after the push, on the digest the registry now holds, so the
+      # attestation names the bytes users pull. push-to-registry stores it
+      # next to the image, where `gh attestation verify oci://...` finds it.
+      - name: Attest build provenance of the image
+        if: inputs.cosign && inputs.registry_domain != ''
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-name: ${{ steps.setup.outputs.image_repo }}
+          subject-digest: ${{ steps.image-ref.outputs.digest }}
+          push-to-registry: true
+
       - name: Sign image and artifact checksums with cosign
         if: inputs.cosign && inputs.registry_domain != ''
         env:
           COSIGN_YES: true
-          STEPS_SETUP_OUTPUTS_IMAGE_TAG: ${{ steps.setup.outputs.image_tag }}
           STEPS_IMAGE_REF_OUTPUTS_REF: ${{ steps.image-ref.outputs.ref }}
+          IMAGE_REPO: ${{ steps.setup.outputs.image_repo }}
+          RAW_OCI_DIGEST: ${{ steps.raw-oci.outputs.digest }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1639,10 +1697,64 @@ jobs:
             fi
           done
 
-          if [[ -n "${RAW_ARTIFACT:-}" ]]; then
-            echo "🔏 Signing RAW OCI image tag in registry: ${STEPS_SETUP_OUTPUTS_IMAGE_TAG}-img"
-            cosign sign "${STEPS_SETUP_OUTPUTS_IMAGE_TAG}-img"
+          # By digest, so a tag moved after the push cannot get the signature.
+          if [[ -n "$RAW_OCI_DIGEST" ]]; then
+            echo "🔏 Signing RAW OCI image in registry: ${IMAGE_REPO}@${RAW_OCI_DIGEST}"
+            cosign sign "${IMAGE_REPO}@${RAW_OCI_DIGEST}"
           fi
+
+      - name: Attest build provenance of the RAW OCI image
+        if: inputs.cosign && inputs.registry_domain != '' && steps.raw-oci.outputs.digest != ''
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-name: ${{ steps.setup.outputs.image_repo }}
+          subject-digest: ${{ steps.raw-oci.outputs.digest }}
+          push-to-registry: true
+
+      # The subjects are the artifact files themselves, listed by the digests
+      # that "Compute checksums for generated artifacts" wrote and the step
+      # above signed, under their bare file names.
+      - name: List the artifacts to attest
+        id: artifact-subjects
+        if: inputs.cosign && inputs.registry_domain != ''
+        shell: bash
+        env:
+          SUBJECTS: ${{ runner.temp }}/artifact-subjects.txt
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          checksums=(artifacts/*.sha256)
+          if [[ ${#checksums[@]} -eq 0 ]]; then
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            echo "ℹ️ No artifact checksums; no artifact provenance"
+            exit 0
+          fi
+          cat "${checksums[@]}" | sed 's#  artifacts/#  #' > "$SUBJECTS"
+          cat "$SUBJECTS"
+          first="$(basename "${checksums[0]}" .sha256)"
+          echo "found=true" >> "$GITHUB_OUTPUT"
+          echo "checksums=$SUBJECTS" >> "$GITHUB_OUTPUT"
+          echo "bundle=artifacts/${first}.provenance.sigstore.json" >> "$GITHUB_OUTPUT"
+
+      # One attestation lists every artifact of this build. `gh attestation
+      # verify <file> --owner kairos-io` finds it by the file's digest.
+      - name: Attest build provenance of the artifacts
+        id: attest-artifacts
+        if: steps.artifact-subjects.outputs.found == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-checksums: ${{ steps.artifact-subjects.outputs.checksums }}
+
+      # The GitHub Release step uploads it next to the artifacts, for people
+      # who verify offline with `gh attestation verify --bundle`.
+      - name: Keep the artifact provenance bundle with the artifacts
+        if: steps.artifact-subjects.outputs.found == 'true'
+        shell: bash
+        env:
+          BUNDLE_PATH: ${{ steps.attest-artifacts.outputs.bundle-path }}
+          BUNDLE: ${{ steps.artifact-subjects.outputs.bundle }}
+        run: cp "$BUNDLE_PATH" "$BUNDLE"
+
       - name: GitHub Release
         if: inputs.release
         env:
@@ -1666,6 +1778,7 @@ jobs:
             artifacts/*.iso
             artifacts/*.iso.sha256
             artifacts/*.iso.sha256.sigstore.json
+            artifacts/*.provenance.sigstore.json
           )
           RAW_FILES=( artifacts/*.raw )
           shopt -u nullglob
@@ -1794,6 +1907,11 @@ jobs:
             if ls artifacts/*.iso artifacts/*.raw artifacts/*.vhd artifacts/*.tar 2>/dev/null | grep -q .; then
               echo "- ✅ Artifacts signed with cosign" >> $GITHUB_STEP_SUMMARY
             fi
+            # Only the outcome of the attest step says it happened: it is
+            # skipped without checksum files and can fail.
+            if [[ "${ATTEST_ARTIFACTS_OUTCOME}" == "success" ]]; then
+              echo "- ✅ Artifact build provenance attested" >> $GITHUB_STEP_SUMMARY
+            fi
           elif [[ "${{ inputs.cosign }}" == "true" && "${INPUTS_REGISTRY_DOMAIN}" == "" ]]; then
             echo "" >> $GITHUB_STEP_SUMMARY
             echo "**Security:**" >> $GITHUB_STEP_SUMMARY
@@ -1900,6 +2018,7 @@ jobs:
           STEPS_TRIVY_RESULTS_OUTPUTS_STATUS: ${{ steps.trivy-results.outputs.status }}
           STEPS_GRYPE_OUTPUTS_JSON: ${{ steps.grype.outputs.json }}
           INPUTS_SECURITY_SCAN_MODE: ${{ inputs.security_scan_mode }}
+          ATTEST_ARTIFACTS_OUTCOME: ${{ steps.attest-artifacts.outcome }}
 
       - name: Upload ISO artifacts
         if: inputs.iso
