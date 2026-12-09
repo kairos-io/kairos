@@ -401,10 +401,10 @@ permissions: {}
 
 jobs:
   build:
+    # No id-token: this job runs the build steps, so it must not hold the
+    # OIDC token Sigstore signs provenance with. The sign job below holds it
+    # and only handles digests and checksums.
     permissions:
-      id-token: write  # OIDC support
-      attestations: write  # build provenance attestation
-      artifact-metadata: write  # storage record for push-to-registry
       contents: write
       actions: read
       security-events: write
@@ -421,6 +421,12 @@ jobs:
       inputs.base_image, (inputs.kubernetes_distro != '' && 'standard' || 'core'), inputs.arch, inputs.model,
       (inputs.kubernetes_distro != '' && format('-{0}', inputs.kubernetes_distro) || ''), (inputs.trusted_boot && '-uki' || '')) }}"
     runs-on: ${{ inputs.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    outputs:
+      image_repo: ${{ steps.setup.outputs.image_repo }}
+      image_digest: ${{ steps.image-ref.outputs.digest }}
+      raw_oci_digest: ${{ steps.raw-oci.outputs.digest }}
+      artifact_name: ${{ steps.setup.outputs.artifact_name }}
+      has_checksums: ${{ steps.upload-checksums.outputs.uploaded }}
     steps:
       - name: Release space from worker
         if: inputs.cleanup
@@ -1656,104 +1662,33 @@ jobs:
           echo "📦 Building TAR artifact..."
           echo "⚠️  TAR generation not yet implemented"
 
-      - name: Install Cosign
-        if: inputs.cosign
-        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab  # v4.1.4
-        with:
-          cosign-release: "v3.1.6"
-
-      # Runs after the push, on the digest the registry now holds, so the
-      # attestation names the bytes users pull. push-to-registry stores it
-      # next to the image, where `gh attestation verify oci://...` finds it.
-      - name: Attest build provenance of the image
-        if: inputs.cosign && inputs.registry_domain != ''
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
-        with:
-          subject-name: ${{ steps.setup.outputs.image_repo }}
-          subject-digest: ${{ steps.image-ref.outputs.digest }}
-          push-to-registry: true
-
-      - name: Sign image and artifact checksums with cosign
-        if: inputs.cosign && inputs.registry_domain != ''
-        env:
-          COSIGN_YES: true
-          STEPS_IMAGE_REF_OUTPUTS_REF: ${{ steps.image-ref.outputs.ref }}
-          IMAGE_REPO: ${{ steps.setup.outputs.image_repo }}
-          RAW_OCI_DIGEST: ${{ steps.raw-oci.outputs.digest }}
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          echo "🔏 Signing image in registry: ${STEPS_IMAGE_REF_OUTPUTS_REF}"
-          cosign sign "${STEPS_IMAGE_REF_OUTPUTS_REF}"
-
-          echo "🔏 Signing artifact checksums"
-          # The bundle holds the signature and the certificate. .sigstore.json
-          # is the name Sigstore tools and OpenSSF Scorecard look for.
-          for checksum in artifacts/*.sha256; do
-            if [[ -f "$checksum" ]]; then
-              cosign sign-blob --yes --bundle="${checksum}.sigstore.json" "$checksum"
-              echo "✅ Signed checksum: $checksum"
-            fi
-          done
-
-          # By digest, so a tag moved after the push cannot get the signature.
-          if [[ -n "$RAW_OCI_DIGEST" ]]; then
-            echo "🔏 Signing RAW OCI image in registry: ${IMAGE_REPO}@${RAW_OCI_DIGEST}"
-            cosign sign "${IMAGE_REPO}@${RAW_OCI_DIGEST}"
-          fi
-
-      - name: Attest build provenance of the RAW OCI image
-        if: inputs.cosign && inputs.registry_domain != '' && steps.raw-oci.outputs.digest != ''
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
-        with:
-          subject-name: ${{ steps.setup.outputs.image_repo }}
-          subject-digest: ${{ steps.raw-oci.outputs.digest }}
-          push-to-registry: true
-
-      # The subjects are the artifact files themselves, listed by the digests
-      # that "Compute checksums for generated artifacts" wrote and the step
-      # above signed, under their bare file names.
-      - name: List the artifacts to attest
-        id: artifact-subjects
+      # The sign job signs and attests these by digest. The files stay here;
+      # only their checksums cross to the job that holds the OIDC token.
+      - name: Hand the artifact checksums to the sign job
+        id: upload-checksums
         if: inputs.cosign && inputs.registry_domain != ''
         shell: bash
-        env:
-          SUBJECTS: ${{ runner.temp }}/artifact-subjects.txt
         run: |
           set -euo pipefail
           shopt -s nullglob
           checksums=(artifacts/*.sha256)
           if [[ ${#checksums[@]} -eq 0 ]]; then
-            echo "found=false" >> "$GITHUB_OUTPUT"
+            echo "uploaded=false" >> "$GITHUB_OUTPUT"
             echo "ℹ️ No artifact checksums; no artifact provenance"
             exit 0
           fi
-          cat "${checksums[@]}" | sed 's#  artifacts/#  #' > "$SUBJECTS"
-          cat "$SUBJECTS"
-          first="$(basename "${checksums[0]}" .sha256)"
-          echo "found=true" >> "$GITHUB_OUTPUT"
-          echo "checksums=$SUBJECTS" >> "$GITHUB_OUTPUT"
-          echo "bundle=artifacts/${first}.provenance.sigstore.json" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/checksums"
+          cp "${checksums[@]}" "$RUNNER_TEMP/checksums/"
+          echo "uploaded=true" >> "$GITHUB_OUTPUT"
 
-      # One attestation lists every artifact of this build. `gh attestation
-      # verify <file> --owner kairos-io` finds it by the file's digest.
-      - name: Attest build provenance of the artifacts
-        id: attest-artifacts
-        if: steps.artifact-subjects.outputs.found == 'true'
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+      - name: Upload the artifact checksums
+        if: steps.upload-checksums.outputs.uploaded == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          subject-checksums: ${{ steps.artifact-subjects.outputs.checksums }}
-
-      # The GitHub Release step uploads it next to the artifacts, for people
-      # who verify offline with `gh attestation verify --bundle`.
-      - name: Keep the artifact provenance bundle with the artifacts
-        if: steps.artifact-subjects.outputs.found == 'true'
-        shell: bash
-        env:
-          BUNDLE_PATH: ${{ steps.attest-artifacts.outputs.bundle-path }}
-          BUNDLE: ${{ steps.artifact-subjects.outputs.bundle }}
-        run: cp "$BUNDLE_PATH" "$BUNDLE"
+          name: ${{ steps.setup.outputs.artifact_name }}.checksums
+          path: ${{ runner.temp }}/checksums/
+          if-no-files-found: error
+          retention-days: 1
 
       - name: GitHub Release
         if: inputs.release
@@ -1777,8 +1712,6 @@ jobs:
           RELEASE_FILES=(
             artifacts/*.iso
             artifacts/*.iso.sha256
-            artifacts/*.iso.sha256.sigstore.json
-            artifacts/*.provenance.sigstore.json
           )
           RAW_FILES=( artifacts/*.raw )
           shopt -u nullglob
@@ -1899,20 +1832,8 @@ jobs:
             echo "- No artifacts generated" >> $GITHUB_STEP_SUMMARY
           fi
 
-          if [[ "${{ inputs.cosign }}" == "true" && "${INPUTS_REGISTRY_DOMAIN}" != "" ]]; then
-            echo "" >> $GITHUB_STEP_SUMMARY
-            echo "**Security:**" >> $GITHUB_STEP_SUMMARY
-            echo "- ✅ Image signed with cosign" >> $GITHUB_STEP_SUMMARY
-            # Check if any artifacts exist for signing
-            if ls artifacts/*.iso artifacts/*.raw artifacts/*.vhd artifacts/*.tar 2>/dev/null | grep -q .; then
-              echo "- ✅ Artifacts signed with cosign" >> $GITHUB_STEP_SUMMARY
-            fi
-            # Only the outcome of the attest step says it happened: it is
-            # skipped without checksum files and can fail.
-            if [[ "${ATTEST_ARTIFACTS_OUTCOME}" == "success" ]]; then
-              echo "- ✅ Artifact build provenance attested" >> $GITHUB_STEP_SUMMARY
-            fi
-          elif [[ "${{ inputs.cosign }}" == "true" && "${INPUTS_REGISTRY_DOMAIN}" == "" ]]; then
+          # What was signed and attested is reported by the sign job.
+          if [[ "${{ inputs.cosign }}" == "true" && "${INPUTS_REGISTRY_DOMAIN}" == "" ]]; then
             echo "" >> $GITHUB_STEP_SUMMARY
             echo "**Security:**" >> $GITHUB_STEP_SUMMARY
             echo "- ⚠️  Cosign signing skipped (requires registry_domain)" >> $GITHUB_STEP_SUMMARY
@@ -2018,7 +1939,6 @@ jobs:
           STEPS_TRIVY_RESULTS_OUTPUTS_STATUS: ${{ steps.trivy-results.outputs.status }}
           STEPS_GRYPE_OUTPUTS_JSON: ${{ steps.grype.outputs.json }}
           INPUTS_SECURITY_SCAN_MODE: ${{ inputs.security_scan_mode }}
-          ATTEST_ARTIFACTS_OUTCOME: ${{ steps.attest-artifacts.outcome }}
 
       - name: Upload ISO artifacts
         if: inputs.iso
@@ -2051,3 +1971,170 @@ jobs:
             artifacts/*.raw
             artifacts/*.sha256
           if-no-files-found: error
+
+  # Signs and attests what the build job produced, by digest. This is the
+  # only job that holds an OIDC token. It checks out and runs no code from
+  # the repository, so build steps never reach the signing material
+  # (kairos-io/kairos#215, item 2.1).
+  #
+  # Verify with:
+  #   gh attestation verify oci://<image>@<digest> --owner kairos-io \
+  #     --signer-workflow kairos-io/kairos/.github/workflows/reusable-factory.yaml
+  sign:
+    needs: build
+    if: inputs.cosign && inputs.registry_domain != ''
+    name: "${{ needs.build.outputs.artifact_name }} (sign)"
+    permissions:
+      id-token: write  # keyless cosign signature and attestation
+      attestations: write  # build provenance attestation
+      artifact-metadata: write  # storage record for push-to-registry
+      packages: write  # push signature and attestation to the registry
+      contents: write  # add the signatures to the GitHub Release
+    runs-on: ubuntu-24.04
+    env:
+      IMAGE_REPO: ${{ needs.build.outputs.image_repo }}
+      IMAGE_DIGEST: ${{ needs.build.outputs.image_digest }}
+      RAW_OCI_DIGEST: ${{ needs.build.outputs.raw_oci_digest }}
+    steps:
+      - name: Check the build outputs
+        run: |
+          set -euo pipefail
+          if [[ ! "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::image digest must be sha256:<64 hex>, got '$IMAGE_DIGEST'"
+            exit 1
+          fi
+          if [[ -n "$RAW_OCI_DIGEST" && ! "$RAW_OCI_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::RAW OCI digest must be sha256:<64 hex>, got '$RAW_OCI_DIGEST'"
+            exit 1
+          fi
+
+      - name: Login to registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
+        with:
+          registry: ${{ inputs.registry_domain }}
+          username: ${{ secrets.registry_username }}
+          password: ${{ secrets.registry_password }}
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab  # v4.1.4
+        with:
+          cosign-release: "v3.1.6"
+
+      # By digest, so a tag moved after the push cannot get the signature.
+      # push-to-registry stores the attestation next to the image, where
+      # `gh attestation verify oci://...` finds it.
+      - name: Sign the image
+        env:
+          COSIGN_YES: true
+        run: cosign sign "${IMAGE_REPO}@${IMAGE_DIGEST}"
+
+      - name: Attest build provenance of the image
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-name: ${{ needs.build.outputs.image_repo }}
+          subject-digest: ${{ needs.build.outputs.image_digest }}
+          push-to-registry: true
+
+      - name: Sign the RAW OCI image
+        if: needs.build.outputs.raw_oci_digest != ''
+        env:
+          COSIGN_YES: true
+        run: cosign sign "${IMAGE_REPO}@${RAW_OCI_DIGEST}"
+
+      - name: Attest build provenance of the RAW OCI image
+        if: needs.build.outputs.raw_oci_digest != ''
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-name: ${{ needs.build.outputs.image_repo }}
+          subject-digest: ${{ needs.build.outputs.raw_oci_digest }}
+          push-to-registry: true
+
+      - name: Download the artifact checksums
+        if: needs.build.outputs.has_checksums == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: ${{ needs.build.outputs.artifact_name }}.checksums
+          path: checksums
+
+      # The bundle holds the signature and the certificate. .sigstore.json
+      # is the name Sigstore tools and OpenSSF Scorecard look for.
+      - name: Sign the artifact checksums
+        if: needs.build.outputs.has_checksums == 'true'
+        run: |
+          set -euo pipefail
+          for checksum in checksums/*.sha256; do
+            cosign sign-blob --yes --bundle="${checksum}.sigstore.json" "$checksum"
+            echo "✅ Signed checksum: $checksum"
+          done
+
+      # The subjects are the artifact files, listed by the digests the build
+      # job computed and the step above signed, under their bare file names.
+      - name: List the artifacts to attest
+        id: artifact-subjects
+        if: needs.build.outputs.has_checksums == 'true'
+        env:
+          SUBJECTS: ${{ runner.temp }}/artifact-subjects.txt
+        run: |
+          set -euo pipefail
+          cat checksums/*.sha256 | sed 's#  artifacts/#  #' > "$SUBJECTS"
+          cat "$SUBJECTS"
+          first="$(basename "$(ls checksums/*.sha256 | head -n1)" .sha256)"
+          echo "checksums=$SUBJECTS" >> "$GITHUB_OUTPUT"
+          echo "bundle=checksums/${first}.provenance.sigstore.json" >> "$GITHUB_OUTPUT"
+
+      # One attestation lists every artifact of this build. `gh attestation
+      # verify <file> --owner kairos-io` finds it by the file's digest.
+      - name: Attest build provenance of the artifacts
+        id: attest-artifacts
+        if: needs.build.outputs.has_checksums == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-checksums: ${{ steps.artifact-subjects.outputs.checksums }}
+
+      - name: Keep the artifact provenance bundle with the signatures
+        if: needs.build.outputs.has_checksums == 'true'
+        env:
+          BUNDLE_PATH: ${{ steps.attest-artifacts.outputs.bundle-path }}
+          BUNDLE: ${{ steps.artifact-subjects.outputs.bundle }}
+        run: cp "$BUNDLE_PATH" "$BUNDLE"
+
+      - name: Upload the signatures and provenance bundle
+        if: needs.build.outputs.has_checksums == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: ${{ needs.build.outputs.artifact_name }}.signatures
+          path: checksums/*.sigstore.json
+          if-no-files-found: error
+
+      # The build job has already created the release and uploaded the ISO
+      # and its checksum. The ISO's checksum signature and the provenance
+      # bundle go next to them.
+      - name: Add the signatures to the GitHub Release
+        if: inputs.release && needs.build.outputs.has_checksums == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(checksums/*.iso.sha256.sigstore.json checksums/*.provenance.sigstore.json)
+          if [[ ${#files[@]} -eq 0 ]]; then
+            echo "ℹ️ No ISO signatures to add to the release"
+            exit 0
+          fi
+          gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber
+
+      - name: Summarize what was signed
+        env:
+          ATTEST_ARTIFACTS_OUTCOME: ${{ steps.attest-artifacts.outcome }}
+        run: |
+          {
+            echo "## 🔏 Signing"
+            echo "- ✅ Image \`${IMAGE_REPO}@${IMAGE_DIGEST}\` signed and its build provenance attested"
+            if [[ -n "$RAW_OCI_DIGEST" ]]; then
+              echo "- ✅ RAW OCI image signed and its build provenance attested"
+            fi
+            if [[ "$ATTEST_ARTIFACTS_OUTCOME" == "success" ]]; then
+              echo "- ✅ Artifact checksums signed and artifact build provenance attested"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

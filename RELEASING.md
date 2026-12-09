@@ -45,8 +45,10 @@ published.
    every archive in it, in a job that cannot write to the release. A second job
    checks the archives against that `checksums.txt` and uploads them.
    The factory (`reusable-factory.yaml`) attests the build provenance of each
-   OS image it pushes, in the job that builds it, after the push and on the
-   digest the registry holds. Check an image with
+   OS image it pushes, after the push and on the digest the registry holds. A
+   `sign` job does it. It is the only job of the factory that holds an OIDC
+   token, and it runs no build step: the build job hands it the image digests
+   and the artifact checksums. Check an image with
    `gh attestation verify oci://<image>:<tag> --owner kairos-io --signer-workflow kairos-io/kairos/.github/workflows/reusable-factory.yaml`.
    The ISO and raw disk artifacts and the `-img` image that carries the raw disk
    get the same attestation, and the bundle for an ISO is attached to the
