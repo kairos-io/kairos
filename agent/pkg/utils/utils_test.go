@@ -41,6 +41,7 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/sigstore/sigstore-go/pkg/testing/ca"
 	"github.com/twpayne/go-vfs/v5"
 	"github.com/twpayne/go-vfs/v5/vfst"
 )
@@ -256,21 +257,93 @@ var _ = Describe("Utils", Label("utils"), func() {
 		})
 	})
 	Describe("CosignVerify", Label("cosign"), func() {
-		It("runs a keyless verification", func() {
-			_, err := utils.CosignVerify(fs, runner, "some/image:latest", "")
-			Expect(err).To(BeNil())
-			Expect(runner.CmdsMatch([][]string{{"cosign", "verify", "some/image:latest"}})).To(BeNil())
+		Describe("keyless path", func() {
+			It("rejects a tag reference (digest required)", func() {
+				err := utils.CosignVerify(fs, runner, "some/image:latest", "", "", "")
+				Expect(err).NotTo(BeNil())
+				Expect(err.Error()).To(ContainSubstring("digest"))
+			})
+
+			Describe("cosignVerifyEntries with VirtualSigstore", func() {
+				const testDigest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+				const testSAN = "https://github.com/kairos-io/kairos/.github/workflows/reusable-factory.yaml@refs/tags/v2.0.0"
+				const testIssuer = "https://token.actions.githubusercontent.com"
+				var vs *ca.VirtualSigstore
+				var testEntry utils.SignatureEntry
+
+				BeforeEach(func() {
+					var err error
+					vs, err = ca.NewVirtualSigstore()
+					Expect(err).NotTo(HaveOccurred())
+
+					payload := []byte(fmt.Sprintf(
+						`{"critical":{"type":"cosign container image signature","image":{"docker-manifest-digest":%q},"identity":{"docker-reference":"registry.example.com/img"}},"optional":null}`,
+						testDigest,
+					))
+					entity, err := vs.Sign(testSAN, testIssuer, payload)
+					Expect(err).NotTo(HaveOccurred())
+					testEntry = utils.NewSignatureEntry(entity, payload)
+				})
+
+				It("verifies a valid signature", func() {
+					err := utils.CosignVerifyEntriesForTest([]utils.SignatureEntry{testEntry}, "", "", testDigest, vs)
+					Expect(err).NotTo(HaveOccurred())
+				})
+
+				It("fails when no entries are present", func() {
+					err := utils.CosignVerifyEntriesForTest(nil, "", "", testDigest, vs)
+					Expect(err).To(HaveOccurred())
+				})
+
+				It("fails for a wrong cert identity", func() {
+					err := utils.CosignVerifyEntriesForTest([]utils.SignatureEntry{testEntry}, "wrong-identity", testIssuer, testDigest, vs)
+					Expect(err).To(HaveOccurred())
+				})
+
+				It("fails for a wrong OIDC issuer", func() {
+					err := utils.CosignVerifyEntriesForTest([]utils.SignatureEntry{testEntry}, testSAN, "https://wrong.issuer.example.com", testDigest, vs)
+					Expect(err).To(HaveOccurred())
+				})
+
+				It("fails when the payload digest does not match the image digest", func() {
+					wrongDigest := "sha256:" + strings.Repeat("b", 64)
+					err := utils.CosignVerifyEntriesForTest([]utils.SignatureEntry{testEntry}, "", "", wrongDigest, vs)
+					Expect(err).To(HaveOccurred())
+					Expect(err.Error()).To(ContainSubstring("digest"))
+				})
+
+				It("does not invoke the runner for keyless verification", func() {
+					runner.ClearCmds()
+					_ = utils.CosignVerifyEntriesForTest([]utils.SignatureEntry{testEntry}, "", "", testDigest, vs)
+					Expect(runner.CmdsMatch([][]string{})).To(BeNil())
+				})
+			})
 		})
-		It("runs a verification using a public key", func() {
-			_, err := utils.CosignVerify(fs, runner, "some/image:latest", "https://mykey.pub")
-			Expect(err).To(BeNil())
-			Expect(runner.CmdsMatch(
-				[][]string{{"cosign", "verify", "--key", "https://mykey.pub", "some/image:latest"}},
-			)).To(BeNil())
+
+		Describe("keyed path", func() {
+			It("passes the key flag to the cosign binary", func() {
+				err := utils.CosignVerify(fs, runner, "some/image:latest", "https://mykey.pub", "", "")
+				Expect(err).To(BeNil())
+				Expect(runner.CmdsMatch(
+					[][]string{{"cosign", "verify", "--key", "https://mykey.pub", "some/image:latest"}},
+				)).To(BeNil())
+			})
+			It("fails when the temp directory cannot be created", func() {
+				err := utils.CosignVerify(vfs.NewReadOnlyFS(fs), runner, "some/image:latest", "mykey.pub", "", "")
+				Expect(err).NotTo(BeNil())
+			})
 		})
-		It("Fails to to create temporary directories", func() {
-			_, err := utils.CosignVerify(vfs.NewReadOnlyFS(fs), runner, "some/image:latest", "")
-			Expect(err).NotTo(BeNil())
+
+		It("returns an error when publicKey and certIdentity are both set", func() {
+			err := utils.CosignVerify(fs, runner, "some/image:latest", "mykey.pub", "some-identity", "")
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("mutually exclusive"))
+		})
+
+		It("returns an error when publicKey and certOIDCIssuer are both set", func() {
+			err := utils.CosignVerify(fs, runner, "some/image:latest", "mykey.pub", "", "https://issuer.example.com")
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("mutually exclusive"))
 		})
 	})
 	Describe("Reboot and shutdown", Label("reboot", "shutdown"), func() {

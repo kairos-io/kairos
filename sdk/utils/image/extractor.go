@@ -3,9 +3,12 @@ package image
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
+	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/logs"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
 	registrytypes "github.com/moby/moby/api/types/registry"
 
 	imagetypes "github.com/kairos-io/kairos/v4/sdk/types/images"
@@ -110,6 +113,20 @@ func (e OCIImageExtractor) extract(imageRef, destination, platformRef string, ex
 		return err
 	}
 	return nil
+}
+
+// RemoteOptions returns go-containerregistry remote options for the given registry host.
+// When explicit credentials are configured and allowed for registry, they are used;
+// otherwise the default container keychain is used.
+func (e OCIImageExtractor) RemoteOptions(registry string) []remote.Option {
+	if e.Auth != nil {
+		unscoped := e.AuthRegistry == "" && len(e.ExtraAuthRegistries) == 0
+		hostMatch := registry == e.AuthRegistry || slices.Contains(e.ExtraAuthRegistries, registry)
+		if unscoped || hostMatch {
+			return []remote.Option{remote.WithAuth(staticAuth{e.Auth})}
+		}
+	}
+	return []remote.Option{remote.WithAuthFromKeychain(authn.DefaultKeychain)}
 }
 
 // ResolveDigest implements imagetypes.DigestResolver.

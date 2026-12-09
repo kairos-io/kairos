@@ -18,8 +18,13 @@ package utils
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"debug/pe"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -36,6 +41,10 @@ import (
 	"time"
 
 	"github.com/distribution/reference"
+	"github.com/go-openapi/runtime"
+	"github.com/google/go-containerregistry/pkg/name"
+	ggcrv1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/joho/godotenv"
 	cnst "github.com/kairos-io/kairos/v4/agent/pkg/constants"
 	v1 "github.com/kairos-io/kairos/v4/agent/pkg/implementations/spec"
@@ -47,6 +56,14 @@ import (
 	"github.com/kairos-io/kairos/v4/sdk/types/logger"
 	sdkPartitions "github.com/kairos-io/kairos/v4/sdk/types/partitions"
 	sdkRunner "github.com/kairos-io/kairos/v4/sdk/types/runner"
+	protobundle "github.com/sigstore/protobuf-specs/gen/pb-go/bundle/v1"
+	protocommon "github.com/sigstore/protobuf-specs/gen/pb-go/common/v1"
+	rekorv1 "github.com/sigstore/protobuf-specs/gen/pb-go/rekor/v1"
+	"github.com/sigstore/rekor/pkg/generated/models"
+	rekortypes "github.com/sigstore/rekor/pkg/types"
+	"github.com/sigstore/sigstore-go/pkg/bundle"
+	"github.com/sigstore/sigstore-go/pkg/root"
+	"github.com/sigstore/sigstore-go/pkg/verify"
 	"github.com/twpayne/go-vfs/v5"
 	"golang.org/x/sys/unix"
 )
@@ -242,37 +259,395 @@ func Shutdown(runner sdkRunner.Runner, delay time.Duration) error {
 	return err
 }
 
-// CosignVerify runs a cosign validation for the give image and given public key. If no
-// key is provided then it attempts a keyless validation (experimental feature).
-func CosignVerify(fs sdkFs.KairosFS, runner sdkRunner.Runner, image string, publicKey string) (string, error) {
-	// "verify" is a subcommand, not an implied default: cosign with a bare
-	// image argument exits with "unknown command". The key flag is "--key";
-	// "-key" is read as the shorthand cluster -k -e -y, which cosign rejects.
-	args := []string{"verify"}
+const (
+	// cosignBundleAnnotation is the OCI layer annotation key for a Sigstore bundle.
+	// cosign 1.x writes a legacy Rekor bundle here; cosign 2+ writes a protobuf bundle.
+	cosignBundleAnnotation = "dev.sigstore.cosign/bundle"
+	// cosignSigArtifactType is the OCI artifact type cosign 3.x uses when attaching
+	// signature bundles via the OCI referrers API (OCI 1.1 distribution spec).
+	cosignSigArtifactType = "application/vnd.dev.cosign.artifact.sig.v1+json"
+	// cosignSignatureAnnotation holds the base64-encoded raw signature bytes (cosign 1.x).
+	cosignSignatureAnnotation = "dev.cosignproject.cosign/signature"
+	// cosignCertAnnotation holds the PEM-encoded Fulcio leaf certificate (cosign 1.x).
+	cosignCertAnnotation = "dev.sigstore.cosign/certificate"
+)
 
-	if publicKey != "" {
-		args = append(args, "--key", publicKey)
-	} else {
-		os.Setenv("COSIGN_EXPERIMENTAL", "1")
-		defer os.Unsetenv("COSIGN_EXPERIMENTAL")
+// legacyRekorBundle is the JSON shape of dev.sigstore.cosign/bundle written by cosign 1.x.
+type legacyRekorBundle struct {
+	SignedEntryTimestamp []byte `json:"SignedEntryTimestamp"`
+	Payload              struct {
+		Body           string `json:"body"`
+		IntegratedTime int64  `json:"integratedTime"`
+		LogIndex       int64  `json:"logIndex"`
+		LogID          string `json:"logID"` //nolint:tagliatelle
+	} `json:"Payload"`
+}
+
+// parseLegacyOCIBundle constructs a bundle.Bundle from the per-layer annotations
+// written by cosign 1.x. It is called when the annotation cannot be parsed as a
+// protobuf Sigstore bundle.
+//
+// The legacy annotation contains a Rekor bundle with SignedEntryTimestamp + Payload.
+// The cert and raw signature are in separate annotations. Together they carry exactly
+// the data needed for a bundle v0.1 MessageSignature bundle with InclusionPromise.
+func parseLegacyOCIBundle(annotations map[string]string, payload []byte) (*bundle.Bundle, error) {
+	bundleJSON, ok := annotations[cosignBundleAnnotation]
+	if !ok {
+		return nil, fmt.Errorf("missing %s annotation", cosignBundleAnnotation)
 	}
-	args = append(args, image)
 
-	// Give each cosign its own tuf dir so it doesnt collide with others accessing the same files at the same time
+	var lb legacyRekorBundle
+	if err := json.Unmarshal([]byte(bundleJSON), &lb); err != nil {
+		return nil, fmt.Errorf("parsing legacy bundle annotation: %w", err)
+	}
+
+	// Body is base64-encoded JSON of the Rekor log entry.
+	bodyBytes, err := base64.StdEncoding.DecodeString(lb.Payload.Body)
+	if err != nil {
+		return nil, fmt.Errorf("decoding Rekor body: %w", err)
+	}
+
+	// Extract kind and version by unmarshalling the entry body.
+	pe, err := models.UnmarshalProposedEntry(bytes.NewReader(bodyBytes), runtime.JSONConsumer())
+	if err != nil {
+		return nil, fmt.Errorf("parsing Rekor entry body: %w", err)
+	}
+	rekorEntry, err := rekortypes.UnmarshalEntry(pe)
+	if err != nil {
+		return nil, fmt.Errorf("unmarshalling Rekor entry: %w", err)
+	}
+	kind := pe.Kind()
+	version := rekorEntry.APIVersion()
+
+	// logID is a hex string in the legacy format.
+	logIDBytes, err := hex.DecodeString(lb.Payload.LogID)
+	if err != nil {
+		return nil, fmt.Errorf("decoding logID: %w", err)
+	}
+
+	// Certificate PEM annotation.
+	certPEM, ok := annotations[cosignCertAnnotation]
+	if !ok {
+		return nil, fmt.Errorf("missing %s annotation", cosignCertAnnotation)
+	}
+	block, _ := pem.Decode([]byte(certPEM))
+	if block == nil {
+		return nil, fmt.Errorf("failed to decode PEM certificate")
+	}
+
+	// Raw signature annotation (base64).
+	sigB64, ok := annotations[cosignSignatureAnnotation]
+	if !ok {
+		return nil, fmt.Errorf("missing %s annotation", cosignSignatureAnnotation)
+	}
+	sigBytes, err := base64.StdEncoding.DecodeString(sigB64)
+	if err != nil {
+		return nil, fmt.Errorf("decoding signature: %w", err)
+	}
+
+	// MessageDigest is SHA-256 of the signed payload (the layer blob).
+	digest := sha256.Sum256(payload)
+
+	pb := &protobundle.Bundle{
+		MediaType: "application/vnd.dev.sigstore.bundle+json;version=0.1",
+		VerificationMaterial: &protobundle.VerificationMaterial{
+			Content: &protobundle.VerificationMaterial_Certificate{
+				Certificate: &protocommon.X509Certificate{RawBytes: block.Bytes},
+			},
+			TlogEntries: []*rekorv1.TransparencyLogEntry{
+				{
+					LogIndex:          lb.Payload.LogIndex,
+					LogId:             &protocommon.LogId{KeyId: logIDBytes},
+					IntegratedTime:    lb.Payload.IntegratedTime,
+					CanonicalizedBody: bodyBytes,
+					KindVersion:       &rekorv1.KindVersion{Kind: kind, Version: version},
+					InclusionPromise: &rekorv1.InclusionPromise{
+						SignedEntryTimestamp: lb.SignedEntryTimestamp,
+					},
+				},
+			},
+		},
+		Content: &protobundle.Bundle_MessageSignature{
+			MessageSignature: &protocommon.MessageSignature{
+				MessageDigest: &protocommon.HashOutput{
+					Algorithm: protocommon.HashAlgorithm_SHA2_256,
+					Digest:    digest[:],
+				},
+				Signature: sigBytes,
+			},
+		},
+	}
+
+	return bundle.NewBundle(pb)
+}
+
+// KairosSigningWorkflowSANRegexp matches the GitHub Actions workflow identity used to sign
+// official Kairos release images. It is anchored to tags only, not branch runs or PRs.
+// The workflow path matches reusable-factory.yaml in the kairos-io/kairos repository.
+const KairosSigningWorkflowSANRegexp = `^https://github\.com/kairos-io/kairos/\.github/workflows/reusable-factory\.yaml@refs/tags/.*$`
+
+// KairosSigningOIDCIssuer is the OIDC token issuer for GitHub Actions keyless signing.
+const KairosSigningOIDCIssuer = "https://token.actions.githubusercontent.com"
+
+// signatureEntry pairs a Sigstore signed entity with the raw cosign simple signing payload
+// bytes that the entity's signature covers. The payload is the OCI layer blob.
+type signatureEntry struct {
+	entity  verify.SignedEntity
+	payload []byte
+}
+
+// CosignVerify verifies that image carries a valid Sigstore signature.
+//
+// When publicKey is non-empty the keyed path is used: the cosign binary must be present on
+// the node and the signature is verified against the supplied PEM public key.
+//
+// When publicKey is empty the keyless path is used via the sigstore-go library (no binary
+// required). certIdentity is a regexp matched against the signing certificate SAN;
+// certOIDCIssuer is matched exactly against the OIDC issuer. When either is empty the Kairos
+// release signing identity and GitHub Actions issuer are used as defaults, so "cosign: true"
+// on its own verifies official images without additional configuration.
+//
+// Supplying publicKey together with certIdentity or certOIDCIssuer is a configuration error.
+//
+// remoteOpts are passed to every go-containerregistry call that fetches signature data.
+// When omitted the default container keychain is used. Use this to supply credentials for
+// private registries.
+func CosignVerify(fs sdkFs.KairosFS, runner sdkRunner.Runner, image, publicKey, certIdentity, certOIDCIssuer string, remoteOpts ...remote.Option) error {
+	if publicKey != "" && (certIdentity != "" || certOIDCIssuer != "") {
+		return fmt.Errorf("cosign-key and cosign-cert-identity/cosign-oidc-issuer are mutually exclusive; use one or the other")
+	}
+	if publicKey != "" {
+		return cosignVerifyKeyed(fs, runner, image, publicKey)
+	}
+	return cosignVerifyKeyless(image, certIdentity, certOIDCIssuer, remoteOpts)
+}
+
+// cosignVerifyKeyed shells out to the cosign binary for key-based verification.
+// TODO(#3210-D): replace with an in-process sigstore-go keyed verifier once the
+// key-bundle OCI format is mapped to sigstore-go's TrustedPublicKeyMaterial.
+func cosignVerifyKeyed(fs sdkFs.KairosFS, runner sdkRunner.Runner, image, publicKey string) error {
 	tmpDir, err := fsutils.TempDir(fs, "", "cosign-tuf-")
 	if err != nil {
-		return "", err
+		return err
 	}
 	_ = os.Setenv("TUF_ROOT", tmpDir)
-	defer func(fs sdkFs.KairosFS, path string) {
-		_ = fs.RemoveAll(path)
-	}(fs, tmpDir)
 	defer func() {
+		_ = fs.RemoveAll(tmpDir)
 		_ = os.Unsetenv("TUF_ROOT")
 	}()
+	out, err := runner.Run("cosign", "verify", "--key", publicKey, image)
+	if err != nil {
+		return fmt.Errorf("cosign verify: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
 
-	out, err := runner.Run("cosign", args...)
-	return string(out), err
+// cosignVerifyKeyless verifies image against the Sigstore transparency log using the
+// sigstore-go library. No cosign binary is required on the node.
+func cosignVerifyKeyless(image, certIdentity, certOIDCIssuer string, remoteOpts []remote.Option) error {
+	ref, err := name.ParseReference(image)
+	if err != nil {
+		return err
+	}
+	digestRef, ok := ref.(name.Digest)
+	if !ok {
+		return fmt.Errorf("expected a digest reference, got tag %q; ensure pinToDigest ran first", ref.String())
+	}
+
+	entries, err := fetchOCISignatureBundles(digestRef, remoteOpts)
+	if err != nil {
+		return fmt.Errorf("fetching signatures for %s: %w", image, err)
+	}
+
+	trustedRoot, err := root.FetchTrustedRoot()
+	if err != nil {
+		return fmt.Errorf("fetching Sigstore trusted root: %w", err)
+	}
+
+	return cosignVerifyEntries(entries, certIdentity, certOIDCIssuer, digestRef.DigestStr(), trustedRoot)
+}
+
+// cosignVerifyEntries is the pure verification logic, separated from OCI and TUF network calls
+// so it can be exercised in tests with a VirtualSigstore trusted root.
+func cosignVerifyEntries(entries []signatureEntry, certIdentity, certOIDCIssuer, imageDigest string, trusted root.TrustedMaterial) error {
+	if len(entries) == 0 {
+		return fmt.Errorf("no sigstore bundles found; image may not be signed or may use an unsupported bundle format")
+	}
+
+	// User-supplied regexp must be anchored to prevent substring matches.
+	// The built-in default is already anchored end-to-end.
+	identity := certIdentity
+	if identity == "" {
+		identity = KairosSigningWorkflowSANRegexp
+	} else {
+		identity = `^(?:` + identity + `)$`
+	}
+	issuer := certOIDCIssuer
+	if issuer == "" {
+		issuer = KairosSigningOIDCIssuer
+	}
+
+	verifier, err := verify.NewVerifier(trusted,
+		verify.WithTransparencyLog(1),
+		verify.WithObserverTimestamps(1),
+	)
+	if err != nil {
+		return err
+	}
+
+	certID, err := verify.NewShortCertificateIdentity(issuer, "", "", identity)
+	if err != nil {
+		return err
+	}
+
+	var lastErr error
+	for _, e := range entries {
+		policy := verify.NewPolicy(
+			verify.WithArtifact(bytes.NewReader(e.payload)),
+			verify.WithCertificateIdentity(certID),
+		)
+		if _, err := verifier.Verify(e.entity, policy); err != nil {
+			lastErr = err
+			continue
+		}
+		// Confirm the signed payload claims the same manifest digest as the image
+		// reference we are verifying. This prevents a bundle signed for image A
+		// from satisfying a verification request for image B.
+		var cp struct {
+			Critical struct {
+				Image struct {
+					DockerManifestDigest string `json:"docker-manifest-digest"`
+				} `json:"image"`
+			} `json:"critical"`
+		}
+		if err := json.Unmarshal(e.payload, &cp); err != nil {
+			lastErr = fmt.Errorf("parsing cosign payload: %w", err)
+			continue
+		}
+		if cp.Critical.Image.DockerManifestDigest != imageDigest {
+			lastErr = fmt.Errorf("payload manifest digest %q does not match image digest %q",
+				cp.Critical.Image.DockerManifestDigest, imageDigest)
+			continue
+		}
+		return nil
+	}
+	return fmt.Errorf("no valid signature found: %w", lastErr)
+}
+
+// fetchOCISignatureBundles collects cosign signature bundles for digestRef from both
+// the well-known sig tag (cosign 1.x/2.x) and OCI referrers (cosign 3.x). It returns
+// entries from whichever path(s) succeed; it only returns an error when both paths fail
+// and no entries were collected at all.
+func fetchOCISignatureBundles(digestRef name.Digest, remoteOpts []remote.Option) ([]signatureEntry, error) {
+	var entries []signatureEntry
+
+	tagEntries, tagErr := fetchSigTagBundles(digestRef, remoteOpts)
+	entries = append(entries, tagEntries...)
+
+	refEntries, refErr := fetchReferrerBundles(digestRef, remoteOpts)
+	entries = append(entries, refEntries...)
+
+	if len(entries) == 0 {
+		return nil, fmt.Errorf("no signature bundles found for %s (sig-tag: %v; referrers: %v)",
+			digestRef.String(), tagErr, refErr)
+	}
+	return entries, nil
+}
+
+// fetchSigTagBundles fetches signature bundles from the sha256-<hex>.sig tag written
+// by cosign 1.x and 2.x.
+func fetchSigTagBundles(digestRef name.Digest, remoteOpts []remote.Option) ([]signatureEntry, error) {
+	hexDigest := strings.TrimPrefix(digestRef.DigestStr(), "sha256:")
+	sigTagRef, err := name.ParseReference(fmt.Sprintf("%s:sha256-%s.sig", digestRef.Context().String(), hexDigest))
+	if err != nil {
+		return nil, err
+	}
+
+	sigImage, err := remote.Image(sigTagRef, remoteOpts...)
+	if err != nil {
+		return nil, fmt.Errorf("fetching signature image %s: %w", sigTagRef.String(), err)
+	}
+
+	return extractBundlesFromImage(sigImage)
+}
+
+// fetchReferrerBundles fetches signature bundles from OCI referrers attached to
+// digestRef. This is the default attachment method used by cosign 3.x.
+func fetchReferrerBundles(digestRef name.Digest, remoteOpts []remote.Option) ([]signatureEntry, error) {
+	opts := append([]remote.Option{remote.WithFilter("artifactType", cosignSigArtifactType)}, remoteOpts...)
+	idx, err := remote.Referrers(digestRef, opts...)
+	if err != nil {
+		return nil, fmt.Errorf("fetching OCI referrers for %s: %w", digestRef.String(), err)
+	}
+
+	im, err := idx.IndexManifest()
+	if err != nil {
+		return nil, err
+	}
+
+	var entries []signatureEntry
+	for _, desc := range im.Manifests {
+		if desc.ArtifactType != cosignSigArtifactType {
+			continue
+		}
+		ref := digestRef.Context().Digest(desc.Digest.String())
+		img, err := remote.Image(ref, remoteOpts...)
+		if err != nil {
+			continue
+		}
+		more, _ := extractBundlesFromImage(img)
+		entries = append(entries, more...)
+	}
+	return entries, nil
+}
+
+// extractBundlesFromImage reads every layer of img that carries a cosign bundle
+// annotation and returns a signatureEntry per layer. It handles both the protobuf
+// bundle format written by cosign 2+ and the legacy Rekor bundle format of cosign 1.x.
+func extractBundlesFromImage(img ggcrv1.Image) ([]signatureEntry, error) {
+	manifest, err := img.Manifest()
+	if err != nil {
+		return nil, err
+	}
+
+	layers, err := img.Layers()
+	if err != nil {
+		return nil, err
+	}
+
+	var entries []signatureEntry
+	for i, desc := range manifest.Layers {
+		if _, ok := desc.Annotations[cosignBundleAnnotation]; !ok {
+			continue
+		}
+
+		rc, err := layers[i].Uncompressed()
+		if err != nil {
+			continue
+		}
+		// Limit to 64 KiB — the cosign simple-signing payload is always a small JSON
+		// envelope. An unlimited read lets a malicious registry cause OOM before any
+		// cryptographic check runs.
+		payload, readErr := io.ReadAll(io.LimitReader(rc, 64*1024))
+		_ = rc.Close()
+		if readErr != nil {
+			continue
+		}
+
+		var b bundle.Bundle
+		if err := b.UnmarshalJSON([]byte(desc.Annotations[cosignBundleAnnotation])); err == nil {
+			entries = append(entries, signatureEntry{entity: &b, payload: payload})
+			continue
+		}
+
+		// Fall back to the legacy cosign 1.x bundle format.
+		lb, legacyErr := parseLegacyOCIBundle(desc.Annotations, payload)
+		if legacyErr != nil {
+			continue
+		}
+		entries = append(entries, signatureEntry{entity: lb, payload: payload})
+	}
+	return entries, nil
 }
 
 // CreateSquashFS creates a squash file at destination from a source, with options
