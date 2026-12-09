@@ -5,9 +5,15 @@ name: Upload cloud images
 # only after a maintainer approves it in release.yaml, so a release candidate
 # or an approved backport stays off Latest. Each job stops early when Latest
 # is already uploaded, so images appear up to a day after approval. On the
-# nightly schedule every job checks out the default branch, so the upload
-# scripts it runs are reviewed code; a manual run checks out the branch it was
-# started from.
+# nightly schedule every job checks out the default branch, so the scripts it
+# runs are reviewed code; a manual run checks out the branch it was started
+# from.
+#
+# Each cloud runs three jobs. The check job logs in to the cloud, reads the
+# Latest tag and decides whether that version is already uploaded. The build
+# job runs AuroraBoot, which is privileged and has the Docker socket, so it
+# holds no cloud login and no id-token. The upload job logs in again, downloads
+# the disk image the build job produced and uploads it, and runs no container.
 on:
   schedule:
     # Everyday at 2am
@@ -22,20 +28,17 @@ on:
 permissions: read-all
 
 jobs:
-  upload-gcp:
-    name: Upload to GCP
+  check-gcp:
+    name: Check GCP
     runs-on: ubuntu-latest
     permissions:
       # gh release view reads the Latest release.
       contents: read
       id-token: write
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      should_build: ${{ steps.check.outputs.should_build }}
     steps:
-      - name: "Checkout code"
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-      - run: |
-          git fetch --prune --unshallow
       # https://github.com/google-github-actions/auth?tab=readme-ov-file#authenticate-to-google-cloud-from-github-actions
       # https://github.com/google-github-actions/auth/blob/main/docs/EXAMPLES.md#service-account-key-json
       - id: "auth"
@@ -47,17 +50,9 @@ jobs:
           service_account: 'github-service-account@palette-kairos.iam.gserviceaccount.com'
       - name: 'Set up Cloud SDK'
         uses: 'google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db'  # v3
-      - name: Install deps
-        run: |
-          sudo apt update && sudo apt install -y qemu-utils gdisk
-      - name: Install cosign
-        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab  # v4.1.4
-        with:
-          cosign-release: "v3.1.6"
-      - name: Build and push GCP image
+      - name: Check if the Latest release is already pushed
+        id: check
         env:
-          GCP_PROJECT: palette-kairos
-          GCS_BUCKET: kairos-cloud-images
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: |
@@ -69,6 +64,7 @@ jobs:
             exit 1
           fi
           latestTagSanitized=$(echo "$latestTag" | tr '.' '-')
+          echo "tag=$latestTag" >> "$GITHUB_OUTPUT"
 
           echo "Fetching all pushed versions"
           mapfile -t kairosVersions < <(gcloud compute images list --project=palette-kairos --filter="labels.version:*" --format="value(labels.version)")
@@ -78,23 +74,52 @@ jobs:
           alreadyPushed=false
           for version in "${kairosVersions[@]}"; do
             if [[ $version == $latestTagSanitized ]]; then
-              stableVersions+=("$version")
               alreadyPushed=true
               break
             fi
           done
 
           if [[ "$alreadyPushed" = true && "${{ inputs.force }}" != "true" ]]; then
-            echo "Image for $latestTag is already pushed and 'force' wasn't true. Exiting."
-            exit 0
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo "Image for $latestTag is already pushed and 'force' wasn't true. Skipping."
+          else
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
           fi
+
+  build-gcp:
+    name: Build the GCP image
+    needs: check-gcp
+    if: ${{ needs.check-gcp.outputs.should_build == 'true' }}
+    runs-on: ubuntu-latest
+    # No cloud login and no id-token: the AuroraBoot container runs privileged.
+    permissions:
+      contents: read
+    steps:
+      - name: "Checkout code"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          git fetch --prune --unshallow
+      - name: Install deps
+        run: |
+          sudo apt update && sudo apt install -y qemu-utils gdisk
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab  # v4.1.4
+        with:
+          cosign-release: "v3.1.6"
+      - name: Build the GCP image
+        env:
+          LATEST_TAG: ${{ needs.check-gcp.outputs.tag }}
+        run: |
+          set -xe
 
           # Resolve the hadron container image this kairos release was built with
           # (version discovered from the published hadron tags, not hardcoded).
-          containerImage=$(.github/public-cloud/resolve-hadron-container-image.sh "$latestTag")
+          containerImage=$(.github/public-cloud/resolve-hadron-container-image.sh "$LATEST_TAG")
           # Run the AuroraBoot image of this release by digest, after its signature
           # was verified.
-          aurora=$(.github/public-cloud/resolve-auroraboot-image.sh "$latestTag")
+          aurora=$(.github/public-cloud/resolve-auroraboot-image.sh "$LATEST_TAG")
           docker run -v /var/run/docker.sock:/var/run/docker.sock --net host \
             --privileged \
             -v $PWD:/aurora --rm "$aurora" \
@@ -124,15 +149,161 @@ jobs:
           sgdisk -e disk.raw
           sgdisk -v disk.raw
           tar --format=oldgnu -czvf "${file%.*}.tar.gz" disk.raw
+      - name: Keep the GCP image for the upload job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: gcp-image
+          path: "*.tar.gz"
+          retention-days: 1
+          if-no-files-found: error
 
-          .github/public-cloud/upload-image-to-gcp.sh $(ls *.tar.gz) "$latestTag"
+  upload-gcp:
+    name: Upload to GCP
+    needs: [check-gcp, build-gcp]
+    if: ${{ needs.check-gcp.outputs.should_build == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: "Checkout code"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          git fetch --prune --unshallow
+      - id: "auth"
+        name: "Authenticate to GCP"
+        uses: 'google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093'  # v3
+        with:
+          create_credentials_file: true
+          workload_identity_provider: 'projects/908384205599/locations/global/workloadIdentityPools/github/providers/kairos'
+          service_account: 'github-service-account@palette-kairos.iam.gserviceaccount.com'
+      - name: 'Set up Cloud SDK'
+        uses: 'google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db'  # v3
+      - name: Download the GCP image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: gcp-image
+      - name: Push the GCP image
+        env:
+          GCP_PROJECT: palette-kairos
+          GCS_BUCKET: kairos-cloud-images
+          LATEST_TAG: ${{ needs.check-gcp.outputs.tag }}
+        run: |
+          .github/public-cloud/upload-image-to-gcp.sh $(ls *.tar.gz) "$LATEST_TAG"
 
   # https://docs.github.com/en/actions/security-for-github-actions/security-hardening-your-deployments/configuring-openid-connect-in-amazon-web-services
-  upload-aws:
-    name: Upload to AWS
+  check-aws:
+    name: Check AWS
     runs-on: ubuntu-latest
     permissions:
       # gh release view reads the Latest release.
+      contents: read
+      id-token: write
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      should_build: ${{ steps.check.outputs.should_build }}
+    steps:
+      # https://github.com/aws-actions/configure-aws-credentials?tab=readme-ov-file#assumerole-with-static-iam-credentials-in-repository-secrets
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e  # v6.3.2
+        with:
+          audience: sts.amazonaws.com
+          aws-region: eu-central-1
+          role-to-assume: arn:aws:iam::171987620676:role/github-actions
+          role-session-name: AWSCIPush
+      - name: Check if the Latest release is already pushed
+        id: check
+        env:
+          AWS_REGION: eu-central-1
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -e
+
+          latestTag="$(gh release view -R "$REPO" --json tagName --jq .tagName)"
+          if [[ ! "$latestTag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "Not a release tag: $latestTag"
+            exit 1
+          fi
+          echo "tag=$latestTag" >> "$GITHUB_OUTPUT"
+
+          echo "Fetching all pushed versions"
+          mapfile -t kairosVersions < <(aws --region "$AWS_REGION" ec2 describe-images --owners self --query 'Images[].Tags[?Key==`KairosVersion`].Value' --output text)
+
+          echo "Checking if '$latestTag' is already pushed"
+          echo "Looking among versions: ${kairosVersions[@]}"
+          alreadyPushed=false
+          for version in "${kairosVersions[@]}"; do
+            if [[ $version == $latestTag ]]; then
+              alreadyPushed=true
+              break
+            fi
+          done
+
+          if [[ "$alreadyPushed" = true && "${{ inputs.force }}" != "true" ]]; then
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo "Image for $latestTag is already pushed and 'force' wasn't true. Skipping."
+          else
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-aws:
+    name: Build the AWS image
+    needs: check-aws
+    if: ${{ needs.check-aws.outputs.should_build == 'true' }}
+    runs-on: ubuntu-latest
+    # No cloud login and no id-token: the AuroraBoot container runs privileged.
+    permissions:
+      contents: read
+    steps:
+      - name: "Checkout code"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          git fetch --prune --unshallow
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab  # v4.1.4
+        with:
+          cosign-release: "v3.1.6"
+      - name: Build the AWS image
+        env:
+          LATEST_TAG: ${{ needs.check-aws.outputs.tag }}
+        run: |
+          set -xe
+
+          # Resolve the hadron container image this kairos release was built with
+          # (version discovered from the published hadron tags, not hardcoded).
+          containerImage=$(.github/public-cloud/resolve-hadron-container-image.sh "$LATEST_TAG")
+          # Run the AuroraBoot image of this release by digest, after its signature
+          # was verified.
+          aurora=$(.github/public-cloud/resolve-auroraboot-image.sh "$LATEST_TAG")
+          docker run -v /var/run/docker.sock:/var/run/docker.sock --net host \
+            --privileged \
+            -v $PWD:/aurora --rm "$aurora" \
+            --debug \
+            --set "disable_http_server=true" \
+            --set "container_image=docker:${containerImage}" \
+            --set "disable_netboot=true" \
+            --set "disk.raw=true" \
+            --set "disk.state_size=6000" \
+            --set "state_dir=/aurora"
+      - name: Keep the AWS image for the upload job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: aws-image
+          path: "*.raw"
+          retention-days: 1
+          if-no-files-found: error
+
+  upload-aws:
+    name: Upload to AWS
+    needs: [check-aws, build-aws]
+    if: ${{ needs.check-aws.outputs.should_build == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
       contents: read
       id-token: write
     steps:
@@ -150,49 +321,106 @@ jobs:
           aws-region: eu-central-1
           role-to-assume: arn:aws:iam::171987620676:role/github-actions
           role-session-name: AWSCIPush
-      - name: Install cosign
-        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab  # v4.1.4
+      - name: Download the AWS image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
-          cosign-release: "v3.1.6"
-      - name: Build and push AWS image
+          name: aws-image
+      - name: Push the AWS image
         env:
           AWS_S3_BUCKET: kairos-cloud-images
           AWS_REGION: eu-central-1
+          LATEST_TAG: ${{ needs.check-aws.outputs.tag }}
+        run: |
+          set -e
+          .github/public-cloud/upload-image-to-aws.sh $(ls *.raw) "$LATEST_TAG"
+
+  check-azure:
+    name: Check Azure
+    runs-on: ubuntu-latest
+    permissions:
+      # gh release view reads the Latest release.
+      contents: read
+      id-token: write
+    # https://learn.microsoft.com/en-us/entra/workload-id/workload-identity-federation-create-trust?pivots=identity-wif-apps-methods-azp#github-actions
+    environment: azure-push
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      should_build: ${{ steps.check.outputs.should_build }}
+    steps:
+      # https://github.com/Azure/login?tab=readme-ov-file#azure-login-action
+      - name: Azure login
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906  # v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Check if the Latest release is already pushed
+        id: check
+        env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: |
-          set -e
-
           latestTag="$(gh release view -R "$REPO" --json tagName --jq .tagName)"
-          if [[ ! "$latestTag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+          # Azure only allows "stable" version strings. E.g. "v1.2.3" (not "v1.2.3-beta1")
+          if [[ ! "$latestTag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Not a release tag: $latestTag"
             exit 1
           fi
+          echo "tag=$latestTag" >> "$GITHUB_OUTPUT"
 
           echo "Fetching all pushed versions"
-          mapfile -t kairosVersions < <(aws --region "$AWS_REGION" ec2 describe-images --owners self --query 'Images[].Tags[?Key==`KairosVersion`].Value' --output text)
+          mapfile -t kairosVersions < <(az sig image-version list --resource-group kairos-cloud-images --gallery-image-name kairos --gallery-name kairos.io --query '[].name' --output tsv)
 
           echo "Checking if '$latestTag' is already pushed"
           echo "Looking among versions: ${kairosVersions[@]}"
+          alreadyPushed=false
           for version in "${kairosVersions[@]}"; do
-            if [[ $version == $latestTag ]]; then
-              stableVersions+=("$version")
+            if [[ $version == "${latestTag#v}" ]]; then
               alreadyPushed=true
               break
             fi
           done
 
           if [[ "$alreadyPushed" = true && "${{ inputs.force }}" != "true" ]]; then
-            echo "Image for $latestTag is already pushed and 'force' wasn't true. Exiting."
-            exit 0
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo "Image for $latestTag is already pushed and 'force' wasn't true. Skipping build."
+          else
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "Image for $latestTag is not pushed or 'force' was true. Will build."
           fi
+
+  build-azure:
+    name: Build the Azure image
+    needs: check-azure
+    if: ${{ needs.check-azure.outputs.should_build == 'true' }}
+    runs-on: ubuntu-latest
+    # No cloud login and no id-token: the AuroraBoot container runs privileged.
+    permissions:
+      contents: read
+    steps:
+      - name: "Checkout code"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          git fetch --prune --unshallow
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab  # v4.1.4
+        with:
+          cosign-release: "v3.1.6"
+      - name: Build the Azure image
+        env:
+          LATEST_TAG: ${{ needs.check-azure.outputs.tag }}
+        run: |
+          set -xe
 
           # Resolve the hadron container image this kairos release was built with
           # (version discovered from the published hadron tags, not hardcoded).
-          containerImage=$(.github/public-cloud/resolve-hadron-container-image.sh "$latestTag")
+          containerImage=$(.github/public-cloud/resolve-hadron-container-image.sh "$LATEST_TAG")
           # Run the AuroraBoot image of this release by digest, after its signature
           # was verified.
-          aurora=$(.github/public-cloud/resolve-auroraboot-image.sh "$latestTag")
+          aurora=$(.github/public-cloud/resolve-auroraboot-image.sh "$LATEST_TAG")
           docker run -v /var/run/docker.sock:/var/run/docker.sock --net host \
             --privileged \
             -v $PWD:/aurora --rm "$aurora" \
@@ -200,23 +428,26 @@ jobs:
             --set "disable_http_server=true" \
             --set "container_image=docker:${containerImage}" \
             --set "disable_netboot=true" \
-            --set "disk.raw=true" \
+            --set "disk.vhd=true" \
             --set "disk.state_size=6000" \
             --set "state_dir=/aurora"
-
-          .github/public-cloud/upload-image-to-aws.sh $(ls *.raw) "$latestTag"
+      - name: Keep the Azure image for the upload job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: azure-image
+          path: "*.vhd"
+          retention-days: 1
+          if-no-files-found: error
 
   upload-azure:
+    name: Upload to Azure
+    needs: [check-azure, build-azure]
+    if: ${{ needs.check-azure.outputs.should_build == 'true' }}
+    runs-on: ubuntu-latest
     permissions:
-      # gh release view reads the Latest release.
       contents: read
       id-token: write
-    name: Upload to Azure
-    runs-on: ubuntu-latest
-    # https://learn.microsoft.com/en-us/entra/workload-id/workload-identity-federation-create-trust?pivots=identity-wif-apps-methods-azp#github-actions
     environment: azure-push
-    outputs:
-      shouldBuild: ${{ steps.checkPushed.outputs.shouldBuild }}
     steps:
       - name: "Checkout code"
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -231,85 +462,22 @@ jobs:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-
-      - name: Find latest stable version
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-        run: |
-          latestTag="$(gh release view -R "$REPO" --json tagName --jq .tagName)"
-          # Azure only allows "stable" version strings. E.g. "v1.2.3" (not "v1.2.3-beta1")
-          if [[ ! "$latestTag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Not a release tag: $latestTag"
-            exit 1
-          fi
-          echo "$latestTag" > LATEST_TAG
-
-      - name: Check if already pushed
-        id: checkPushed
-        run: |
-          latestTag=$(cat LATEST_TAG)
-
-          echo "Fetching all pushed versions"
-          mapfile -t kairosVersions < <(az sig image-version list --resource-group kairos-cloud-images --gallery-image-name kairos --gallery-name kairos.io --query '[].name' --output tsv)
-
-          echo "Checking if '$latestTag' is already pushed"
-          echo "Looking among versions: ${kairosVersions[@]}"
-          for version in "${kairosVersions[@]}"; do
-            if [[ $version == "${latestTag#v}" ]]; then
-              stableVersions+=("$version")
-              alreadyPushed=true
-              break
-            fi
-          done
-
-          if [[ "$alreadyPushed" = true && "${{ inputs.force }}" != "true" ]]; then
-            echo "shouldBuild=false" >> $GITHUB_OUTPUT
-            echo "Image for $latestTag is already pushed and 'force' wasn't true. Skipping build."
-          else
-            echo "shouldBuild=true" >> $GITHUB_OUTPUT
-            echo "Image for $latestTag is not pushed or 'force' was true. Will build."
-          fi
-
-      - name: Install cosign
-        if: ${{ steps.checkPushed.outputs.shouldBuild == 'true' }}
-        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab  # v4.1.4
+      - name: Download the Azure image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
-          cosign-release: "v3.1.6"
-      - name: Build the image
-        if: ${{ steps.checkPushed.outputs.shouldBuild == 'true' }}
-        run: |
-            latestTag=$(cat LATEST_TAG)
-            # Resolve the hadron container image this kairos release was built with
-            # (version discovered from the published hadron tags, not hardcoded).
-            containerImage=$(.github/public-cloud/resolve-hadron-container-image.sh "$latestTag")
-            # Run the AuroraBoot image of this release by digest, after its signature
-            # was verified.
-            aurora=$(.github/public-cloud/resolve-auroraboot-image.sh "$latestTag")
-            docker run -v /var/run/docker.sock:/var/run/docker.sock --net host \
-              --privileged \
-              -v $PWD:/aurora --rm "$aurora" \
-              --debug \
-              --set "disable_http_server=true" \
-              --set "container_image=docker:${containerImage}" \
-              --set "disable_netboot=true" \
-              --set "disk.vhd=true" \
-              --set "disk.state_size=6000" \
-              --set "state_dir=/aurora"
-
+          name: azure-image
       - name: Azure CLI script
         uses: azure/cli@9eb25b8360668fb0ecbafa808d40e2197b2f5f52  # v3
-        if: ${{ steps.checkPushed.outputs.shouldBuild == 'true' }}
         env:
           GCP_PROJECT: palette-kairos
           AZURE_RESOURCE_GROUP: "kairos-cloud-images"
           AZURE_STORAGE_ACCOUNT: "kairoscloudimages"
           AZURE_CONTAINER_NAME: "kairos-cloud-images"
+          LATEST_TAG: ${{ needs.check-azure.outputs.tag }}
         with:
           azcliversion: latest
           inlineScript: |
             # Install openssh-clients to be able to use ssh-keygen
             tdnf install -y openssh-clients
 
-            latestTag=$(cat LATEST_TAG)
-            .github/public-cloud/upload-image-to-azure.sh $(ls *.vhd) "$latestTag"
+            .github/public-cloud/upload-image-to-azure.sh $(ls *.vhd) "$LATEST_TAG"
