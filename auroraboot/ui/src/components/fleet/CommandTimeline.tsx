@@ -124,7 +124,7 @@ export function CommandTimeline({ commands, onDelete }: CommandTimelineProps) {
           {filter === "running" ? "No command is running." : "No command failed."}
         </p>
       ) : (
-        <ol aria-label="Commands" className="grid gap-0">
+        <ol aria-label="Commands" className="grid min-w-0 gap-0">
           {shown.map((cmd, i) => {
             const tone = phaseTone(cmd.phase);
             const Icon = toneIcon[tone];
@@ -135,7 +135,7 @@ export function CommandTimeline({ commands, onDelete }: CommandTimelineProps) {
             const canOpen = !live && !pending && !!cmd.result;
             const errLine = failed ? lastLine(cmd.result || "") : "";
             return (
-              <li key={cmd.id} className="relative flex gap-3 pb-4 last:pb-0">
+              <li key={cmd.id} className="relative flex min-w-0 gap-3 pb-4 last:pb-0">
                 {i < shown.length - 1 && (
                   <span aria-hidden="true" className="absolute left-3 top-7 bottom-0 w-px bg-border" />
                 )}
@@ -177,7 +177,7 @@ export function CommandTimeline({ commands, onDelete }: CommandTimelineProps) {
                   </div>
                   {live && <Output text={cmd.result} />}
                   {failed && errLine && !opened.has(cmd.id) && (
-                    <div className="mt-2 rounded-md border border-danger/25 bg-danger/10 px-3 py-2 font-mono text-xs text-danger-foreground">
+                    <div className="mt-2 break-words rounded-md border border-danger/25 bg-danger/10 px-3 py-2 font-mono text-xs text-danger-foreground">
                       {errLine}
                     </div>
                   )}
