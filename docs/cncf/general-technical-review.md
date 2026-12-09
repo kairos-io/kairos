@@ -553,11 +553,15 @@ evidence exists.
     - **Optional SELinux** on RHEL and SUSE based images
       ([SELinux](https://github.com/kairos-io/kairos-docs/blob/b96e4d8d94cc43738e5d3bea35893fbea3ef8e60/docs/security/selinux.md#L1-L14)).
 
-    **MAINTAINER INPUT NEEDED:** the Raspberry Pi and Jetson install pages say
-    the login is `kairos`/`kairos`
-    ([example](https://github.com/kairos-io/kairos-docs/blob/b96e4d8d94cc43738e5d3bea35893fbea3ef8e60/docs/installation/edge-devices/raspberry.md#L68-L68)),
-    but the CIS page says the password is locked. Fix the pages that are
-    wrong before we submit.
+    The `kairos`/`kairos` login on the Raspberry Pi and Jetson install pages
+    ([example](https://github.com/kairos-io/kairos-docs/blob/b96e4d8d94cc43738e5d3bea35893fbea3ef8e60/docs/installation/edge-devices/raspberry.md#L68-L68))
+    and the locked password on the CIS page can both be right. `kairos-init`
+    sets the `kairos` password to `kairos` in live mode and in UKI installer
+    mode, and locks it (`!`) on the installed system
+    ([10_accounting.yaml](https://github.com/kairos-io/kairos-init/blob/main/pkg/bundled/cloudconfigs/10_accounting.yaml#L14-L25)).
+
+    **MAINTAINER INPUT NEEDED:** confirm that the edge-device pages say the
+    `kairos`/`kairos` login is for the live ISO and the installer only.
 
   * **How do you recommend users alter security defaults in order to "loosen" the security of the project?**
 
@@ -597,8 +601,9 @@ evidence exists.
     - Renovate keeps dependencies and action digests current, and updatecli
       covers what Renovate cannot
       ([renovate.json](https://github.com/kairos-io/kairos/blob/2a2639da0fa0ca0fef3c5e32026b732fb8c98f5b/renovate.json#L1-L80)).
-    - Every change goes through a pull request with one approving review, and
-      CODEOWNERS routes every review to the maintainers
+    - Every change goes through a pull request, because the default branch is
+      protected against direct commits, and CODEOWNERS routes every review to
+      the maintainers
       ([branch protection](https://github.com/kairos-io/kairos/blob/2a2639da0fa0ca0fef3c5e32026b732fb8c98f5b/docs/security/osps-baseline-level1.md#L17-L17),
       [CODEOWNERS](https://github.com/kairos-io/kairos/blob/2a2639da0fa0ca0fef3c5e32026b732fb8c98f5b/.github/CODEOWNERS#L1-L2)).
       Every commit carries a DCO sign-off
@@ -625,7 +630,7 @@ evidence exists.
     - Features with more risk are opt-in and marked experimental, such as p2p
       image sources
       ([configuration](https://github.com/kairos-io/kairos-docs/blob/b96e4d8d94cc43738e5d3bea35893fbea3ef8e60/docs/reference/configuration.md#L293-L294)).
-    - Accepted risks in scanner ignore files and version caps in Renovate each
+    - Most accepted risks in scanner ignore files and version caps in Renovate
       carry a written reason
       ([.grype.yaml](https://github.com/kairos-io/kairos/blob/2a2639da0fa0ca0fef3c5e32026b732fb8c98f5b/.grype.yaml#L1-L24)).
     - The project removed or archived components it no longer maintains, for
@@ -767,7 +772,9 @@ Kairos is an operating system, not an in-cluster add-on. In this section,
   images (active and passive) and a recovery image, reboots on kernel panic
   (`panic=5`, `systemd.crash_reboot=yes`)
   ([boot assessment](https://github.com/kairos-io/kairos-docs/blob/b96e4d8d94cc43738e5d3bea35893fbea3ef8e60/docs/upgrade/boot_assessment.md#L22-L36)),
-  and disables password login unless the cloud-config adds users and keys
+  and, on the installed system, locks the default user's password (the sshd
+  drop-in leaves `PasswordAuthentication` unset on purpose, so the locked
+  password is what blocks password login) unless the cloud-config adds users and keys
   ([manual install](https://github.com/kairos-io/kairos-docs/blob/b96e4d8d94cc43738e5d3bea35893fbea3ef8e60/docs/installation/manual.md#L10-L14)).
 
   In the cluster, the operator adds three CRDs: `osartifacts.build.kairos.io`
