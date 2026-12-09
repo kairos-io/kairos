@@ -41,6 +41,7 @@ import (
 	"time"
 
 	"github.com/distribution/reference"
+	"github.com/go-openapi/runtime"
 	"github.com/google/go-containerregistry/pkg/name"
 	ggcrv1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
@@ -55,7 +56,6 @@ import (
 	"github.com/kairos-io/kairos/v4/sdk/types/logger"
 	sdkPartitions "github.com/kairos-io/kairos/v4/sdk/types/partitions"
 	sdkRunner "github.com/kairos-io/kairos/v4/sdk/types/runner"
-	"github.com/go-openapi/runtime"
 	protobundle "github.com/sigstore/protobuf-specs/gen/pb-go/bundle/v1"
 	protocommon "github.com/sigstore/protobuf-specs/gen/pb-go/common/v1"
 	rekorv1 "github.com/sigstore/protobuf-specs/gen/pb-go/rekor/v1"
@@ -625,7 +625,10 @@ func extractBundlesFromImage(img ggcrv1.Image) ([]signatureEntry, error) {
 		if err != nil {
 			continue
 		}
-		payload, readErr := io.ReadAll(rc)
+		// Limit to 64 KiB — the cosign simple-signing payload is always a small JSON
+		// envelope. An unlimited read lets a malicious registry cause OOM before any
+		// cryptographic check runs.
+		payload, readErr := io.ReadAll(io.LimitReader(rc, 64*1024))
 		_ = rc.Close()
 		if readErr != nil {
 			continue
