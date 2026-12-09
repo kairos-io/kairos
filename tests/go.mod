@@ -9,7 +9,7 @@ require (
 	github.com/kairos-io/kairos/v4 v4.0.0-00010101000000-000000000000
 	github.com/lmittmann/ppm v1.0.2
 	github.com/makiuchi-d/gozxing v0.1.1
-	github.com/mudler/edgevpn v0.37.0
+	github.com/mudler/edgevpn v0.37.7
 	github.com/mudler/go-processmanager v0.1.2
 	github.com/onsi/ginkgo/v2 v2.34.0
 	github.com/onsi/gomega v1.44.0
