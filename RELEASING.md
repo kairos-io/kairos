@@ -95,8 +95,12 @@ Latest tag among the uploaded versions. A build job, which holds no cloud login,
 builds the disk image with the AuroraBoot image of that release and keeps it as
 a workflow artifact for a day. An upload job logs in again and uploads that
 file. The build job resolves the tag to a digest, checks that `_attest-image.yaml` of
-the same tag signed it, and runs the digest. A release whose AuroraBoot image
-is unsigned fails the job and is not uploaded.
+the same tag signed it, and runs the digest. It does the same for the Hadron
+image that AuroraBoot builds the disk image from: the tag is found through the
+quay.io API, resolved to a digest, and the digest is used only after
+`reusable-factory.yaml` of the same Kairos tag is shown to have signed it. A
+release whose AuroraBoot or Hadron image is unsigned fails the job and is not
+uploaded.
 
 ## Known advisories
 
