@@ -115,7 +115,8 @@ jobs:
           set -xe
 
           # Resolve the hadron container image this kairos release was built with
-          # (version discovered from the published hadron tags, not hardcoded).
+          # (version discovered from the published hadron tags, not hardcoded),
+          # to a digest whose signature was verified.
           containerImage=$(.github/public-cloud/resolve-hadron-container-image.sh "$LATEST_TAG")
           # Run the AuroraBoot image of this release by digest, after its signature
           # was verified.
@@ -277,7 +278,8 @@ jobs:
           set -xe
 
           # Resolve the hadron container image this kairos release was built with
-          # (version discovered from the published hadron tags, not hardcoded).
+          # (version discovered from the published hadron tags, not hardcoded),
+          # to a digest whose signature was verified.
           containerImage=$(.github/public-cloud/resolve-hadron-container-image.sh "$LATEST_TAG")
           # Run the AuroraBoot image of this release by digest, after its signature
           # was verified.
@@ -420,7 +422,8 @@ jobs:
           set -xe
 
           # Resolve the hadron container image this kairos release was built with
-          # (version discovered from the published hadron tags, not hardcoded).
+          # (version discovered from the published hadron tags, not hardcoded),
+          # to a digest whose signature was verified.
           containerImage=$(.github/public-cloud/resolve-hadron-container-image.sh "$LATEST_TAG")
           # Run the AuroraBoot image of this release by digest, after its signature
           # was verified.
