@@ -35,6 +35,8 @@ name: release
 #     (OS images pushed directly to quay.io/kairos, ISO/RAW artifacts
 #     attached to the GH Release)
 #   - upload-release (binary tarballs attached to the GH Release)
+#   - verify-attestations (gh attestation verify on every image, ISO and
+#     tarball of the release; blocks promote and publish on any miss)
 #   - promote (waits for a maintainer to approve the `release`
 #     environment)
 #   - publish (marks the GH Release as a full release; if the tag is
@@ -733,14 +735,68 @@ jobs:
       id-token: write
       attestations: write
 
+  # Verifies the attestation of every artifact before anyone is asked to
+  # approve the release (kairos-io/kairos#215, item 5.1). The files come from
+  # the GitHub Release and the OS images from the lists the build jobs
+  # uploaded, so a new artifact nothing attests fails here. The three images
+  # this workflow builds itself are added from its own job outputs. The job
+  # holds no OIDC token and no write permission.
+  verify-attestations:
+    needs:
+      - upload-release
+      - build-iso
+      - build-iso-arm
+      - build-iso-k3s
+      - build-iso-k3s-arm
+      - build-iso-k0s
+      - attest-image-kairos-init
+      - attest-image-kcrypt-challenger
+      - attest-image-auroraboot
+      - build-image-kairos-init
+      - build-image-kcrypt-challenger
+      - push-image-auroraboot
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download the OS image lists
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: '*.image'
+          path: image-lists
+      - name: List the images to verify
+        env:
+          KAIROS_INIT_DIGEST: ${{ needs.build-image-kairos-init.outputs.digest }}
+          KCRYPT_DIGEST: ${{ needs.build-image-kcrypt-challenger.outputs.digest }}
+          AURORABOOT_DIGEST: ${{ needs.push-image-auroraboot.outputs.digest }}
+        run: |
+          set -euo pipefail
+          {
+            cat image-lists/*/pushed-images.txt
+            echo "quay.io/kairos/kairos-init@${KAIROS_INIT_DIGEST} _attest-image.yaml"
+            echo "quay.io/kairos/kcrypt-challenger@${KCRYPT_DIGEST} _attest-image.yaml"
+            echo "quay.io/kairos/auroraboot@${AURORABOOT_DIGEST} _attest-image.yaml"
+          } > images.txt
+          cat images.txt
+      - name: Verify every attestation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          IMAGES_FILE: images.txt
+        run: scripts/verify-release-attestations.sh
+
   # Tells the maintainers on Slack that the release is built and waits for
   # approval. It runs next to promote and not before it, so a failed post
   # never keeps the release from reaching approval. It waits for
   # notify-advisories so the advisory message comes first. Release candidates
   # skip it, like promote.
   notify-approval:
-    needs: [upload-release, notify-advisories]
-    if: ${{ !cancelled() && needs.upload-release.result == 'success' && !contains(github.ref_name, '-') }}
+    needs: [upload-release, verify-attestations, notify-advisories]
+    if: ${{ !cancelled() && needs.upload-release.result == 'success' && needs.verify-attestations.result == 'success' && !contains(github.ref_name, '-') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -765,8 +821,8 @@ jobs:
   promote:
     # Waits for notify-advisories so the notice exists before anyone approves.
     # A skipped or failed notification does not hold the release back.
-    needs: [upload-release, notify-advisories]
-    if: ${{ !cancelled() && needs.upload-release.result == 'success' && !contains(github.ref_name, '-') }}
+    needs: [upload-release, verify-attestations, notify-advisories]
+    if: ${{ !cancelled() && needs.upload-release.result == 'success' && needs.verify-attestations.result == 'success' && !contains(github.ref_name, '-') }}
     runs-on: ubuntu-latest
     environment: release
     steps:
@@ -795,12 +851,12 @@ jobs:
   # cancels an older pending one, which takes three approvals within the
   # few seconds a publish lasts.
   publish:
-    needs: [promote]
+    needs: [promote, verify-attestations]
     # The default condition, success(), is false when any job upstream of this
     # one was skipped. notify-advisories is skipped whenever the scan finds
     # nothing to report, so promote overrides the default and so does this job.
     # A release candidate skips promote and therefore skips publish.
-    if: ${{ !cancelled() && needs.promote.result == 'success' }}
+    if: ${{ !cancelled() && needs.promote.result == 'success' && needs.verify-attestations.result == 'success' }}
     runs-on: ubuntu-latest
     concurrency:
       group: release-publish-${{ github.repository }}
@@ -905,6 +961,7 @@ jobs:
       - build-iso-k3s-arm
       - build-iso-k0s
       - upload-release
+      - verify-attestations
       - publish
     if: ${{ failure() && contains(needs.*.result, 'failure') }}
     runs-on: ubuntu-latest
