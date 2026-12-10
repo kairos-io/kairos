@@ -1972,6 +1972,35 @@ jobs:
             artifacts/*.sha256
           if-no-files-found: error
 
+      # Lists the pushed images for the release's verification job
+      # (scripts/verify-release-attestations.sh, kairos-io/kairos#215, item
+      # 5.1). It is written here and not by the sign job, so a sign job that
+      # stops attesting leaves an image the verification job still checks.
+      # It depends on the registry only: the release input is false for the
+      # cells that build no ISO (Raspberry Pi, Jetson), and the sign job signs
+      # their images all the same.
+      - name: List the pushed images for the release check
+        if: inputs.registry_domain != ''
+        env:
+          IMAGE_REPO: ${{ steps.setup.outputs.image_repo }}
+          IMAGE_DIGEST: ${{ steps.image-ref.outputs.digest }}
+          RAW_OCI_DIGEST: ${{ steps.raw-oci.outputs.digest }}
+        run: |
+          set -euo pipefail
+          echo "${IMAGE_REPO}@${IMAGE_DIGEST} reusable-factory.yaml" > pushed-images.txt
+          if [[ -n "$RAW_OCI_DIGEST" ]]; then
+            echo "${IMAGE_REPO}@${RAW_OCI_DIGEST} reusable-factory.yaml" >> pushed-images.txt
+          fi
+
+      - name: Upload the pushed image list
+        if: inputs.registry_domain != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: ${{ steps.setup.outputs.artifact_name }}.image
+          path: pushed-images.txt
+          if-no-files-found: error
+          retention-days: 1
+
   # Signs and attests what the build job produced, by digest. This is the
   # only job that holds an OIDC token. It checks out and runs no code from
   # the repository, so build steps never reach the signing material

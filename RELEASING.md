@@ -44,6 +44,19 @@ published.
    `upload-release` signs `checksums.txt` and attests the build provenance of
    every archive in it, in a job that cannot write to the release. A second job
    checks the archives against that `checksums.txt` and uploads them.
+   The `verify-attestations` job then runs `gh attestation verify` on every
+   asset of the release, with `--repo kairos-io/kairos`, the release tag as
+   `--source-ref` and the workflow that produces the artifact as
+   `--signer-workflow`: `reusable-factory.yaml` for ISOs and OS images,
+   `_upload-release.yaml` for the tarballs, `_attest-image.yaml` for the
+   `kairos-init`, `kcrypt-challenger` and `auroraboot` images
+   (`scripts/verify-release-attestations.sh`). The files are listed from the
+   release and the OS images from lists the build jobs upload, so an asset
+   type that nothing attests fails the job. `notify-approval`, `promote` and
+   `publish` wait for it, so a release with a missing attestation is never
+   offered for approval. Checksum files and signature bundles are not checked
+   on their own: the files they describe are. The RAW image is verified as the
+   `-img` OCI image, because it is not attached to the release.
    The factory (`reusable-factory.yaml`) attests the build provenance of each
    OS image it pushes, after the push and on the digest the registry holds. A
    `sign` job does it. It is the only job of the factory that holds an OIDC
