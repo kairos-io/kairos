@@ -54,7 +54,7 @@ check() {
 
 mkdir -p "$work/fake"
 for r in kairos-init kcrypt-challenger auroraboot; do tagfile $r 1 false "v4.9.1 1"; done
-tagfile ubuntu 1 false ""
+tagfile ubuntu 1 false
 tagfile hadron 1 true \
   "v0.6.3-core-amd64-generic-v4.9.1 2" "v0.6.3-core-arm64-rpi4-v4.9.1-img 3" "v0.6.3-core-arm64-rpi4-v4.9.1 4" \
   "v0.6.3-standard-amd64-generic-v4.9.1-k3s-v1.35.11-k3s1 5" "v0.6.3-core-amd64-generic-v4.9.10 6" \
@@ -72,12 +72,12 @@ check "leaves out an unknown suffix" pass v4.9.1 "" "@$(d 8)"
 check "leaves out a signature tag" pass v4.9.1 "" "@$(d 9)"
 
 # A release without ubuntu images is fine. Ubuntu images are listed when present.
-tagfile ubuntu 1 false ""
+tagfile ubuntu 1 false
 check "a repository that is not required may have no image" pass v4.9.1 "hadron@$(d 10)"
 tagfile ubuntu 1 false "v24.04-core-arm64-jetson-agx-orin-v4.9.1 12" "v24.04-core-arm64-jetson-orin-nx-v4.9.1 13"
 check "lists the ubuntu images" pass v4.9.1 "ubuntu@$(d 12) reusable-factory.yaml"
 check "lists every ubuntu image" pass v4.9.1 "ubuntu@$(d 13) reusable-factory.yaml"
-tagfile ubuntu 1 false ""
+tagfile ubuntu 1 false
 check "a release with no OS image fails" fail v4.9.2 "has no image for v4.9.2"
 tagfile hadron 1 false "v0.6.3-core-amd64-generic-v4.9.1 2"
 rm "$work/fake/auroraboot.1.json"; check "an unreadable answer fails" fail v4.9.1 "could not list"
