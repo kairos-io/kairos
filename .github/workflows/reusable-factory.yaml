@@ -1976,8 +1976,11 @@ jobs:
       # (scripts/verify-release-attestations.sh, kairos-io/kairos#215, item
       # 5.1). It is written here and not by the sign job, so a sign job that
       # stops attesting leaves an image the verification job still checks.
+      # It depends on the registry only: the release input is false for the
+      # cells that build no ISO (Raspberry Pi, Jetson), and the sign job signs
+      # their images all the same.
       - name: List the pushed images for the release check
-        if: inputs.release && inputs.registry_domain != ''
+        if: inputs.registry_domain != ''
         env:
           IMAGE_REPO: ${{ steps.setup.outputs.image_repo }}
           IMAGE_DIGEST: ${{ steps.image-ref.outputs.digest }}
@@ -1990,7 +1993,7 @@ jobs:
           fi
 
       - name: Upload the pushed image list
-        if: inputs.release && inputs.registry_domain != ''
+        if: inputs.registry_domain != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: ${{ steps.setup.outputs.artifact_name }}.image
