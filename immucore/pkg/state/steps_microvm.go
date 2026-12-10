@@ -12,6 +12,7 @@ import (
 
 	cnst "github.com/kairos-io/kairos/v4/immucore/internal/constants"
 	internalUtils "github.com/kairos-io/kairos/v4/immucore/internal/utils"
+	sdkState "github.com/kairos-io/kairos/v4/sdk/state"
 	"github.com/spectrocloud-labs/herd"
 )
 
@@ -88,6 +89,46 @@ func waitForDevice(dev string, timeout time.Duration) error {
 	}
 }
 
+// Filesystem magic numbers of the two things an initramfs can be unpacked
+// into, as statfs(2) reports them.
+const (
+	ramfsMagic = 0x858458f6
+	tmpfsMagic = 0x01021994
+)
+
+// checkMicroVMInit refuses to assemble the root anywhere but where it is
+// meant to happen: in pid 1, on the RAM filesystem of an initramfs.
+// EnterMicroVMRoot moves /dev, /proc, /sys and /run away and deletes
+// everything on the filesystem of /. Under another init, or on a running
+// system, that takes the machine down, so the word on the command line is not
+// enough to go ahead.
+func checkMicroVMInit(pid int, rootMagic uint32) error {
+	if pid != 1 {
+		return fmt.Errorf("%s is on the kernel command line but immucore is not the init of the initramfs (pid %d, not 1): "+
+			"the microvm boot mode needs an initramfs whose /init is immucore; use --dry-run to look at the graph on a running system",
+			sdkState.MicroVMCmdline, pid)
+	}
+	if rootMagic != ramfsMagic && rootMagic != tmpfsMagic {
+		return fmt.Errorf("%s is on the kernel command line but / is not an initramfs (filesystem type %#x): "+
+			"the microvm boot mode assembles the root from an initramfs only", sdkState.MicroVMCmdline, rootMagic)
+	}
+	return nil
+}
+
+// microVMImageMountData returns the mount data for the read-only mount of the
+// system image. MS_RDONLY alone does not stop a journaled filesystem from
+// replaying its journal: on a read-only drive that mount fails, and on a
+// writable drive shared by many guests the first of them would write to it.
+func microVMImageMountData(fstype string) string {
+	var data []string
+	for _, o := range internalUtils.ReadOnlyMountOptions(fstype) {
+		if o != "ro" {
+			data = append(data, o)
+		}
+	}
+	return strings.Join(data, ",")
+}
+
 // mountAt creates target and mounts on it.
 func mountAt(source, target, fstype string, flags uintptr, data string) error {
 	if err := os.MkdirAll(target, 0o755); err != nil {
@@ -110,6 +151,14 @@ func mountAt(source, target, fstype string, flags uintptr, data string) error {
 func EnterMicroVMRoot() error {
 	start := time.Now()
 	log := internalUtils.KLog.Logger
+
+	var rootFS syscall.Statfs_t
+	if err := syscall.Statfs("/", &rootFS); err != nil {
+		return fmt.Errorf("looking at /: %w", err)
+	}
+	if err := checkMicroVMInit(os.Getpid(), uint32(rootFS.Type)); err != nil { //nolint:gosec // a filesystem magic number, 32 bits wide
+		return err
+	}
 
 	cmdlineBytes, err := os.ReadFile(internalUtils.GetHostProcCmdline())
 	if err != nil {
@@ -136,7 +185,8 @@ func EnterMicroVMRoot() error {
 	if err := waitForDevice(dev, microVMDeviceWait); err != nil {
 		return err
 	}
-	if err := mountAt(dev, cnst.MicroVMImageDir, MicroVMRootFSType(cmdline), syscall.MS_RDONLY, ""); err != nil {
+	fstype := MicroVMRootFSType(cmdline)
+	if err := mountAt(dev, cnst.MicroVMImageDir, fstype, syscall.MS_RDONLY, microVMImageMountData(fstype)); err != nil {
 		return err
 	}
 

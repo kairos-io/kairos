@@ -91,6 +91,18 @@ var _ = Describe("DetectBootWithVFS", func() {
 		Expect(b).To(Equal(Active))
 	})
 
+	It("recognises a microvm boot, whatever other mode words are there", func() {
+		for _, cmdline := range []string{
+			"root=/dev/vda ro rd.immucore.microvm",
+			"root=/dev/vda ro rd.immucore.microvm kairos.ram",
+			"root=/dev/vda ro netboot rd.immucore.microvm",
+		} {
+			b, err := DetectBootWithVFS(withCmdline(cmdline))
+			Expect(err).ToNot(HaveOccurred())
+			Expect(b).To(Equal(MicroVM), cmdline)
+		}
+	})
+
 	It("returns an error (and Unknown) when /proc/cmdline is unreadable", func() {
 		fs, _, err := vfst.NewTestFS(map[string]interface{}{})
 		Expect(err).ToNot(HaveOccurred())
@@ -116,3 +128,19 @@ var _ = Describe("DetectWriteProtectedWithVFS", func() {
 		Expect(DetectWriteProtectedWithVFS(fs)).To(BeFalse())
 	})
 })
+
+// detectBoot asks this before it looks for Trusted Boot, so these words decide
+// the boot state there too.
+var _ = DescribeTable("bootStateBeforeUKI",
+	func(cmdline string, want Boot, decided bool) {
+		b, ok := bootStateBeforeUKI(cmdline)
+		Expect(ok).To(Equal(decided))
+		Expect(b).To(Equal(want))
+	},
+	Entry("microvm", "root=/dev/vda ro rd.immucore.microvm", MicroVM, true),
+	Entry("microvm wins over kairos.ram", "root=/dev/vda ro rd.immucore.microvm kairos.ram", MicroVM, true),
+	Entry("microvm wins over a Trusted Boot word", "root=/dev/vda ro rd.immucore.uki rd.immucore.microvm", MicroVM, true),
+	Entry("kairos.ram alone is Active", "root=live:LABEL=COS_LIVE ro kairos.ram", Active, true),
+	Entry("a Trusted Boot command line is left to the next check", "rd.immucore.uki console=ttyS0", Unknown, false),
+	Entry("an installed system is left to the labels", "root=LABEL=COS_ACTIVE ro", Unknown, false),
+)
