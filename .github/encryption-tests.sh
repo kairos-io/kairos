@@ -62,7 +62,42 @@ retry() {
 # all changes have been rolled back!"), so a retry starts from a clean slate.
 # It needs one: the runner's docker intermittently refuses to start the server
 # container, which fails the whole encryption cell before a spec runs.
-retry 3 10 k3d cluster create "$CLUSTER_NAME" --k3s-arg "--cluster-cidr=10.49.0.1/16@server:0" --k3s-arg "--service-cidr=10.48.0.1/16@server:0" -p '80:80@server:0' -p '443:443@server:0' --image "$K3S_IMAGE"
+#
+# Host port 443 is sometimes already taken on a hosted runner, and then every
+# attempt fails the same way: "failed to bind host port for
+# 0.0.0.0:443:172.18.0.3:443/tcp: address already in use". So the HTTPS side
+# is published on 443 when it is free and on a free port otherwise, and the
+# specs that talk HTTPS reach it through KMS_HTTPS_ADDRESS, which carries that
+# port. Port 80 stays fixed: the HTTP specs use the bare KMS_ADDRESS.
+host_port_free() {
+  ! ss -Htln "sport = :$1" | grep -q .
+}
+
+pick_https_port() {
+  if host_port_free 443; then
+    echo 443
+    return
+  fi
+  echo "Host port 443 is already in use:" >&2
+  sudo ss -Htlnp "sport = :443" >&2 || true
+  local port
+  for port in $(seq 8443 8543); do
+    if host_port_free "$port"; then
+      echo "$port"
+      return
+    fi
+  done
+  echo "No free host port for HTTPS in 8443-8543" >&2
+  return 1
+}
+
+create_cluster() {
+  KMS_HTTPS_PORT=$(pick_https_port) || return 1
+  echo "Publishing the cluster's HTTPS on host port $KMS_HTTPS_PORT"
+  k3d cluster create "$CLUSTER_NAME" --k3s-arg "--cluster-cidr=10.49.0.1/16@server:0" --k3s-arg "--service-cidr=10.48.0.1/16@server:0" -p '80:80@server:0' -p "${KMS_HTTPS_PORT}:443@server:0" --image "$K3S_IMAGE"
+}
+
+retry 3 10 create_cluster
 k3d kubeconfig get "$CLUSTER_NAME" > "$KUBECONFIG"
 
 # Wait for cluster to be fully ready before proceeding. "k3d cluster create"
@@ -116,6 +151,12 @@ retry 3 10 kubectl wait --for=condition=Available deployment/kcrypt-controller-c
 # 10.0.2.2 is where the vm sees the host
 # https://stackoverflow.com/a/6752280
 export KMS_ADDRESS="10.0.2.2.challenger.sslip.io"
+# The HTTPS specs need the port the host published 443 on, see create_cluster.
+if [ "$KMS_HTTPS_PORT" = "443" ]; then
+  export KMS_HTTPS_ADDRESS="$KMS_ADDRESS"
+else
+  export KMS_HTTPS_ADDRESS="$KMS_ADDRESS:$KMS_HTTPS_PORT"
+fi
 
 
 pushd "$SCRIPT_DIR/../tests/"
