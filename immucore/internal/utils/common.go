@@ -676,8 +676,10 @@ func detectWriteProtected() bool {
 	// runs. Live media must not carry it at all, or booting an installer ISO
 	// on a unit with a frozen disk attached would write the sentinel and skip
 	// the cdrom datasource stage. In-RAM boots carry live:LABEL on the cmdline
-	// too, which is why DisableImmucore alone is not the test.
-	if IsUKI() || (!BootInRAM() && DisableImmucore()) {
+	// too, which is why DisableImmucore alone is not the test. A microvm guest
+	// has no Kairos disk at all: probing would wait for labels that cannot
+	// appear, and a forced answer would skip its datasource stages.
+	if IsUKI() || IsMicroVM() || (!BootInRAM() && DisableImmucore()) {
 		KLog.Logger.Debug().Msg("Read-only media layout is not applicable to this boot; not probing")
 		return false
 	}

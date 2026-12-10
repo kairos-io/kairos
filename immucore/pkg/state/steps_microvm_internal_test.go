@@ -70,6 +70,44 @@ var _ = Describe("the microvm boot mode", func() {
 		})
 	})
 
+	Describe("checkMicroVMInit", func() {
+		It("goes ahead as pid 1 on the ramfs or tmpfs of an initramfs", func() {
+			Expect(checkMicroVMInit(1, ramfsMagic)).To(Succeed())
+			Expect(checkMicroVMInit(1, tmpfsMagic)).To(Succeed())
+		})
+
+		// An initramfs with an init of its own runs immucore as a child.
+		It("refuses when immucore is not pid 1, and names --dry-run", func() {
+			err := checkMicroVMInit(412, ramfsMagic)
+			Expect(err).To(MatchError(ContainSubstring("pid 412")))
+			Expect(err).To(MatchError(ContainSubstring("--dry-run")))
+		})
+
+		// 0x794c7630 is overlayfs: the root of a guest that already booted.
+		It("refuses when / is not an initramfs", func() {
+			Expect(checkMicroVMInit(1, 0x794c7630)).To(MatchError(ContainSubstring("not an initramfs")))
+		})
+	})
+
+	Describe("microVMImageMountData", func() {
+		It("passes nothing for squashfs, which has no journal", func() {
+			Expect(microVMImageMountData("squashfs")).To(BeEmpty())
+		})
+
+		It("keeps ext4 and ext3 from replaying the journal", func() {
+			Expect(microVMImageMountData("ext4")).To(Equal("noload"))
+			Expect(microVMImageMountData("ext3")).To(Equal("noload"))
+		})
+
+		It("keeps xfs from recovering its log", func() {
+			Expect(microVMImageMountData("xfs")).To(Equal("norecovery"))
+		})
+
+		It("does not hand noload to ext2, which the kernel rejects", func() {
+			Expect(microVMImageMountData("ext2")).To(BeEmpty())
+		})
+	})
+
 	Describe("MicroVMPivoted", func() {
 		It("is false in the initramfs and true once the image's immucore runs", func() {
 			GinkgoT().Setenv("IMMUCORE_MICROVM_PIVOTED", "")

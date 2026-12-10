@@ -76,7 +76,11 @@ func (s *State) WriteSentinelDagStep(g *herd.Graph, deps ...string) error {
 			// them apart from a regular Active install. The BootState sentinel
 			// above is already active_mode (kairos-sdk forces BootState=Active
 			// when kairos.ram is present) so existing gates keep firing.
-			if s.InRAM {
+			//
+			// A microvm boot gets neither this one nor the uki one below,
+			// whatever else is on the command line: it has one sentinel.
+			microVM := runtime.BootState == state.MicroVM
+			if s.InRAM && !microVM {
 				internalUtils.KLog.Logger.Info().Str("to", cnst.InRAMSentinelName).Msg("Setting in-RAM sentinel file")
 				if err = os.WriteFile(filepath.Join(sdkConstants.SentinelDir, cnst.InRAMSentinelName), []byte("1"), os.ModePerm); err != nil {
 					return err
@@ -105,7 +109,7 @@ func (s *State) WriteSentinelDagStep(g *herd.Graph, deps ...string) error {
 			if err != nil {
 				return fmt.Errorf("reading kernel cmdline: %w", err)
 			}
-			if strings.Contains(string(cmdline), "rd.immucore.uki") {
+			if !microVM && strings.Contains(string(cmdline), "rd.immucore.uki") {
 				bootedFromInstall := state.EfiBootFromInstall(internalUtils.KLog.Logger)
 				ukiSentinel := internalUtils.UkiSentinel(bootedFromInstall, s.InRAM)
 				internalUtils.KLog.Logger.Info().Str("to", ukiSentinel).Msg("Setting sentinel file")

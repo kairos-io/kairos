@@ -200,12 +200,6 @@ func run(dryRun bool) (err error) {
 		utils.DropToEmergencyShellWithError(st.FailureReason(g))
 	}
 
-	// The same holds on a microvm boot: immucore is the init, and by now it
-	// runs in the real root, which has a shell.
-	if err != nil && microVMBoot {
-		utils.DropToEmergencyShellWithError(st.FailureReason(g))
-	}
-
 	return err
 }
 

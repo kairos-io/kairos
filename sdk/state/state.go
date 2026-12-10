@@ -178,14 +178,9 @@ func detectBoot(logger zerolog.Logger) Boot {
 
 	cmdlineS := string(cmdline)
 
-	// kairos.ram boots run the OS out of a tmpfs but are the currently
-	// running system (not the ISO livecd, not a recovery slot). Classify them
-	// as Active so upgrade/reset gates in downstream consumers behave the same
-	// as on a real installation. Runtime.InRAM still exposes the distinction
-	// to code that cares.
-	if DetectInRAM(cmdlineS) {
-		logger.Debug().Msg("Detected in-RAM boot; classifying as Active")
-		return Active
+	if b, ok := bootStateBeforeUKI(cmdlineS); ok {
+		logger.Debug().Str("state", string(b)).Msg("Boot state decided by a command line word")
+		return b
 	}
 
 	if DetectUKIboot(cmdlineS) {
@@ -194,6 +189,29 @@ func detectBoot(logger zerolog.Logger) Boot {
 	}
 
 	return getNonUKIBootState(cmdlineS)
+}
+
+// bootStateBeforeUKI returns the boot state for the command line words that
+// decide it on their own, before the Trusted Boot check and the labels are
+// looked at. The second value is false when no such word is present.
+//
+// The microvm word comes first. immucore picks its graph from that word alone,
+// so the boot state has to follow it whatever else is on the command line, or
+// the guest would run the microvm graph under the sentinels of another mode.
+//
+// kairos.ram boots run the OS out of a tmpfs but are the currently running
+// system (not the ISO livecd, not a recovery slot). They are Active, so that
+// the upgrade and reset gates of downstream consumers behave as they do on a
+// real installation. Runtime.InRAM still exposes the distinction to code that
+// cares.
+func bootStateBeforeUKI(cmdline string) (Boot, bool) {
+	switch {
+	case DetectMicroVM(cmdline):
+		return MicroVM, true
+	case DetectInRAM(cmdline):
+		return Active, true
+	}
+	return Unknown, false
 }
 
 func getUKIBootState(logger zerolog.Logger) Boot {
@@ -363,11 +381,11 @@ func DetectBootWithVFS(fs fs.KairosFS) (Boot, error) {
 	}
 	cmdlineS := string(cmdline)
 	switch {
+	// The microvm word wins over everything else, and kairos.ram over what is
+	// left: the medium may still be an ISO (live:LABEL...) but the running
+	// system is treated as Active. See bootStateBeforeUKI for the same rule.
 	case DetectMicroVM(cmdlineS):
 		return MicroVM, nil
-	// kairos.ram wins over everything else: the medium may still be an ISO
-	// (live:LABEL...) but the running system is treated as Active. See
-	// detectBoot for the same rule.
 	case DetectInRAM(cmdlineS):
 		return Active, nil
 	// See getNonUKIBootState: the statereset boot carries `kairos.reset` on a
