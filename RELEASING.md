@@ -57,6 +57,12 @@ published.
    offered for approval. Checksum files and signature bundles are not checked
    on their own: the files they describe are. The RAW image is verified as the
    `-img` OCI image, because it is not attached to the release.
+   The `reverify-releases` workflow runs the same check every Wednesday and on
+   demand on the three highest final releases and on the releases that an open
+   pull request against a `release/<tag>` branch is backporting to. It lists the
+   images of a past release from the tags on quay.io, and files an issue titled
+   "Release attestation check failed" in this repository when anything fails,
+   or comments on the open one. Images deleted from quay.io are not seen.
    The factory (`reusable-factory.yaml`) attests the build provenance of each
    OS image it pushes, after the push and on the digest the registry holds. A
    `sign` job does it. It is the only job of the factory that holds an OIDC

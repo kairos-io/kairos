@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+#
+# Runs scripts/list-release-images.sh against a fake `curl` that serves quay.io
+# tag lists, and checks which tags become images and that an unlistable
+# release fails.
+# Usage: list-release-images_test.sh
+
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPT="$ROOT/scripts/list-release-images.sh"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+failed=0
+passed=0
+
+d() { printf 'sha256:%064d' "$1"; }
+
+# The fake reads $FAKE_DIR/<repo>.<page>.json for the repository and page in
+# the URL, and fails when the file is missing.
+mkdir -p "$work/bin"
+cat > "$work/bin/curl" <<'CURL'
+#!/usr/bin/env bash
+url="${*: -1}"
+repo="${url#*/repository/kairos/}"; repo="${repo%%/*}"
+page="${url#*page=}"; page="${page%%&*}"
+cat "$FAKE_DIR/$repo.$page.json"
+CURL
+chmod +x "$work/bin/curl"
+
+# tagfile <repo> <page> <more> <name digest-number>...
+tagfile() {
+  local repo=$1 page=$2 more=$3; shift 3
+  local items=() a
+  for a in "$@"; do items+=("{\"name\":\"${a%% *}\",\"manifest_digest\":\"$(d "${a##* }")\"}"); done
+  local IFS=,
+  echo "{\"tags\":[${items[*]:-}],\"has_additional\":$more,\"page\":$page}" > "$work/fake/$repo.$page.json"
+}
+
+run() { PATH="$work/bin:$PATH" FAKE_DIR="$work/fake" "$SCRIPT" "$1" > "$work/out" 2> "$work/err"; }
+
+# check <name> <want pass|fail> <tag> <expected output substring or empty> [absent substring]
+check() {
+  local rc=0
+  run "$3" || rc=$?
+  local got=pass; [ "$rc" -ne 0 ] && got=fail
+  if [[ "$got" == "$2" ]] && { [[ -z "$4" ]] || grep -qF -- "$4" "$work/out" "$work/err"; } \
+     && { [[ -z "${5:-}" ]] || ! grep -qF -- "$5" "$work/out"; }; then
+    passed=$((passed + 1)); echo "ok   $1"
+  else
+    failed=$((failed + 1)); echo "FAIL $1 (got $got, want $2)"; cat "$work/out" "$work/err"
+  fi
+}
+
+mkdir -p "$work/fake"
+for r in kairos-init kcrypt-challenger auroraboot; do tagfile $r 1 false "v4.9.1 1"; done
+tagfile hadron 1 true \
+  "v0.6.3-core-amd64-generic-v4.9.1 2" "v0.6.3-core-arm64-rpi4-v4.9.1-img 3" "v0.6.3-core-arm64-rpi4-v4.9.1 4" \
+  "v0.6.3-standard-amd64-generic-v4.9.1-k3s-v1.35.11-k3s1 5" "v0.6.3-core-amd64-generic-v4.9.10 6" \
+  "v0.6.3-core-amd64-generic-v4.9.1-rc1 7" "v0.6.3-core-amd64-generic-v4.9.1x 8" "sha256-abc.sig 9"
+tagfile hadron 2 false "v0.6.3-standard-amd64-generic-v4.9.1-k0s-v1.35.11-k0s.0 10" "v0.6.3-core-amd64-generic-v4.9.1-uki 11"
+
+check "lists the OS images, the init images and follows pages" pass v4.9.1 "hadron@$(d 10) reusable-factory.yaml"
+check "lists a plain tag image with the attest workflow" pass v4.9.1 "kairos-init@$(d 1) _attest-image.yaml"
+check "lists an -img image" pass v4.9.1 "hadron@$(d 3) reusable-factory.yaml"
+check "lists a Kubernetes image" pass v4.9.1 "hadron@$(d 5) reusable-factory.yaml"
+check "lists an -uki image" pass v4.9.1 "hadron@$(d 11) reusable-factory.yaml"
+check "leaves out v4.9.10, a release candidate, a longer suffix and a signature tag" pass v4.9.1 "" "@$(d 6)"
+check "leaves out the release candidate" pass v4.9.1 "" "@$(d 7)"
+check "leaves out an unknown suffix" pass v4.9.1 "" "@$(d 8)"
+check "leaves out a signature tag" pass v4.9.1 "" "@$(d 9)"
+
+check "a release with no OS image fails" fail v4.9.2 "has no image for v4.9.2"
+tagfile hadron 1 false "v0.6.3-core-amd64-generic-v4.9.1 2"
+rm "$work/fake/auroraboot.1.json"; check "an unreadable answer fails" fail v4.9.1 "could not list"
+tagfile auroraboot 1 false "v4.9.0 1"; check "a missing init image tag fails" fail v4.9.1 "has no tag v4.9.1"
+
+echo "passed: $passed failed: $failed"
+[ "$failed" -eq 0 ]

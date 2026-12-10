@@ -14,7 +14,8 @@
 # another ref is refused.
 #
 # Environment: TAG (release tag, required), IMAGES_FILE (required), REPO
-# (default kairos-io/kairos). Needs `gh` with a token in GH_TOKEN.
+# (default kairos-io/kairos). FAILURES_FILE, when set, receives one line per
+# failure, so a caller can report them. Needs `gh` with a token in GH_TOKEN.
 
 set -uo pipefail
 
@@ -27,6 +28,7 @@ failures=0
 verified=0
 fail() {
   echo "FAIL $1" >&2
+  [[ -z "${FAILURES_FILE:-}" ]] || echo "$1" >> "$FAILURES_FILE"
   failures=$((failures + 1))
 }
 
