@@ -11,8 +11,8 @@ name: reverify-releases
 # scripts/list-release-images.sh, because the lists the gate uses expire after
 # a day. A release whose images cannot be listed fails the check.
 #
-# The job reads and files issues. It holds no OIDC token, so it signs
-# nothing.
+# The verification job reads and files issues. It holds no OIDC token, so it
+# signs nothing. A second job posts to Slack when it fails.
 
 on:
   schedule:
@@ -32,6 +32,10 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  # The first release that carries attestations. Older ones have none, so
+  # checking them would fail for ever. Raise it only when a release is
+  # dropped from support; lower it never.
+  MIN_VERSION: v4.9.1
   ISSUE_TITLE: 'Release attestation check failed'
 
 jobs:
@@ -51,9 +55,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REQUESTED: ${{ inputs.releases }}
+          MIN_VERSION: ${{ env.MIN_VERSION }}
         run: |
           set -euo pipefail
           if [[ -n "$REQUESTED" ]]; then
+            # The tags end up in file names and in the quay.io query.
+            for tag in $REQUESTED; do
+              if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]]; then
+                echo "::error::'$tag' is not a release tag (vX.Y.Z or vX.Y.Z-rcN)"
+                exit 1
+              fi
+            done
             tags="$REQUESTED"
           else
             tags="$(scripts/list-supported-releases.sh | tr '\n' ' ')"
@@ -119,3 +131,28 @@ jobs:
           fi
           echo "::error::release attestation check failed, see the report"
           exit 1
+
+  # Tells the maintainers on Slack, like notify-release-failure in
+  # release.yaml: a red scheduled run and an issue reach nobody who does not
+  # watch the repository. It warns instead of failing when the secret is empty
+  # or the post fails.
+  notify-failure:
+    needs: reverify
+    if: ${{ failure() }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Post to Slack
+        env:
+          SLACK_RELEASE_WEBHOOK: ${{ secrets.SLACK_RELEASE_WEBHOOK }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          text="Release attestation check failed. Run: ${RUN_URL}"
+          if [ -z "${SLACK_RELEASE_WEBHOOK:-}" ]; then
+            echo "::warning::${text}"
+            exit 0
+          fi
+          if ! curl -fsS -X POST -H 'Content-Type: application/json' \
+            --data "$(jq -n --arg t "$text" '{text:$t}')" "$SLACK_RELEASE_WEBHOOK"; then
+            echo "::warning::Slack post failed"
+          fi

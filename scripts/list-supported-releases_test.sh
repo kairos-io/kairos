@@ -28,7 +28,7 @@ chmod +x "$work/bin/gh"
 # check <name> <releases> <pr bases> <expected, space separated>
 check() {
   local got
-  got="$(PATH="$work/bin:$PATH" FAKE_RELEASES="$2" FAKE_BASES="$3" "$SCRIPT" | tr '\n' ' ' | sed 's/ $//')"
+  got="$(PATH="$work/bin:$PATH" FAKE_RELEASES="$2" FAKE_BASES="$3" MIN_VERSION="${MIN_VERSION:-}" "$SCRIPT" | tr '\n' ' ' | sed 's/ $//')"
   if [[ "$got" == "$4" ]]; then
     passed=$((passed + 1)); echo "ok   $1"
   else
@@ -43,6 +43,12 @@ check "a backport already in the top three is listed once" "$RELEASES" "release/
 check "a backport branch without a published release is left out" "$RELEASES" "release/v4.3.3" "v4.9.0 v4.9.1 v4.10.0"
 check "a branch that is not a release tag is left out" "$RELEASES" "release/1.6.1 release/next" "v4.9.0 v4.9.1 v4.10.0"
 check "fewer than three releases" "v1.0.0" "master" "v1.0.0"
+
+MIN_VERSION=v4.9.1 check "a release below the minimum is not one of the highest" "v4.7.0 v4.8.0 v4.9.1" "master" "v4.9.1"
+MIN_VERSION=v4.9.1 check "the highest three are counted at or above the minimum" "v4.7.0 v4.9.1 v4.9.2 v4.10.0 v4.11.0" "master" "v4.9.2 v4.10.0 v4.11.0"
+MIN_VERSION=v4.9.1 check "an open backport below the minimum is left out" "$RELEASES" "release/v4.3.2 release/v4.9.1" "v4.9.1 v4.10.0"
+MIN_VERSION=v4.9.1 check "nothing at or above the minimum selects nothing" "v4.7.0 v4.8.0" "release/v4.8.0" ""
+MIN_VERSION=v4.10.0 check "the minimum itself is included" "v4.9.1 v4.10.0" "master" "v4.10.0"
 
 echo "passed: $passed failed: $failed"
 [ "$failed" -eq 0 ]

@@ -9,20 +9,23 @@
 #   - kairos-init, kcrypt-challenger and auroraboot have a tag equal to the
 #     release tag, and all three must exist.
 #   - the OS images are the tags of the repositories in OS_REPOS (default
-#     hadron) that are the release version followed by nothing, a Kubernetes
-#     suffix (-k3s-..., -k0s-...), -uki or -img, which is the shape the
-#     release workflow pushes. At least one must exist in each repository.
-# An image that was deleted from quay.io is invisible to this script, and so is
-# an OS image in a repository not in OS_REPOS. A release whose images cannot be
+#     "hadron ubuntu") that are the release version followed by nothing, a
+#     Kubernetes suffix (-k3s-..., -k0s-...), -uki or -img, which is the shape
+#     the release workflow pushes. At least one must exist in each repository
+#     of OS_REQUIRED (default hadron); a release can have no ubuntu image.
+# An image that was deleted from quay.io is invisible to this script. So is an
+# OS image in a repository other than hadron and ubuntu, such as a flavor
+# repository added later: add it to OS_REPOS. A release whose images cannot be
 # listed makes the script fail, and so does a quay.io answer it cannot read.
 #
 # Usage: list-release-images.sh <tag>
-# Environment: OS_REPOS, QUAY_NAMESPACE (default kairos), QUAY_API.
+# Environment: OS_REPOS, OS_REQUIRED, QUAY_NAMESPACE (default kairos), QUAY_API.
 
 set -euo pipefail
 
 TAG="${1:?usage: list-release-images.sh <release tag>}"
-OS_REPOS="${OS_REPOS:-hadron}"
+OS_REPOS="${OS_REPOS:-hadron ubuntu}"
+OS_REQUIRED="${OS_REQUIRED:-hadron}"
 NAMESPACE="${QUAY_NAMESPACE:-kairos}"
 API="${QUAY_API:-https://quay.io/api/v1}"
 
@@ -68,7 +71,7 @@ for repo in $OS_REPOS; do
     found=$((found + 1))
     echo "quay.io/$NAMESPACE/$repo@$digest reusable-factory.yaml"
   done <<< "$list"
-  if [[ $found -eq 0 ]]; then
+  if [[ $found -eq 0 && " $OS_REQUIRED " == *" $repo "* ]]; then
     echo "quay.io/$NAMESPACE/$repo has no image for $TAG" >&2
     status=1
   fi
