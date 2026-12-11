@@ -1,9 +1,13 @@
 #!/bin/sh
 #
-# Checks the ruleset files in .github/rulesets against the review policy: every
-# pull request rule requires an approval, code owner review, and a fresh
-# approval after each push, and the default branch has such a rule in the
-# repository's own ruleset.
+# Checks the ruleset files in .github/rulesets. Every file must be valid JSON.
+# The review policy applies to the rulesets of this repository that decide what
+# the default branch requires, main.json and main-merge-queue.json: every pull
+# request rule in them requires an approval, code owner review, and a fresh
+# approval after each push, and each has such a rule. org-main.json records the
+# organization ruleset as it is live. It is deliberately weaker, because the
+# organization applies it to repositories that release nothing, so the policy
+# is not applied to it.
 
 set -eu
 
@@ -23,6 +27,11 @@ for file in "$dir"/*.json; do
 		fail "$name is not valid JSON"
 		continue
 	fi
+
+	case "$name" in
+	main.json | main-merge-queue.json) ;;
+	*) continue ;;
+	esac
 
 	bad=$(jq -r '
 		.rules[]

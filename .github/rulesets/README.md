@@ -7,18 +7,22 @@ ruleset can be imported again (Settings, Rules, Rulesets, New ruleset, Import a
 ruleset). A file here does not enforce anything by itself: an administrator
 applies it in the settings.
 
-- `org-main.json` is a copy of the `main` ruleset that the `kairos-io`
-  organization applies to every repository. Only organization administrators
+- `org-main.json` records the `main` ruleset that the `kairos-io` organization
+  applies to every repository, as it is live. Only organization administrators
   can open it in the settings, so the copy is here for everyone else. It
-  requires one approval, a review from the code owners (the maintainers, see
-  `.github/CODEOWNERS`), and a new approval after every push to the pull
-  request.
+  requires one approval, but not a review from the code owners, and it does not
+  dismiss stale approvals or ask for a new approval after a push. It is
+  deliberately weaker than the rulesets of this repository for the default
+  branch: the organization ruleset applies to every repository of the
+  organization, including many that release nothing, so the stricter review
+  rules are set in the repository rulesets of the repositories that matter for
+  SLSA.
 - `main.json` and `main-merge-queue.json` are the rulesets of this repository
-  for the default branch. Both repeat the pull request rule of the
-  organization ruleset. `main.json` adds the required checks and
+  for the default branch. Both set the pull request rule with a review from the
+  code owners (the maintainers, see `.github/CODEOWNERS`) and a new approval
+  after every push. `main.json` adds the required checks and
   `main-merge-queue.json` adds the merge queue. Where two rulesets disagree,
-  the stricter rule applies, so a copy that is weaker than the organization one
-  has no effect.
+  the stricter rule applies, so these two decide what `master` requires.
 - `release-tags-immutable.json` stops anyone, administrators included, from
   moving or deleting a tag that matches `v*`. A tag starts a release, so a
   moved tag would build a release from a revision nobody released. The bypass
@@ -29,8 +33,9 @@ applies it in the settings.
 - `releases.json` protects the `release/*` backport branches from deletion and
   force pushes, and requires linear history and signed commits.
 
-`make test-rulesets` fails when a pull request rule in these files drops one of
-the three review requirements.
+`make test-rulesets` fails when a file is not valid JSON, or when a pull request
+rule in `main.json` or `main-merge-queue.json` drops one of the three review
+requirements. It does not apply that to `org-main.json`.
 
 The tag file is also used in `kairos-io/hadron`. When a ruleset changes in the
 settings, change its file in the same pull request.
