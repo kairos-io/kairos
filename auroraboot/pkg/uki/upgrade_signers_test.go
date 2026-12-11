@@ -67,6 +67,57 @@ var _ = Describe("upgrade signers", func() {
 		Expect(st.Mode().Perm()).To(Equal(os.FileMode(0o644)))
 	})
 
+	Describe("symlinks in the rootfs", func() {
+		var outside string
+
+		BeforeEach(func() {
+			outside = GinkgoT().TempDir()
+		})
+
+		It("does not follow an absolute symlink at etc/kairos out of the rootfs", func() {
+			Expect(os.MkdirAll(filepath.Join(rootfs, "etc"), 0o755)).To(Succeed())
+			Expect(os.Symlink(outside, filepath.Join(rootfs, "etc", "kairos"))).To(Succeed())
+			// The build either fails or writes inside the root; it never writes outside.
+			_ = writeUpgradeSigners(rootfs, []string{fpA})
+			entries, err := os.ReadDir(outside)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(entries).To(BeEmpty())
+		})
+
+		It("replaces a symlink at the list path with a regular file and leaves its target alone", func() {
+			target := filepath.Join(outside, "shadow")
+			Expect(os.WriteFile(target, []byte("root:x\n"), 0o600)).To(Succeed())
+			Expect(os.MkdirAll(filepath.Dir(signersPath()), 0o755)).To(Succeed())
+			Expect(os.Symlink(target, signersPath())).To(Succeed())
+
+			Expect(writeUpgradeSigners(rootfs, []string{fpA})).To(Succeed())
+
+			data, err := os.ReadFile(target)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(string(data)).To(Equal("root:x\n"))
+			st, err := os.Stat(target)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(st.Mode().Perm()).To(Equal(os.FileMode(0o600)))
+			lst, err := os.Lstat(signersPath())
+			Expect(err).ToNot(HaveOccurred())
+			Expect(lst.Mode().IsRegular()).To(BeTrue())
+			list, err := os.ReadFile(signersPath())
+			Expect(err).ToNot(HaveOccurred())
+			Expect(string(list)).To(ContainSubstring(fpA))
+		})
+
+		It("follows a relative symlink at etc that stays inside the rootfs", func() {
+			Expect(os.MkdirAll(filepath.Join(rootfs, "usr", "etc"), 0o755)).To(Succeed())
+			Expect(os.Symlink("usr/etc", filepath.Join(rootfs, "etc"))).To(Succeed())
+
+			Expect(writeUpgradeSigners(rootfs, []string{fpA})).To(Succeed())
+
+			data, err := os.ReadFile(filepath.Join(rootfs, "usr", "etc", "kairos", "upgrade-signers"))
+			Expect(err).ToNot(HaveOccurred())
+			Expect(string(data)).To(ContainSubstring(fpA))
+		})
+	})
+
 	Describe("option validation", func() {
 		base := func() Options {
 			dir := GinkgoT().TempDir()

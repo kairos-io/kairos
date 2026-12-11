@@ -466,16 +466,32 @@ func writeUpgradeSigners(rootfs string, fingerprints []string) error {
 		seen[n] = true
 		b.WriteString(n + "\n")
 	}
-	path := filepath.Join(rootfs, signatures.UpgradeSignersFile)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return fmt.Errorf("creating %s: %w", filepath.Dir(path), err)
+	// The rootfs comes from an image that is not trusted, so every operation
+	// goes through a root that refuses to leave the rootfs, whatever symlinks
+	// the image contains.
+	root, err := os.OpenRoot(rootfs)
+	if err != nil {
+		return fmt.Errorf("opening rootfs %s: %w", rootfs, err)
 	}
-	if err := os.WriteFile(path, []byte(b.String()), 0o644); err != nil {
-		return fmt.Errorf("writing %s: %w", path, err)
+	defer root.Close()
+
+	rel := strings.TrimPrefix(signatures.UpgradeSignersFile, "/")
+	if err := root.MkdirAll(filepath.Dir(rel), 0o755); err != nil {
+		return fmt.Errorf("creating %s in %s: %w", filepath.Dir(rel), rootfs, err)
+	}
+	// A symlink at the final path is replaced by a regular file instead of
+	// being written through.
+	if st, err := root.Lstat(rel); err == nil && st.Mode()&os.ModeSymlink != 0 {
+		if err := root.Remove(rel); err != nil {
+			return fmt.Errorf("removing symlink %s in %s: %w", rel, rootfs, err)
+		}
+	}
+	if err := root.WriteFile(rel, []byte(b.String()), 0o644); err != nil {
+		return fmt.Errorf("writing %s in %s: %w", rel, rootfs, err)
 	}
 	// WriteFile keeps the mode of an existing file and applies the umask to a new one.
-	if err := os.Chmod(path, 0o644); err != nil {
-		return fmt.Errorf("setting mode of %s: %w", path, err)
+	if err := root.Chmod(rel, 0o644); err != nil {
+		return fmt.Errorf("setting mode of %s in %s: %w", rel, rootfs, err)
 	}
 	return nil
 }
