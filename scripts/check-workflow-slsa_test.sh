@@ -67,6 +67,13 @@ check "rule 3: an allowlist entry without a reason" fail "$FIX/allowlist-no-reas
 check "rule 3: an allowlist entry that matches no job" fail "$FIX/allowlist-stale" "$FIX/allowlist-stale/allowlist.yml" \
   "matches no job that holds id-token: write without signing"
 
+check "rule 3: cosign verify and cosign-installer do not count as signing" fail "$FIX/rule3-verify-fail" "" \
+  "verify.yaml: job 'verify-only' (rule 3"
+
+check "rule 5: a reusable workflow without permissions" fail "$FIX/rule5-fail" "" \
+  "no-permissions.yaml: (rule 5, reusable-needs-permissions)" "Add permissions: {}"
+check "rule 5: a reusable workflow with permissions, and a plain one" pass "$FIX/rule5-pass" ""
+
 check "rule 4: docker.sock in a run block with id-token" fail "$FIX/rule4-fail" "" \
   "socket.yaml: job 'build-and-sign' (rule 4, no-socket-with-id-token)" "sign in a separate job"
 check "rule 4: docker.sock in container volumes with id-token" fail "$FIX/rule4-fail" "" "container-volume.yaml: job 'build-and-sign' (rule 4"

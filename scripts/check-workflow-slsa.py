@@ -22,16 +22,25 @@ Rules
      nothing, so there is nothing for provenance to describe.
   3  id-token-only-for-signing: a job with `id-token: write` (set on the job,
      or inherited from the workflow when the job sets no `permissions`) must
-     either have a step that uses cosign, actions/attest-build-provenance or
-     actions/attest, or only call a reusable workflow (`uses:` on the job and
+     either have a step that signs or attests (a `run:` block with `cosign
+     sign`, `cosign sign-blob`, `cosign attest` or `cosign attest-blob`, or a
+     step using actions/attest-build-provenance or actions/attest), or only call a reusable workflow (`uses:` on the job and
      no steps), because a caller has to grant what the callee needs. Any other
      job must be named in the allowlist. A build job that holds the OIDC token
-     lets build steps reach the signing identity.
+     lets build steps reach the signing identity. `cosign verify` and
+     sigstore/cosign-installer do not count: verifying needs no token.
   4  no-socket-with-id-token: a job with `id-token: write` must not mount
      docker.sock (a `-v`, `--volume` or `--mount` of it in a `run:` block, or
      in the job's container or services volumes). A container that can talk to
      the host's Docker daemon can run anything next to the token. This rule has
-     no allowlist.
+     no allowlist. Limit: it reads the workflow files only. A mount inside a
+     script that a step calls (scripts/build-iso.sh, for example) is not seen,
+     so a pass is not a guarantee that no such job mounts the socket.
+  5  reusable-needs-permissions: a workflow that has a `workflow_call` trigger
+     must declare `permissions:` at the top level. Without it, a job that sets
+     none inherits the caller's permissions, id-token: write included, and rule
+     3 cannot see that in the file on its own. `permissions: {}` is a valid
+     declaration.
 
 Allowlist format (for rule 3 only), a YAML list. Each entry names a job and the
 reason it holds `id-token: write` without signing:
@@ -50,8 +59,10 @@ import sys
 
 import yaml
 
-SIGNING_USES = ("actions/attest-build-provenance", "actions/attest@", "actions/attest/", "sigstore/cosign-installer")
-SIGNING_RUN = re.compile(r"(^|[^\w-])cosign\s")
+SIGNING_USES = ("actions/attest-build-provenance", "actions/attest@", "actions/attest/")
+# Only commands that need the OIDC token. `cosign verify` and installing cosign
+# do not, so they do not make a job a signing job.
+SIGNING_RUN = re.compile(r"(^|[^\w-])cosign\s+(sign|sign-blob|attest|attest-blob)\b")
 PROVENANCE_FALSE_RUN = re.compile(r"provenance[=\s]+false\b|provenance=false\b", re.I)
 SOCKET_MOUNT = re.compile(r"(-v|--volume|--mount)[=\s]+\S*docker\.sock|source=\S*docker\.sock")
 
@@ -125,6 +136,14 @@ def check_file(path, name, allowed, used, errors):
         workflow = yaml.safe_load(f)
     if not isinstance(workflow, dict):
         return
+    # PyYAML reads the `on` key as True.
+    triggers = workflow.get("on", workflow.get(True))
+    is_reusable = (isinstance(triggers, dict) and "workflow_call" in triggers) or triggers == "workflow_call" \
+        or (isinstance(triggers, list) and "workflow_call" in triggers)
+    if is_reusable and "permissions" not in workflow:
+        errors.append(f"{name}: (rule 5, reusable-needs-permissions): the workflow can be called and has no top-level permissions:. "
+                      "Add permissions: {} (or the permissions every job needs), so a job without its own permissions "
+                      "does not inherit the caller's, id-token: write included.")
     for job_id, job in (workflow.get("jobs") or {}).items():
         if not isinstance(job, dict):
             continue
@@ -165,8 +184,8 @@ def check_file(path, name, allowed, used, errors):
         if (name, job_id) in allowed:
             used.add((name, job_id))
             continue
-        errors.append(f"{where} (rule 3, id-token-only-for-signing): the job holds id-token: write but has no step that uses cosign, "
-                      "actions/attest-build-provenance or actions/attest, and does not only call a reusable workflow. "
+        errors.append(f"{where} (rule 3, id-token-only-for-signing): the job holds id-token: write but has no step that signs or attests "
+                      "(cosign sign, cosign attest, actions/attest-build-provenance, actions/attest), and does not only call a reusable workflow. "
                       "Remove id-token: write from it, move the signing to a separate job, or add the job with a reason to the allowlist.")
 
 
