@@ -1609,6 +1609,7 @@ jobs:
           file: ${{ env.DOCKERFILE_IMG_PATH }}
           platforms: linux/${{ inputs.arch }}
           push: true
+          provenance: mode=max
           tags: ${{ steps.setup.outputs.image_tag }}-img
           build-args: |
             ARTIFACT=${{ env.RAW_ARTIFACT }}
