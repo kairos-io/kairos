@@ -268,7 +268,20 @@ func requireUpgradeSigner(cfg *sdkConfig.Config, bootedEfi, noroleEfi string) er
 	if err != nil {
 		return fmt.Errorf("cannot identify the signer of %s: %w", noroleEfi, err)
 	}
-	if _, ok := signatures.SignerPermitted(bootedCerts, targetCerts, allowed); ok {
+	if cert, ok := signatures.SignerPermitted(bootedCerts, targetCerts, allowed); ok {
+		fp := signatures.Fingerprint(cert)
+		viaBooted := false
+		for _, b := range bootedCerts {
+			if signatures.Fingerprint(b) == fp {
+				viaBooted = true
+				break
+			}
+		}
+		if viaBooted {
+			cfg.Logger.Infof("upgrade accepted: %s is signed by the booted signer %q (SHA-256 %s)", noroleEfi, cert.Subject.String(), fp)
+		} else {
+			cfg.Logger.Infof("upgrade accepted: %s is signed by %q (SHA-256 %s), listed in %s", noroleEfi, cert.Subject.String(), fp, signersFile)
+		}
 		return nil
 	}
 	return fmt.Errorf(

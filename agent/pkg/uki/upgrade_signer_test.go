@@ -1,6 +1,7 @@
 package uki
 
 import (
+	"bytes"
 	"crypto/x509"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"github.com/kairos-io/kairos/v4/internal/testartifacts"
 	"github.com/kairos-io/kairos/v4/sdk/signatures"
 	sdkConfig "github.com/kairos-io/kairos/v4/sdk/types/config"
+	sdkLogger "github.com/kairos-io/kairos/v4/sdk/types/logger"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -26,6 +28,7 @@ var _ = Describe("requireUpgradeSigner", func() {
 		fs      vfs.FS
 		cleanup func()
 		cfg     *sdkConfig.Config
+		logBuf  *bytes.Buffer
 		keyA    *testartifacts.KeyPair
 		keyB    *testartifacts.KeyPair
 		unsign  []byte
@@ -71,7 +74,8 @@ var _ = Describe("requireUpgradeSigner", func() {
 		Expect(err).ToNot(HaveOccurred())
 		unsign = testartifacts.MinimalPE(testartifacts.PEOptions{})
 
-		cfg = &sdkConfig.Config{Fs: fs}
+		logBuf = &bytes.Buffer{}
+		cfg = &sdkConfig.Config{Fs: fs, Logger: sdkLogger.NewBufferLogger(logBuf)}
 	})
 
 	AfterEach(func() { cleanup() })
@@ -102,6 +106,29 @@ var _ = Describe("requireUpgradeSigner", func() {
 		Expect(requireUpgradeSigner(cfg, bootedEfi, noroleEfi)).To(Succeed())
 	})
 
+	It("logs that the booted signer accepted the upgrade", func() {
+		writeDB(keyA)
+		writeEfi(bootedEfi, keyA)
+		writeEfi(noroleEfi, keyA)
+		Expect(requireUpgradeSigner(cfg, bootedEfi, noroleEfi)).To(Succeed())
+		out := logBuf.String()
+		Expect(out).To(ContainSubstring("signed by the booted signer"))
+		Expect(out).To(ContainSubstring("upgrade signer A"))
+		Expect(out).To(ContainSubstring(signatures.Fingerprint(keyA.Cert)))
+	})
+
+	It("logs the list path when a listed signer accepted the upgrade", func() {
+		writeDB(keyA, keyB)
+		writeEfi(bootedEfi, keyA)
+		writeEfi(noroleEfi, keyB)
+		writeList(signatures.Fingerprint(keyB.Cert) + "\n")
+		Expect(requireUpgradeSigner(cfg, bootedEfi, noroleEfi)).To(Succeed())
+		out := logBuf.String()
+		Expect(out).To(ContainSubstring("listed in " + signatures.UpgradeSignersFile))
+		Expect(out).To(ContainSubstring("upgrade signer B"))
+		Expect(out).To(ContainSubstring(signatures.Fingerprint(keyB.Cert)))
+	})
+
 	It("refuses when the list names a different fingerprint", func() {
 		other, err := testartifacts.NewKeyPair("upgrade signer C")
 		Expect(err).ToNot(HaveOccurred())
@@ -109,7 +136,12 @@ var _ = Describe("requireUpgradeSigner", func() {
 		writeEfi(bootedEfi, keyA)
 		writeEfi(noroleEfi, keyB)
 		writeList(signatures.Fingerprint(other.Cert) + "\n")
-		Expect(requireUpgradeSigner(cfg, bootedEfi, noroleEfi)).To(HaveOccurred())
+		err = requireUpgradeSigner(cfg, bootedEfi, noroleEfi)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("refusing to upgrade"))
+		Expect(err.Error()).To(ContainSubstring("upgrade signer A"))
+		Expect(err.Error()).To(ContainSubstring("upgrade signer B"))
+		Expect(err.Error()).To(ContainSubstring(signatures.UpgradeSignersFile))
 	})
 
 	It("refuses a listed signer that is not in db", func() {
@@ -129,7 +161,7 @@ var _ = Describe("requireUpgradeSigner", func() {
 		Expect(requireUpgradeSigner(cfg, bootedEfi, noroleEfi)).To(Succeed())
 	})
 
-	It("refuses a malformed list line before touching the images", func() {
+	It("refuses a malformed list line with the file and line in the error and leaves the images unmodified", func() {
 		writeDB(keyA, keyB)
 		writeEfi(bootedEfi, keyA)
 		writeEfi(noroleEfi, keyB)
@@ -171,7 +203,12 @@ var _ = Describe("requireUpgradeSigner", func() {
 		writeDB(keyA, keyB)
 		writeEfi(bootedEfi, keyA)
 		writeEfi(noroleEfi, keyB, keyC)
-		Expect(requireUpgradeSigner(cfg, bootedEfi, noroleEfi)).To(HaveOccurred())
+		err = requireUpgradeSigner(cfg, bootedEfi, noroleEfi)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("refusing to upgrade"))
+		Expect(err.Error()).To(ContainSubstring("upgrade signer A"))
+		Expect(err.Error()).To(ContainSubstring("upgrade signer B"))
+		Expect(err.Error()).To(ContainSubstring(signatures.UpgradeSignersFile))
 	})
 
 	Context("under Kubernetes with the node's root at HOST_DIR", func() {
@@ -191,7 +228,11 @@ var _ = Describe("requireUpgradeSigner", func() {
 
 		It("ignores the list of the image being installed at the plain /etc", func() {
 			writeList(signatures.Fingerprint(keyB.Cert) + "\n")
-			Expect(requireUpgradeSigner(cfg, bootedEfi, noroleEfi)).To(HaveOccurred())
+			err := requireUpgradeSigner(cfg, bootedEfi, noroleEfi)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("refusing to upgrade"))
+			Expect(err.Error()).To(ContainSubstring("upgrade signer B"))
+			Expect(err.Error()).To(ContainSubstring(signatures.UpgradeSignersFile))
 		})
 	})
 })
