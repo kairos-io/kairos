@@ -46,6 +46,7 @@ check "rule 2: push: true without provenance" fail "$FIX/rule2-fail" "" \
   "push-true.yaml: job 'build' (rule 2, push-needs-provenance)" "Add provenance: mode=max"
 check "rule 2: push: expression without provenance" fail "$FIX/rule2-fail" "" "push-expression.yaml: job 'build' (rule 2"
 check "rule 2: push=true in outputs without provenance" fail "$FIX/rule2-fail" "" "push-output.yaml: job 'build' (rule 2"
+check "rule 2: type=registry in outputs without provenance" fail "$FIX/rule2-fail" "" "push-registry-output.yaml: job 'build' (rule 2"
 check "rule 2: pushing with provenance, and not pushing" pass "$FIX/rule2-pass" ""
 
 check "rule 3: id-token on a job that does not sign" fail "$FIX/rule3-fail" "" \
@@ -69,6 +70,12 @@ check "rule 3: an allowlist entry that matches no job" fail "$FIX/allowlist-stal
 
 check "rule 3: cosign verify and cosign-installer do not count as signing" fail "$FIX/rule3-verify-fail" "" \
   "verify.yaml: job 'verify-only' (rule 3"
+
+check "rule 3: a commented-out cosign sign does not count" fail "$FIX/rule3-commented-fail" "" "commented.yaml: job 'build' (rule 3"
+check "rule 3: an allowlist entry with an empty reason value" fail "$FIX/allowlist-null-reason" "$FIX/allowlist-null-reason/allowlist.yml" \
+  "entry 1 has no reason"
+check "rule 4: -v with an attached argument" fail "$FIX/rule4-fail" "" "attached-short-option.yaml: job 'build-and-sign' (rule 4"
+check "rule 4: --volume with a backslash-newline" fail "$FIX/rule4-fail" "" "continuation.yaml: job 'build-and-sign' (rule 4"
 
 check "rule 5: a reusable workflow without permissions" fail "$FIX/rule5-fail" "" \
   "no-permissions.yaml: (rule 5, reusable-needs-permissions)" "Add permissions: {}"

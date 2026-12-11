@@ -17,20 +17,23 @@ Rules
      `run:` block. Without provenance, a build leaves nothing that says how the
      artifact was made.
   2  push-needs-provenance: a `docker/build-push-action` step that pushes
-     (`push: true`, a `push:` expression, or `push=true` in `outputs:`) must set
+     (`push: true`, a `push:` expression, or `push=true` or `type=registry` in
+     `outputs:`, which is what `push` stands for) must set
      `provenance`. A step that does not push is out of scope: it publishes
      nothing, so there is nothing for provenance to describe.
   3  id-token-only-for-signing: a job with `id-token: write` (set on the job,
      or inherited from the workflow when the job sets no `permissions`) must
      either have a step that signs or attests (a `run:` block with `cosign
      sign`, `cosign sign-blob`, `cosign attest` or `cosign attest-blob`, or a
-     step using actions/attest-build-provenance or actions/attest), or only call a reusable workflow (`uses:` on the job and
-     no steps), because a caller has to grant what the callee needs. Any other
+     step using actions/attest-build-provenance or actions/attest; commented-out
+     lines do not count), or only call a reusable workflow (`uses:` on the job
+     and no steps), because a caller has to grant what the callee needs. Any other
      job must be named in the allowlist. A build job that holds the OIDC token
      lets build steps reach the signing identity. `cosign verify` and
      sigstore/cosign-installer do not count: verifying needs no token.
   4  no-socket-with-id-token: a job with `id-token: write` must not mount
-     docker.sock (a `-v`, `--volume` or `--mount` of it in a `run:` block, or
+     docker.sock (a `-v`, `--volume` or `--mount` of it in a `run:` block, with the
+     argument attached or detached and shell continuations joined, or
      in the job's container or services volumes). A container that can talk to
      the host's Docker daemon can run anything next to the token. This rule has
      no allowlist. Limit: it reads the workflow files only. A mount inside a
@@ -64,7 +67,16 @@ SIGNING_USES = ("actions/attest-build-provenance", "actions/attest@", "actions/a
 # do not, so they do not make a job a signing job.
 SIGNING_RUN = re.compile(r"(^|[^\w-])cosign\s+(sign|sign-blob|attest|attest-blob)\b")
 PROVENANCE_FALSE_RUN = re.compile(r"provenance[=\s]+false\b|provenance=false\b", re.I)
-SOCKET_MOUNT = re.compile(r"(-v|--volume|--mount)[=\s]+\S*docker\.sock|source=\S*docker\.sock")
+# -v/path (attached argument), -v path, --volume=path, --volume path, and the
+# source= or src= of a --mount.
+SOCKET_MOUNT = re.compile(r"(?<![\w-])(-v|--volume)(=|\s*)\S*docker\.sock|(source|src)=\S*docker\.sock")
+PUSHING_OUTPUT = re.compile(r"push=true|type=registry")
+
+
+def shell_text(run):
+    """A run block as the shell reads it: continuations joined, comment lines dropped."""
+    joined = re.sub(r"\\\n\s*", " ", str(run or ""))
+    return "\n".join(line for line in joined.splitlines() if not line.lstrip().startswith("#"))
 
 
 def is_false(value):
@@ -91,7 +103,7 @@ def is_signing_job(job):
         uses = str(step.get("uses", ""))
         if uses.startswith(SIGNING_USES):
             return True
-        if SIGNING_RUN.search(str(step.get("run", ""))):
+        if SIGNING_RUN.search(shell_text(step.get("run"))):
             return True
     return False
 
@@ -102,7 +114,7 @@ def is_caller_only(job):
 
 def mounts_socket(job):
     for step in steps_of(job):
-        if SOCKET_MOUNT.search(str(step.get("run", ""))):
+        if SOCKET_MOUNT.search(shell_text(step.get("run"))):
             return True
     volumes = list((job.get("container") or {}).get("volumes") or []) if isinstance(job.get("container"), dict) else []
     for svc in (job.get("services") or {}).values():
@@ -122,7 +134,8 @@ def load_allowlist(path, errors):
         return entries
     for i, entry in enumerate(data, 1):
         entry = entry if isinstance(entry, dict) else {}
-        missing = [k for k in ("workflow", "job", "reason") if not str(entry.get(k, "")).strip()]
+        missing = [k for k in ("workflow", "job", "reason")
+                   if not (isinstance(entry.get(k), str) and entry[k].strip())]
         if missing:
             errors.append(f"{path}: entry {i} has no {', no '.join(missing)}. "
                           "Every entry needs a workflow, a job and the reason the job holds id-token: write.")
@@ -156,7 +169,7 @@ def check_file(path, name, allowed, used, errors):
                 errors.append(f"{where} (rule 1, no-provenance-false): step '{label}' sets provenance to false. "
                               "Remove it, or set provenance: mode=max, so the build records how it was made.")
         for step in steps_of(job):
-            if PROVENANCE_FALSE_RUN.search(str(step.get("run", ""))):
+            if PROVENANCE_FALSE_RUN.search(shell_text(step.get("run"))):
                 errors.append(f"{where} (rule 1, no-provenance-false): a run block passes provenance=false. "
                               "Remove the flag, or pass --provenance=mode=max.")
 
@@ -165,7 +178,7 @@ def check_file(path, name, allowed, used, errors):
             if not str(step.get("uses", "")).startswith("docker/build-push-action"):
                 continue
             with_ = step.get("with") or {}
-            pushes = is_true_or_expr(with_.get("push")) or bool(re.search(r"push=true", str(with_.get("outputs", ""))))
+            pushes = is_true_or_expr(with_.get("push")) or bool(PUSHING_OUTPUT.search(str(with_.get("outputs", ""))))
             if pushes and "provenance" not in with_:
                 errors.append(f"{where} (rule 2, push-needs-provenance): step '{step.get('name') or step['uses']}' pushes an image "
                               "and sets no provenance. Add provenance: mode=max to its with: block.")
