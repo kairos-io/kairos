@@ -36,8 +36,15 @@ tags() {
   while :; do
     body="$(curl -fsS --retry 3 --retry-all-errors \
       "$API/repository/$NAMESPACE/$1/tag/?limit=100&page=$page&onlyActiveTags=true&filter_tag_name=like:$2")" || return 1
-    jq -er '.tags[] | "\(.name) \(.manifest_digest)"' <<< "$body" || true
-    [[ "$(jq -er '.has_additional' <<< "$body")" == "true" ]] || break
+    # An empty tags array is a valid answer. Anything that is not an object
+    # with a tags array and a boolean has_additional is an error, so a bad
+    # page cannot cut the list short.
+    jq -e '(.tags | type == "array") and (.has_additional | type == "boolean")' <<< "$body" > /dev/null || {
+      echo "unreadable quay.io answer for $1 (page $page)" >&2
+      return 1
+    }
+    jq -r '.tags[] | "\(.name) \(.manifest_digest)"' <<< "$body"
+    [[ "$(jq -r '.has_additional' <<< "$body")" == "true" ]] || break
     page=$((page + 1))
   done
 }

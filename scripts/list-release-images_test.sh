@@ -78,6 +78,27 @@ tagfile ubuntu 1 false "v24.04-core-arm64-jetson-agx-orin-v4.9.1 12" "v24.04-cor
 check "lists the ubuntu images" pass v4.9.1 "ubuntu@$(d 12) reusable-factory.yaml"
 check "lists every ubuntu image" pass v4.9.1 "ubuntu@$(d 13) reusable-factory.yaml"
 tagfile ubuntu 1 false
+# Bad quay.io answers fail the listing, for a repository that is required
+# (hadron, second page) and for one that may have no image (ubuntu).
+good_ubuntu="$(cat "$work/fake/ubuntu.1.json")"
+good_hadron2="$(cat "$work/fake/hadron.2.json")"
+echo '{"tags":[{"name":"v0.6.3-core-amd64-generic-v4.9.1-uki"' > "$work/fake/hadron.2.json"
+check "a malformed second page fails" fail v4.9.1 "unreadable"
+echo '{"tags":[]}' > "$work/fake/hadron.2.json"
+check "a page without has_additional fails" fail v4.9.1 "unreadable"
+echo '{"has_additional":false}' > "$work/fake/hadron.2.json"
+check "a page without tags fails" fail v4.9.1 "unreadable"
+echo '{"tags":null,"has_additional":false}' > "$work/fake/hadron.2.json"
+check "a null tags value fails" fail v4.9.1 "unreadable"
+echo '{"tags":[],"has_additional":false}' > "$work/fake/hadron.2.json"
+check "an empty valid page is not an error" pass v4.9.1 "hadron@$(d 2)"
+echo "$good_hadron2" > "$work/fake/hadron.2.json"
+echo 'not json' > "$work/fake/ubuntu.1.json"
+check "a malformed answer for a repository that may have no image fails" fail v4.9.1 "unreadable"
+echo '{"tags":[],"has_additional":false}' > "$work/fake/ubuntu.1.json"
+check "an empty ubuntu answer is not an error" pass v4.9.1 "hadron@$(d 10)"
+echo "$good_ubuntu" > "$work/fake/ubuntu.1.json"
+
 check "a release with no OS image fails" fail v4.9.2 "has no image for v4.9.2"
 tagfile hadron 1 false "v0.6.3-core-amd64-generic-v4.9.1 2"
 rm "$work/fake/auroraboot.1.json"; check "an unreadable answer fails" fail v4.9.1 "could not list"

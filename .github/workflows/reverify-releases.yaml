@@ -11,7 +11,7 @@ name: reverify-releases
 # scripts/list-release-images.sh, because the lists the gate uses expire after
 # a day. A release whose images cannot be listed fails the check.
 #
-# The verification job reads and files issues. It holds no OIDC token, so it
+# The verification job reads releases and pull requests and files issues. It holds no OIDC token, so it
 # signs nothing. A second job posts to Slack when it fails.
 
 on:
@@ -44,6 +44,7 @@ jobs:
     permissions:
       contents: read
       issues: write
+      pull-requests: read  # gh pr list in list-supported-releases.sh
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
