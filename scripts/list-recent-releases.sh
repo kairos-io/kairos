@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
 #
-# Prints the release tags the weekly re-verification covers, one per line.
-# Part of kairos-io/kairos#215, item 5.2.
+# Prints the recent releases to re-check, one per line, for the weekly
+# re-verification. Part of kairos-io/kairos#215, item 5.2.
 #
-# Supported releases are the three highest final vX.Y.Z releases, plus the
-# final releases that an open pull request against a release/<tag> branch is
-# backporting to. The release/* branches are never deleted, so "the branch
-# exists" would select every release back to the ones that predate
-# attestations; an open backport is what makes an old line supported.
-# Releases below MIN_VERSION, the first one that carries attestations, are
+# This is not the support policy. SECURITY.md says only the latest release
+# receives fixes. The three highest final vX.Y.Z releases are a choice made for
+# this check: a tag can be re-pushed after a newer release came out, and the
+# few releases below the newest are where that is likely to go unseen. A final
+# release that an open backport pull request against a release/<tag> branch
+# targets is checked too, so that a backport line stays covered while work on
+# it is open. The release/* branches are never deleted, so "the branch exists"
+# would select every release back to the ones that predate attestations.
+# Releases below MIN_VERSION, the first release that carries attestations, are
 # never selected, whether they are among the highest or an open backport, and
 # the "three highest" are counted among the releases at or above it.
 #

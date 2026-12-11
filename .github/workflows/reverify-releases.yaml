@@ -1,13 +1,15 @@
 name: reverify-releases
 
 # Re-runs the attestation check of the release gate (scripts/verify-release-
-# attestations.sh, kairos-io/kairos#215, items 5.1 and 5.2) on the releases
-# that are still supported, and files an issue when something fails. It finds
+# attestations.sh, kairos-io/kairos#215, items 5.1 and 5.2) on the recent
+# releases, and files an issue when something fails. It finds
 # what the gate cannot: a tag re-pushed after the release, attestations lost
 # in a registry migration, and a changed signing identity.
 #
-# Supported releases are chosen by scripts/list-supported-releases.sh and the
-# images of a past release are read from quay.io by
+# The recent releases are chosen by scripts/list-recent-releases.sh. That is
+# not the support policy, which is in SECURITY.md (only the latest release
+# receives fixes); it is the set of releases worth re-checking, plus the ones
+# an open backport pull request targets. The images of a past release are read from quay.io by
 # scripts/list-release-images.sh, because the lists the gate uses expire after
 # a day. A release whose images cannot be listed fails the check.
 #
@@ -20,7 +22,7 @@ on:
   workflow_dispatch:
     inputs:
       releases:
-        description: 'Release tags to check, separated by spaces. Empty means the supported releases.'
+        description: 'Release tags to check, separated by spaces. Empty means the recent releases that scripts/list-recent-releases.sh selects.'
         type: string
         required: false
 
@@ -32,9 +34,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # The first release that carries attestations. Older ones have none, so
-  # checking them would fail for ever. Raise it only when a release is
-  # dropped from support; lower it never.
+  # The first release that carries attestations. Older releases have none, so
+  # checking them would fail for ever.
   MIN_VERSION: v4.9.1
   ISSUE_TITLE: 'Release attestation check failed'
 
@@ -44,7 +45,7 @@ jobs:
     permissions:
       contents: read
       issues: write
-      pull-requests: read  # gh pr list in list-supported-releases.sh
+      pull-requests: read  # gh pr list in list-recent-releases.sh
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -69,7 +70,7 @@ jobs:
             done
             tags="$REQUESTED"
           else
-            tags="$(scripts/list-supported-releases.sh | tr '\n' ' ')"
+            tags="$(scripts/list-recent-releases.sh | tr '\n' ' ')"
           fi
           if [[ -z "${tags// /}" ]]; then
             echo "::error::no release to check was found"

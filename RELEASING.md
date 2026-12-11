@@ -59,9 +59,12 @@ published.
    `-img` OCI image, because it is not attached to the release.
    The `reverify-releases` workflow runs the same check every Wednesday and on
    demand on the three highest final releases at or above `MIN_VERSION` (the
-   first release that carries attestations, set in the workflow) and on the
-   releases that an open pull request against a `release/<tag>` branch is
-   backporting to, if they are at or above it. It lists the images of a past
+   first release that carries attestations, set in the workflow) and on a
+   release that an open backport pull request against its `release/<tag>`
+   branch targets, so that a backport line stays covered while work on it is
+   open. These are the recent releases to re-check, not the support policy,
+   which is in `SECURITY.md` (only the latest release receives fixes). It
+   lists the images of a past
    release from the tags on quay.io: `kairos-init`, `kcrypt-challenger` and
    `auroraboot`, and the OS images in the `hadron` and `ubuntu` repositories
    (`OS_REPOS` in `scripts/list-release-images.sh`; a flavor repository added

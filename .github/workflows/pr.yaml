@@ -213,8 +213,8 @@ jobs:
         run: scripts/verify-release-attestations_test.sh
       - name: Test the release image listing
         run: scripts/list-release-images_test.sh
-      - name: Test the supported release selection
-        run: scripts/list-supported-releases_test.sh
+      - name: Test the recent release selection
+        run: scripts/list-recent-releases_test.sh
       - name: Test the edgevpn checksum verification
         run: scripts/prepare-kairos-init-binaries_test.sh
 

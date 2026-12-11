@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 #
-# Runs scripts/list-supported-releases.sh against a fake `gh` and checks the
+# Runs scripts/list-recent-releases.sh against a fake `gh` and checks the
 # releases it selects.
-# Usage: list-supported-releases_test.sh
+# Usage: list-recent-releases_test.sh
 
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SCRIPT="$ROOT/scripts/list-supported-releases.sh"
+SCRIPT="$ROOT/scripts/list-recent-releases.sh"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 failed=0
