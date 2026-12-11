@@ -209,6 +209,8 @@ jobs:
         run: scripts/auroraboot-release-values_test.sh
       - name: Test the factory base_image parsing
         run: scripts/factory-base-image_test.sh
+      - name: Test the ruleset files check
+        run: scripts/rulesets-check_test.sh
       - name: Test the release attestation verification
         run: scripts/verify-release-attestations_test.sh
       - name: Test the release image listing
