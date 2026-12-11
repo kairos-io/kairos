@@ -232,6 +232,23 @@ var _ = Describe("WriteProtected candidate order", func() {
 		})
 		Expect(WriteProtected()).To(BeFalse())
 	})
+
+	// A microvm guest has no Kairos disk, so there is no label to wait for.
+	It("does not probe on a microvm boot", func() {
+		setCmdline("root=/dev/vda ro rd.immucore.microvm rd.immucore.write_protected")
+		answerProbeWith(func(string) (bool, error) {
+			Fail("the probe ran on a microvm boot")
+			return false, nil
+		})
+		Expect(WriteProtected()).To(BeFalse())
+	})
+
+	// Forcing it would write the sentinel that skips the datasource stages,
+	// and the datasources are the only way configuration reaches the guest.
+	It("cannot be forced on a microvm boot", func() {
+		setCmdline("root=/dev/vda ro rd.immucore.microvm rd.immucore.write_protected=force")
+		Expect(WriteProtected()).To(BeFalse())
+	})
 })
 
 var _ = Describe("ReadOnlyMountOptions", func() {

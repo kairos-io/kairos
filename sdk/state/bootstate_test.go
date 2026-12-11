@@ -17,6 +17,9 @@ var _ = DescribeTable("getNonUKIBootState",
 	Entry("autoreset (statereset)", "root=LABEL=COS_RECOVERY vga=795 kairos.reset", AutoReset),
 	Entry("livecd", "root=live:LABEL=COS_LIVE ro", LiveCD),
 	Entry("livecd via netboot", "root=/dev/nfs netboot ip=dhcp", LiveCD),
+	Entry("microvm", "root=/dev/vda ro rd.immucore.microvm ip=10.0.0.2::10.0.0.1:255.255.255.0::eth0:off", MicroVM),
+	Entry("microvm wins over a live word", "root=/dev/vda ro netboot rd.immucore.microvm", MicroVM),
+	Entry("a longer word that starts like the microvm word", "root=LABEL=COS_ACTIVE rd.immucore.microvmx", Active),
 	// A cmdline with no known marker must NOT be reported as a false "active".
 	Entry("no marker => Unknown", "root=/dev/vda1 ro quiet", Unknown),
 )
@@ -88,6 +91,18 @@ var _ = Describe("DetectBootWithVFS", func() {
 		Expect(b).To(Equal(Active))
 	})
 
+	It("recognises a microvm boot, whatever other mode words are there", func() {
+		for _, cmdline := range []string{
+			"root=/dev/vda ro rd.immucore.microvm",
+			"root=/dev/vda ro rd.immucore.microvm kairos.ram",
+			"root=/dev/vda ro netboot rd.immucore.microvm",
+		} {
+			b, err := DetectBootWithVFS(withCmdline(cmdline))
+			Expect(err).ToNot(HaveOccurred())
+			Expect(b).To(Equal(MicroVM), cmdline)
+		}
+	})
+
 	It("returns an error (and Unknown) when /proc/cmdline is unreadable", func() {
 		fs, _, err := vfst.NewTestFS(map[string]interface{}{})
 		Expect(err).ToNot(HaveOccurred())
@@ -113,3 +128,19 @@ var _ = Describe("DetectWriteProtectedWithVFS", func() {
 		Expect(DetectWriteProtectedWithVFS(fs)).To(BeFalse())
 	})
 })
+
+// detectBoot asks this before it looks for Trusted Boot, so these words decide
+// the boot state there too.
+var _ = DescribeTable("bootStateBeforeUKI",
+	func(cmdline string, want Boot, decided bool) {
+		b, ok := bootStateBeforeUKI(cmdline)
+		Expect(ok).To(Equal(decided))
+		Expect(b).To(Equal(want))
+	},
+	Entry("microvm", "root=/dev/vda ro rd.immucore.microvm", MicroVM, true),
+	Entry("microvm wins over kairos.ram", "root=/dev/vda ro rd.immucore.microvm kairos.ram", MicroVM, true),
+	Entry("microvm wins over a Trusted Boot word", "root=/dev/vda ro rd.immucore.uki rd.immucore.microvm", MicroVM, true),
+	Entry("kairos.ram alone is Active", "root=live:LABEL=COS_LIVE ro kairos.ram", Active, true),
+	Entry("a Trusted Boot command line is left to the next check", "rd.immucore.uki console=ttyS0", Unknown, false),
+	Entry("an installed system is left to the labels", "root=LABEL=COS_ACTIVE ro", Unknown, false),
+)
