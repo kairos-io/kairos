@@ -31,6 +31,7 @@ import (
 	"github.com/kairos-io/kairos/auroraboot/pkg/utils"
 	goukiuki "github.com/kairos-io/go-ukify/pkg/uki"
 	"github.com/kairos-io/kairos/v4/agent/pkg/elemental"
+	"github.com/kairos-io/kairos/v4/sdk/signatures"
 	sdkImages "github.com/kairos-io/kairos/v4/sdk/types/images"
 	installtypes "github.com/kairos-io/kairos/v4/sdk/types/install"
 	"github.com/kairos-io/kairos/v4/sdk/types/logger"
@@ -43,6 +44,11 @@ import (
 
 // Options configures a UKI build.
 type Options struct {
+	// UpgradeSigners are SHA-256 fingerprints of certificates allowed to sign
+	// the next release. They are written to /etc/kairos/upgrade-signers in the
+	// rootfs, replacing any file of that name from the overlay.
+	UpgradeSigners []string
+
 	// Source is the container image source URI (e.g. "docker:kairos/core:vX",
 	// "oci:path", "dir:path"). Required.
 	Source string
@@ -291,6 +297,10 @@ func Build(opts Options) (err error) {
 		}
 	}
 
+	if err := writeUpgradeSigners(sourceDir, opts.UpgradeSigners); err != nil {
+		return err
+	}
+
 	kairosVersion, err := findKairosVersion(sourceDir)
 	if err != nil {
 		return err
@@ -435,6 +445,41 @@ func Build(opts Options) (err error) {
 	return nil
 }
 
+// writeUpgradeSigners writes the list of certificate fingerprints the agent
+// accepts as signers of the next release into the rootfs. An empty list leaves
+// the rootfs untouched.
+func writeUpgradeSigners(rootfs string, fingerprints []string) error {
+	if len(fingerprints) == 0 {
+		return nil
+	}
+	var b strings.Builder
+	b.WriteString("# SHA-256 fingerprints of certificates allowed to sign the next release\n")
+	seen := map[string]bool{}
+	for _, fp := range fingerprints {
+		n, err := signatures.NormalizeFingerprint(strings.TrimSpace(fp))
+		if err != nil {
+			return fmt.Errorf("invalid upgrade signer %q: %w", fp, err)
+		}
+		if seen[n] {
+			continue
+		}
+		seen[n] = true
+		b.WriteString(n + "\n")
+	}
+	path := filepath.Join(rootfs, signatures.UpgradeSignersFile)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("creating %s: %w", filepath.Dir(path), err)
+	}
+	if err := os.WriteFile(path, []byte(b.String()), 0o644); err != nil {
+		return fmt.Errorf("writing %s: %w", path, err)
+	}
+	// WriteFile keeps the mode of an existing file and applies the umask to a new one.
+	if err := os.Chmod(path, 0o644); err != nil {
+		return fmt.Errorf("setting mode of %s: %w", path, err)
+	}
+	return nil
+}
+
 func (o Options) validate() error {
 	if o.Source == "" {
 		return errors.New("uki.Build: Source is required")
@@ -450,6 +495,11 @@ func (o Options) validate() error {
 	}
 	if err := o.validateEntryFileNames(); err != nil {
 		return err
+	}
+	for _, fp := range o.UpgradeSigners {
+		if _, err := signatures.NormalizeFingerprint(strings.TrimSpace(fp)); err != nil {
+			return fmt.Errorf("invalid --upgrade-signer %q: %w", fp, err)
+		}
 	}
 
 	outputType := o.OutputType

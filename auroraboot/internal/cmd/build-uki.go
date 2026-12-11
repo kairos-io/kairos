@@ -52,6 +52,10 @@ var BuildUKICmd = cli.Command{
 			Aliases: []string{"o"},
 			Usage:   "Dir with files to be applied to the system rootfs. All the files under this dir will be copied into the rootfs of the uki respecting the directory structure under the dir.",
 		},
+		&wholeStringSliceFlag{cli.StringSliceFlag{
+			Name:  "upgrade-signer",
+			Usage: "SHA-256 fingerprint of a certificate allowed to sign the next release. The agent compares it with the db certificate that verifies the image. Repeatable. Written to /etc/kairos/upgrade-signers in the rootfs.",
+		}},
 		&cli.StringFlag{
 			Name:    "overlay-iso",
 			Aliases: []string{"i"},
@@ -218,6 +222,7 @@ func buildUKIOptions(ctx *cli.Context) (uki.Options, error) {
 		Name:                    ctx.String("name"),
 		OverlayRootfs:           ctx.String("overlay-rootfs"),
 		OverlayISO:              ctx.String("overlay-iso"),
+		UpgradeSigners:          wholeStringSliceValues(ctx, "upgrade-signer"),
 		BootBranding:            ctx.String("boot-branding"),
 		IncludeVersionInConfig:  ctx.Bool("include-version-in-config"),
 		IncludeCmdlineInConfig:  ctx.Bool("include-cmdline-in-config"),
