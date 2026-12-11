@@ -144,4 +144,54 @@ var _ = Describe("requireUpgradeSigner", func() {
 		Expect(err).ToNot(HaveOccurred())
 		Expect(after).To(Equal(before))
 	})
+	It("accepts booted A+B with new A", func() {
+		writeDB(keyA, keyB)
+		writeEfi(bootedEfi, keyA, keyB)
+		writeEfi(noroleEfi, keyA)
+		Expect(requireUpgradeSigner(cfg, bootedEfi, noroleEfi)).To(Succeed())
+	})
+
+	It("accepts booted A with new A+B", func() {
+		writeDB(keyA, keyB)
+		writeEfi(bootedEfi, keyA)
+		writeEfi(noroleEfi, keyA, keyB)
+		Expect(requireUpgradeSigner(cfg, bootedEfi, noroleEfi)).To(Succeed())
+	})
+
+	It("accepts booted A with new B+A", func() {
+		writeDB(keyA, keyB)
+		writeEfi(bootedEfi, keyA)
+		writeEfi(noroleEfi, keyB, keyA)
+		Expect(requireUpgradeSigner(cfg, bootedEfi, noroleEfi)).To(Succeed())
+	})
+
+	It("refuses booted A with new B+C when only B is in db and nothing is listed", func() {
+		keyC, err := testartifacts.NewKeyPair("upgrade signer C")
+		Expect(err).ToNot(HaveOccurred())
+		writeDB(keyA, keyB)
+		writeEfi(bootedEfi, keyA)
+		writeEfi(noroleEfi, keyB, keyC)
+		Expect(requireUpgradeSigner(cfg, bootedEfi, noroleEfi)).To(HaveOccurred())
+	})
+
+	Context("under Kubernetes with the node's root at HOST_DIR", func() {
+		BeforeEach(func() {
+			GinkgoT().Setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
+			GinkgoT().Setenv("HOST_DIR", "/host")
+			Expect(vfs.MkdirAll(fs, "/host/etc/kairos", 0o755)).To(Succeed())
+			writeDB(keyA, keyB)
+			writeEfi(bootedEfi, keyA)
+			writeEfi(noroleEfi, keyB)
+		})
+
+		It("honours a list under the host dir", func() {
+			Expect(fs.WriteFile("/host"+signatures.UpgradeSignersFile, []byte(signatures.Fingerprint(keyB.Cert)+"\n"), os.ModePerm)).To(Succeed())
+			Expect(requireUpgradeSigner(cfg, bootedEfi, noroleEfi)).To(Succeed())
+		})
+
+		It("ignores the list of the image being installed at the plain /etc", func() {
+			writeList(signatures.Fingerprint(keyB.Cert) + "\n")
+			Expect(requireUpgradeSigner(cfg, bootedEfi, noroleEfi)).To(HaveOccurred())
+		})
+	})
 })

@@ -10,6 +10,7 @@ import (
 	"github.com/kairos-io/kairos/v4/agent/pkg/elemental"
 	v1 "github.com/kairos-io/kairos/v4/agent/pkg/implementations/spec"
 	elementalUtils "github.com/kairos-io/kairos/v4/agent/pkg/utils"
+	k8sutils "github.com/kairos-io/kairos/v4/agent/pkg/utils/k8s"
 	events "github.com/kairos-io/kairos/v4/sdk/bus"
 	"github.com/kairos-io/kairos/v4/sdk/signatures"
 	"github.com/kairos-io/kairos/v4/sdk/state"
@@ -251,7 +252,11 @@ func requireSameSignerAsBooted(cfg *sdkConfig.Config, noroleEfi string) error {
 // listed in signatures.UpgradeSignersFile on cfg.Fs. Every certificate
 // considered must verify against the machine DB.
 func requireUpgradeSigner(cfg *sdkConfig.Config, bootedEfi, noroleEfi string) error {
-	allowed, err := signatures.ReadUpgradeSigners(cfg.Fs, signatures.UpgradeSignersFile)
+	// Under Kubernetes the agent can run inside the target image with the
+	// node's root mounted at HOST_DIR, where the plain /etc belongs to the
+	// image being installed and must not name its own signer.
+	signersFile := filepath.Join(k8sutils.GetHostDirForK8s(cfg.Fs), signatures.UpgradeSignersFile)
+	allowed, err := signatures.ReadUpgradeSigners(cfg.Fs, signersFile)
 	if err != nil {
 		return fmt.Errorf("refusing to upgrade: %w", err)
 	}
