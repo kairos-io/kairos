@@ -94,5 +94,21 @@ check "a release without an ISO fails" fail "kairos-linux-amd64.tar.gz checksums
 check "a release without a tarball fails" fail "kairos-core.iso" "" "$work/images.txt" "no release tarball"
 check "an empty image list fails" fail "$GOOD_ASSETS" "" "$work/no-images.txt" "no images"
 
+# FAILURES_FILE gets one line per failure, and nothing when all verify.
+: > "$work/failures"
+FAILURES_FILE="$work/failures" check "failures are written to FAILURES_FILE" fail "$GOOD_ASSETS" "kairos-core.iso" "$work/images.txt"
+if [[ "$(cat "$work/failures")" == *kairos-core.iso* && "$(wc -l < "$work/failures")" -eq 1 ]]; then
+  passed=$((passed + 1)); echo "ok   FAILURES_FILE names the failing ISO"
+else
+  failed=$((failed + 1)); echo "FAIL FAILURES_FILE content: $(cat "$work/failures")"
+fi
+: > "$work/failures"
+FAILURES_FILE="$work/failures" check "nothing is written when all verify" pass "$GOOD_ASSETS" "" "$work/images.txt"
+if [[ ! -s "$work/failures" ]]; then
+  passed=$((passed + 1)); echo "ok   FAILURES_FILE stays empty"
+else
+  failed=$((failed + 1)); echo "FAIL FAILURES_FILE content: $(cat "$work/failures")"
+fi
+
 echo "passed: $passed failed: $failed"
 [ "$failed" -eq 0 ]

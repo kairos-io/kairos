@@ -57,6 +57,23 @@ published.
    offered for approval. Checksum files and signature bundles are not checked
    on their own: the files they describe are. The RAW image is verified as the
    `-img` OCI image, because it is not attached to the release.
+   The `reverify-releases` workflow runs the same check every Wednesday and on
+   demand on the three highest final releases at or above `MIN_VERSION` (the
+   first release that carries attestations, set in the workflow) and on a
+   release that an open backport pull request against its `release/<tag>`
+   branch targets, so that a backport line stays covered while work on it is
+   open. These are the recent releases to re-check, not the support policy,
+   which is in `SECURITY.md` (only the latest release receives fixes). It
+   lists the images of a past
+   release from the tags on quay.io: `kairos-init`, `kcrypt-challenger` and
+   `auroraboot`, and the OS images in the `hadron` and `ubuntu` repositories
+   (`OS_REPOS` in `scripts/list-release-images.sh`; a flavor repository added
+   later is not seen until it is added there). Images deleted from quay.io are
+   not seen either. When anything fails it files an issue titled "Release
+   attestation check failed" in this repository, or comments on the open one,
+   and posts "Release attestation check failed" with the run link to Slack with
+   `SLACK_RELEASE_WEBHOOK`, like `notify-release-failure` (a warning when the
+   secret is empty).
    The factory (`reusable-factory.yaml`) attests the build provenance of each
    OS image it pushes, after the push and on the digest the registry holds. A
    `sign` job does it. It is the only job of the factory that holds an OIDC
