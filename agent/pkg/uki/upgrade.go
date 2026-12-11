@@ -135,16 +135,20 @@ func (i *UpgradeAction) writeArtifacts(e *elemental.Elemental, cleanup *utils.Cl
 		return err
 	}
 
-	// Above check answers "signed by SOMETHING in DB". For an upgrade
+	// The check above answers "signed by SOMETHING in DB". For an upgrade
 	// that is not enough: DB commonly holds several unrelated CAs, and
 	// any of them being trusted for boot does not mean any of them
-	// should be trusted to swap the Kairos system in place. The bar
-	// for an upgrade is stricter: the new .efi must be signed by the
-	// same cert that signs the currently-booted one, so an attacker
-	// with a different-but-DB-trusted key cannot substitute a
-	// malicious kairos-agent (which we would then extract from the
-	// .initrd and exec below). Refuse and unwind the norole set on
-	// mismatch.
+	// should be trusted to swap the Kairos system in place. The new .efi
+	// must carry a signature from a certificate that either signs the
+	// currently-booted .efi, or whose SHA-256 fingerprint is listed in
+	// the running image's /etc/kairos/upgrade-signers. That file is how a
+	// running image names the keys allowed to sign its successors, for
+	// example after a signing key rotation. Both kinds of certificate
+	// must also verify against the machine DB. An attacker with a
+	// different-but-DB-trusted key cannot substitute a malicious
+	// kairos-agent (which we would then extract from the .initrd and exec
+	// below). A malformed list refuses the upgrade too. Refuse and unwind
+	// the norole set on mismatch.
 	if err := requireSameSignerAsBootedFn(i.cfg, noroleEfi); err != nil {
 		cleanup.Push(func() error {
 			return removeArtifactSetWithRole(i.cfg.Fs, constants.UkiEfiDir, UnassignedArtifactRole)
@@ -223,12 +227,10 @@ type finalizeStage struct {
 // of hand-building a valid signed active.efi + DB under vfs.
 var requireSameSignerAsBootedFn = requireSameSignerAsBooted
 
-// requireSameSignerAsBooted refuses the upgrade if noroleEfi's Authenticode
-// signer is not the same cert that verifies the .efi the machine is
-// currently booted from. Being signed by "anything in DB" is not the
-// bar for an upgrade — see the block comment at the call site in Run
-// and the doc on signatures.VerifyingDBCerts. Called BEFORE rotation
-// so a refusal leaves the ESP unchanged.
+// requireSameSignerAsBooted looks up the .efi the machine is currently
+// booted from and hands it to requireUpgradeSigner. See the block comment
+// at the call site in Run. Called BEFORE rotation so a refusal leaves the
+// ESP unchanged.
 //
 // The reference file is picked from the current UKI boot role rather
 // than assumed to be active.efi: fallback boots from passive.efi or
@@ -241,7 +243,18 @@ func requireSameSignerAsBooted(cfg *sdkConfig.Config, noroleEfi string) error {
 		return fmt.Errorf("cannot identify the current UKI boot role for the signer-match check: %w", err)
 	}
 	bootedEfi := filepath.Join(constants.UkiEfiDir, "EFI", "Kairos", role+".efi")
+	return requireUpgradeSigner(cfg, bootedEfi, noroleEfi)
+}
 
+// requireUpgradeSigner refuses the upgrade unless noroleEfi carries a
+// signature from a certificate that signs bootedEfi or whose fingerprint is
+// listed in signatures.UpgradeSignersFile on cfg.Fs. Every certificate
+// considered must verify against the machine DB.
+func requireUpgradeSigner(cfg *sdkConfig.Config, bootedEfi, noroleEfi string) error {
+	allowed, err := signatures.ReadUpgradeSigners(cfg.Fs, signatures.UpgradeSignersFile)
+	if err != nil {
+		return fmt.Errorf("refusing to upgrade: %w", err)
+	}
 	bootedCerts, err := signatures.VerifyingDBCerts(cfg.Fs, bootedEfi)
 	if err != nil {
 		return fmt.Errorf("cannot identify the signer of the currently-booted %s: %w", bootedEfi, err)
@@ -250,17 +263,18 @@ func requireSameSignerAsBooted(cfg *sdkConfig.Config, noroleEfi string) error {
 	if err != nil {
 		return fmt.Errorf("cannot identify the signer of %s: %w", noroleEfi, err)
 	}
-	bootedCert, targetCert := bootedCerts[0], targetCerts[0]
-	if !signatures.SameSigner(bootedCert, targetCert) {
-		return fmt.Errorf(
-			"refusing to upgrade: %s is signed by %q but the currently-booted %s is signed by %q; "+
-				"an upgrade must be signed by the same key that signed the running system, "+
-				"having both keys in the machine DB is not sufficient",
-			noroleEfi, targetCert.Subject.String(),
-			bootedEfi, bootedCert.Subject.String(),
-		)
+	if _, ok := signatures.SignerPermitted(bootedCerts, targetCerts, allowed); ok {
+		return nil
 	}
-	return nil
+	return fmt.Errorf(
+		"refusing to upgrade: %s is signed by %q but the currently-booted %s is signed by %q; "+
+			"an upgrade must be signed by the same key that signed the running system, "+
+			"or by a key whose SHA-256 fingerprint the running system lists in %s; "+
+			"having both keys in the machine DB is not sufficient",
+		noroleEfi, targetCerts[0].Subject.String(),
+		bootedEfi, bootedCerts[0].Subject.String(),
+		signatures.UpgradeSignersFile,
+	)
 }
 
 // currentUkiBootRole returns the UKI loader-entry role name of the .efi

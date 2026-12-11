@@ -3,9 +3,7 @@ package signatures
 import (
 	"bytes"
 	"crypto"
-	"crypto/sha256"
 	"crypto/x509"
-	"encoding/hex"
 	"fmt"
 	iofs "io/fs"
 	"os"
@@ -122,17 +120,4 @@ func verifyAuthenticodeSignature(binary *authenticode.PECOFFBinary, sig *signatu
 	}
 	ok, _ := auth.Pkcs.Verify(cert)
 	return ok
-}
-
-// SameSigner reports whether two x509 certs share the same DER encoding
-// (SHA-256 fingerprint match). Used to enforce that an upgrade .efi was
-// signed by the exact cert that signed the currently-booted .efi, rather
-// than by any-cert-in-DB.
-func SameSigner(a, b *x509.Certificate) bool {
-	if a == nil || b == nil {
-		return false
-	}
-	ha := sha256.Sum256(a.Raw)
-	hb := sha256.Sum256(b.Raw)
-	return hex.EncodeToString(ha[:]) == hex.EncodeToString(hb[:])
 }
