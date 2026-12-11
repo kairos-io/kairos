@@ -17,6 +17,14 @@ name: UKI qemu test
 # (non Trusted Boot) ISO of the same run inside it (build-uki
 # --standard-iso), and boots it with Secure Boot off and no TPM. It
 # asserts that the machine falls back to the standard installer.
+#
+# The signer-rotation cell builds its own UKI ISO and two upgrade images
+# from the fresh OS image. The ISO is signed by the test db key and
+# enrolls both that certificate and a second, newly generated one in
+# db. Release 1 is signed by the test db key and lists the second
+# certificate in /etc/kairos/upgrade-signers; release 2 is signed by
+# the second key. The spec checks that the installed system refuses
+# release 2 and accepts it after it runs release 1.
 
 on:
   workflow_call:
@@ -46,7 +54,7 @@ on:
         required: true
 
       test:
-        description: 'ginkgo label filter: install-upgrade, boot-assessment or standard-fallback'
+        description: 'ginkgo label filter: install-upgrade, boot-assessment, standard-fallback or signer-rotation'
         type: string
         required: true
 
@@ -239,8 +247,9 @@ jobs:
         # it downloads the UKI ISO artifact from GitHub Actions
         # storage and pulls no container images.
         # standard-fallback pulls the fresh trusted-boot OS image to
-        # rebuild the UKI ISO from it.
-        if: inputs.test == 'install-upgrade' || inputs.test == 'standard-fallback'
+        # rebuild the UKI ISO from it. signer-rotation pulls it and pushes
+        # two upgrade images.
+        if: inputs.test == 'install-upgrade' || inputs.test == 'standard-fallback' || inputs.test == 'signer-rotation'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
         with:
           registry: ghcr.io
@@ -287,11 +296,12 @@ jobs:
           echo "IMAGE_NAME=${PREFIX}:${FLAVOR}-${FLAVOR_RELEASE}-${VARIANT}-${ARCH}-${MODEL}${K8S}-${VERSION}-uki" >> "$GITHUB_ENV"
 
       - name: Download UKI ISO artifact
-        # standard-fallback builds its own UKI ISO below. The ISO goes to
+        # standard-fallback and signer-rotation build their own UKI ISO
+        # below. The ISO goes to
         # the runner's temporary directory, not the checkout, so that it
         # cannot overwrite anything that later steps run (CodeQL
         # actions/artifact-poisoning). Run tests moves it into build/.
-        if: inputs.test != 'standard-fallback'
+        if: inputs.test != 'standard-fallback' && inputs.test != 'signer-rotation'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           name: kairos-${{ steps.split.outputs.flavor }}-${{ steps.split.outputs.flavor_release }}-${{ inputs.variant }}-${{ inputs.arch }}-${{ inputs.model }}-uki.iso.zip
@@ -302,27 +312,27 @@ jobs:
       # runner's temporary directory so that it cannot overwrite anything
       # in the checkout that later steps run.
       - name: Download test keys
-        if: inputs.test == 'install-upgrade' || inputs.test == 'standard-fallback'
+        if: inputs.test == 'install-upgrade' || inputs.test == 'standard-fallback' || inputs.test == 'signer-rotation'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           name: kairos-${{ steps.split.outputs.flavor }}-${{ steps.split.outputs.flavor_release }}-${{ inputs.variant }}-${{ inputs.arch }}-${{ inputs.model }}-uki.test-keys
           path: ${{ runner.temp }}/test-keys
 
       - name: Set up Docker Buildx
-        if: inputs.test == 'install-upgrade'
+        if: inputs.test == 'install-upgrade' || inputs.test == 'signer-rotation'
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
         with:
           driver-opts: network=host
 
       - name: Download the AuroraBoot image
-        if: inputs.test == 'install-upgrade' || inputs.test == 'standard-fallback'
+        if: inputs.test == 'install-upgrade' || inputs.test == 'standard-fallback' || inputs.test == 'signer-rotation'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           name: ${{ inputs.auroraboot_artifact }}-${{ inputs.arch }}
           path: ${{ runner.temp }}/auroraboot-image
 
       - name: Load the AuroraBoot image
-        if: inputs.test == 'install-upgrade' || inputs.test == 'standard-fallback'
+        if: inputs.test == 'install-upgrade' || inputs.test == 'standard-fallback' || inputs.test == 'signer-rotation'
         run: docker load -i "$RUNNER_TEMP/auroraboot-image/auroraboot-image.tar"
 
       - name: Build & push UKI upgrade image
@@ -430,9 +440,106 @@ jobs:
           # The Run tests step picks the ISO up by this name.
           mv "$(ls "$RUNNER_TEMP"/uki-iso/*.iso)" "$PWD/build/kairos-standard-fallback-uki.iso"
 
+      - name: Build signer rotation artifacts
+        # The second key set is generated here and never leaves the runner.
+        # The enrollment set is the test key set again, with the second db
+        # certificate added to db through genkey --custom-cert-dir, which
+        # reads a "db" and a "KEK" signature list from that directory.
+        id: rotation
+        if: inputs.test == 'signer-rotation'
+        env:
+          IMAGE_NAME: ${{ env.IMAGE_NAME }}
+          UPGRADE_IMAGE_REGISTRY: ${{ inputs.upgrade_image_registry }}
+        run: |
+          set -euo pipefail
+          keys="$RUNNER_TEMP/test-keys"
+          new="$RUNNER_TEMP/rotation-new-keys"
+          custom="$RUNNER_TEMP/rotation-custom-certs"
+          enroll="$RUNNER_TEMP/rotation-enroll-keys"
+          mkdir -p "$new" "$custom" "$enroll" "$PWD/build"
+
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -v "$new":/out \
+            auroraboot:ci genkey -e 30 -o /out kairos-test-new
+
+          cp "$new/db.esl" "$custom/db"
+          cp "$keys/KEK.esl" "$custom/KEK"
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -v "$keys":/keys:ro \
+            -v "$custom":/custom:ro \
+            -v "$enroll":/out \
+            auroraboot:ci genkey --existing-keys-dir /keys --custom-cert-dir /custom -o /out
+
+          fingerprint=$(sha256sum "$new/db.der" | cut -d' ' -f1)
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+
+          docker pull "$IMAGE_NAME"
+
+          # The installed image: signed by the test db key, no signer list.
+          iso_out="$RUNNER_TEMP/rotation-iso"
+          mkdir -p "$iso_out"
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -v "$iso_out":/result \
+            -v "$keys":/keys:ro \
+            -v "$enroll":/enroll:ro \
+            auroraboot:ci --debug build-uki \
+              --output-dir /result --output-type iso \
+              --public-keys /enroll \
+              --tpm-pcr-private-key /keys/tpm2-pcr-private.pem \
+              --sb-key /keys/db.key --sb-cert /keys/db.pem \
+              "docker:$IMAGE_NAME"
+          # The Run tests step picks the ISO up by this name.
+          mv "$(ls "$iso_out"/*.iso)" "$PWD/build/kairos-signer-rotation-uki.iso"
+
+          # build_release VERSION SIGNING_KEY_DIR [build-uki flags...]
+          # builds an upgrade image whose KAIROS_VERSION is VERSION,
+          # pushes it and prints its reference.
+          build_release() {
+            local version="$1" signing="$2"
+            shift 2
+            docker buildx build --load -t "rotation-base:$version" - >&2 <<EOF
+          FROM ${IMAGE_NAME}
+          RUN sed -i 's/^KAIROS_VERSION=.*/KAIROS_VERSION="$version"/' /etc/kairos-release
+          EOF
+            local out="$RUNNER_TEMP/rotation-$version"
+            mkdir -p "$out"
+            docker run --rm --network=host \
+              -v /var/run/docker.sock:/var/run/docker.sock \
+              -v "$out":/result \
+              -v "$keys":/keys:ro \
+              -v "$enroll":/enroll:ro \
+              -v "$signing":/signing:ro \
+              auroraboot:ci --debug build-uki \
+                --output-dir /result --output-type container \
+                --public-keys /enroll \
+                --tpm-pcr-private-key /keys/tpm2-pcr-private.pem \
+                --sb-key /signing/db.key --sb-cert /signing/db.pem \
+                "$@" \
+                "docker:rotation-base:$version" >&2
+            local image
+            image=$(docker load -i "$out"/*.tar | grep "Loaded image" \
+                      | awk -F: '{ st = index($0,":"); print substr($0,st+1) }' | xargs)
+            local rand
+            rand=$(head /dev/urandom | tr -dc a-z0-9 | head -c 7)
+            local pushed="${UPGRADE_IMAGE_REGISTRY}:signer-rotation-${version}-${rand}"
+            docker tag "$image" "$pushed" >&2
+            docker push "$pushed" >&2
+            echo "$pushed"
+          }
+
+          release1=$(build_release rotation-release-1 "$keys" --upgrade-signer "$fingerprint")
+          release2=$(build_release rotation-release-2 "$new")
+          {
+            echo "release1=$release1"
+            echo "release1_version=rotation-release-1"
+            echo "release2=$release2"
+            echo "release2_version=rotation-release-2"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Remove test keys
-        if: always() && (inputs.test == 'install-upgrade' || inputs.test == 'standard-fallback')
-        run: rm -rf "$RUNNER_TEMP/test-keys"
+        if: always() && (inputs.test == 'install-upgrade' || inputs.test == 'standard-fallback' || inputs.test == 'signer-rotation')
+        run: rm -rf "$RUNNER_TEMP/test-keys" "$RUNNER_TEMP/rotation-new-keys" "$RUNNER_TEMP/rotation-enroll-keys"
 
       - name: Find OVMF firmware
         id: find_ovmf
@@ -448,6 +555,11 @@ jobs:
           UKI_TEST: true
           TEST_LABEL: ${{ inputs.test }}
           SUITE_TIMEOUT: ${{ inputs.suite_timeout }}
+          SIGNER_ROTATION_RELEASE_1: ${{ steps.rotation.outputs.release1 }}
+          SIGNER_ROTATION_RELEASE_1_VERSION: ${{ steps.rotation.outputs.release1_version }}
+          SIGNER_ROTATION_RELEASE_2: ${{ steps.rotation.outputs.release2 }}
+          SIGNER_ROTATION_RELEASE_2_VERSION: ${{ steps.rotation.outputs.release2_version }}
+          SIGNER_ROTATION_NEW_FINGERPRINT: ${{ steps.rotation.outputs.fingerprint }}
         run: |
           set -euo pipefail
           mkdir -p "$PWD/build"
