@@ -18,6 +18,9 @@ The running image names the certificates that may sign the next release. The age
 - One SHA-256 fingerprint of a certificate's DER encoding per line. Hex digits, case-insensitive, colons allowed. Blank lines and lines starting with `#` are ignored.
 - A missing file or an empty file means no extra signers, which is today's behaviour.
 - A line that is not a valid fingerprint makes the agent refuse the upgrade with an error that names the file and the line. It does not skip the line, so a typo never turns into a silently different rule.
+- The fingerprint is that of the signing certificate itself, not of a CA above it. The agent compares it with the `db` certificate that verifies the image's signature, and that verification does not follow certificate chains. The signing certificate must therefore be enrolled in `db` itself. A certificate that only chains to a CA in `db` boots in the firmware but is not accepted by the agent. Compute the value with `openssl x509 -in cert.pem -outform der | sha256sum`.
+- Every certificate that signs the running image may sign its successor. A release that is additionally signed by a third-party key in `db` therefore lets that key sign the next release.
+- The guarantee that the list comes from the signed image holds only while `/etc/kairos` is on the root tmpfs. It does not hold when an operator puts `/etc/kairos` or `/etc` in `PERSISTENT_STATE_PATHS` or `CUSTOM_BIND_MOUNTS`, because the persisted copy is synced back without deleting and survives later releases. Those paths must not be persisted.
 - The agent reads the file from the running system. In UKI mode the root file system is a tmpfs filled from the signed initrd, so the file comes from the booted image. Running from the passive or recovery slot reads that slot's file, which matches the image the agent compares against today.
 
 ### The rule
@@ -61,7 +64,7 @@ Not covered: real vendor firmware, which may order timestamps differently or ref
 
 ### Build side
 
-AuroraBoot gets an option to put the list into the image through its existing rootfs overlay (`OverlayRootfs`). go-ukify does not change.
+AuroraBoot gets the option `build-uki --upgrade-signer`, which writes the list directly into the extracted rootfs after the overlay (`OverlayRootfs`) has been applied, replacing a copy of the file that came from the overlay. The write does not follow symlinks out of the rootfs, and the build fails when the file that ends up in the rootfs cannot be read. go-ukify does not change.
 
 ## Goals
 

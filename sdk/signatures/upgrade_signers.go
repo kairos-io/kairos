@@ -16,6 +16,18 @@ import (
 // running image allows an upgrade to be signed by in place of the certificate
 // it booted with. One fingerprint per line; blank lines and lines starting
 // with # are ignored.
+//
+// A fingerprint is that of the signing certificate itself, not of a CA above
+// it. The agent compares it with the db certificate that verifies the image's
+// signature, and that verification does not follow certificate chains, so the
+// signing certificate must be enrolled in db. A certificate that only chains to
+// a CA in db boots in the firmware but is not accepted. Compute the value with
+// "openssl x509 -in cert.pem -outform der | sha256sum".
+//
+// The list is trusted because it comes from the signed image on the root
+// tmpfs. That does not hold if /etc/kairos or /etc is listed in
+// PERSISTENT_STATE_PATHS or CUSTOM_BIND_MOUNTS: the persisted copy survives
+// later releases, so those paths must not be persisted.
 const UpgradeSignersFile = "/etc/kairos/upgrade-signers"
 
 // Fingerprint returns the lower-case hex SHA-256 of the certificate's DER
@@ -73,7 +85,9 @@ func ReadUpgradeSigners(fs fs.KairosFS, path string) ([]string, error) {
 
 // SignerPermitted returns the first certificate of target whose fingerprint
 // equals that of any booted certificate or appears in allowed, and true. It
-// returns nil and false when there is none.
+// returns nil and false when there is none. Every certificate that signs the
+// running image may sign its successor, so a release signed additionally by a
+// third-party key in db lets that key sign the next release.
 func SignerPermitted(booted, target []*x509.Certificate, allowed []string) (*x509.Certificate, bool) {
 	ok := map[string]struct{}{}
 	for _, c := range booted {

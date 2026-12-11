@@ -54,7 +54,7 @@ var BuildUKICmd = cli.Command{
 		},
 		&wholeStringSliceFlag{cli.StringSliceFlag{
 			Name:  "upgrade-signer",
-			Usage: "SHA-256 fingerprint of a certificate allowed to sign the next release. The agent compares it with the db certificate that verifies the image. Repeatable. Written to /etc/kairos/upgrade-signers in the rootfs.",
+			Usage: "SHA-256 fingerprint of a certificate allowed to sign the next release. Give the fingerprint of the signing certificate itself, not of a CA above it: the agent compares it with the db certificate that verifies the image, so that certificate must be enrolled in db. Compute it with: openssl x509 -in cert.pem -outform der | sha256sum. Repeatable. Written to /etc/kairos/upgrade-signers in the rootfs.",
 		}},
 		&cli.StringFlag{
 			Name:    "overlay-iso",
