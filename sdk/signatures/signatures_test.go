@@ -3,10 +3,13 @@ package signatures
 import (
 	"bytes"
 	"crypto/sha256"
+	"debug/pe"
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/foxboron/go-uefi/authenticode"
 	"github.com/foxboron/go-uefi/efi/attributes"
 	"github.com/kairos-io/kairos/v4/internal/testartifacts"
 	sdkTypes "github.com/kairos-io/kairos/v4/sdk/types/fs"
@@ -192,6 +195,42 @@ var _ = Describe("Uki utils", Label("uki", "utils"), func() {
 			Expect(err).ToNot(HaveOccurred())
 			Expect(certs).To(HaveLen(1))
 			Expect(certs[0].Raw).To(Equal(other.Cert.Raw))
+		})
+
+		It("yields exactly two certificate table entries from SignPEMulti", func() {
+			bin, err := authenticode.Parse(bytes.NewReader(signedAB))
+			Expect(err).ToNot(HaveOccurred())
+			sigs, err := bin.Signatures()
+			Expect(err).ToNot(HaveOccurred())
+			Expect(sigs).To(HaveLen(2))
+		})
+
+		It("fails without falling back when a later signature does not parse", func() {
+			writeVar("db", dbVar)
+			corrupted := bytes.Clone(signedAB)
+			bin, err := authenticode.Parse(bytes.NewReader(corrupted))
+			Expect(err).ToNot(HaveOccurred())
+			sigs, err := bin.Signatures()
+			Expect(err).ToNot(HaveOccurred())
+			Expect(sigs).To(HaveLen(2))
+			// The certificate table starts at the security data directory entry.
+			pf, err := pe.NewFile(bytes.NewReader(corrupted))
+			Expect(err).ToNot(HaveOccurred())
+			dd := pf.OptionalHeader.(*pe.OptionalHeader64).DataDirectory[pe.IMAGE_DIRECTORY_ENTRY_SECURITY]
+			table := corrupted[dd.VirtualAddress : dd.VirtualAddress+dd.Size]
+			firstLen := (binary.LittleEndian.Uint32(table[:4]) + 7) &^ 7
+			// Entry header is 8 bytes; the PKCS7 DER starts right after it.
+			secondBody := table[firstLen+8:]
+			Expect(secondBody[0]).To(Equal(byte(0x30)))
+			for i := 0; i < 16; i++ {
+				secondBody[i] = 0xff
+			}
+			Expect(fs.WriteFile("/efitest.corrupt.efi", corrupted, os.ModePerm)).To(Succeed())
+
+			certs, err := VerifyingDBCerts(fs, "/efitest.corrupt.efi")
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("parse PKCS7"))
+			Expect(certs).To(BeNil())
 		})
 
 		It("fails when no signer is in db", func() {
