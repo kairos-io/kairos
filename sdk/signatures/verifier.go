@@ -9,6 +9,7 @@ import (
 	"fmt"
 	iofs "io/fs"
 	"os"
+	"slices"
 
 	"github.com/edsrzf/mmap-go"
 	"github.com/foxboron/go-uefi/authenticode"
@@ -19,24 +20,20 @@ import (
 	peparser "github.com/saferwall/pe"
 )
 
-// VerifyingDBCert returns the first cert from the machine's EFI DB whose
-// public key successfully verifies the Authenticode signature on artifact.
+// VerifyingDBCerts returns every distinct certificate from the machine's EFI
+// DB whose public key verifies an Authenticode signature on artifact, in the
+// order of the artifact's signatures.
 //
 // Where CheckArtifactSignatureIsValid answers "is this artifact signed by
-// something in DB (and not on DBX)," VerifyingDBCert answers the sharper
-// question "WHICH cert in DB signed it." That distinction matters for the
-// upgrade path: DB commonly holds several unrelated CAs (Microsoft +
-// vendor + Kairos test keys); accepting any of them for an upgrade lets a
-// .efi signed by an unrelated-but-DB-trusted vendor swap the Kairos
-// system out. Callers compare the returned cert's fingerprint to the one
-// on the currently-booted .efi to enforce "same signer as before,"
-// which is the actual security bar.
+// something in DB (and not on DBX)," VerifyingDBCerts answers "WHICH certs in
+// DB signed it." DB commonly holds several unrelated CAs (Microsoft + vendor +
+// Kairos keys), so callers need the signers themselves to decide which of
+// them they accept.
 //
-// Uses the same DB traversal shape as CheckArtifactSignatureIsValid so
-// its trust decisions stay in lockstep with the existing check; anything
-// the existing function accepts, this one can identify. Returns an error
-// when no DB cert verifies the artifact.
-func VerifyingDBCert(fs fs.KairosFS, artifact string) (*x509.Certificate, error) {
+// Uses the same DB traversal shape as CheckArtifactSignatureIsValid. Returns
+// an error when no DB cert verifies the artifact or when a signature's PKCS7
+// does not parse.
+func VerifyingDBCerts(fs fs.KairosFS, artifact string) ([]*x509.Certificate, error) {
 	info, err := fs.Stat(artifact)
 	if err != nil {
 		return nil, fmt.Errorf("stat %s: %w", artifact, err)
@@ -88,17 +85,24 @@ func VerifyingDBCert(fs fs.KairosFS, artifact string) (*x509.Certificate, error)
 		return nil, fmt.Errorf("%s: %w", artifact, err)
 	}
 
+	var verified []*x509.Certificate
 	for _, sig := range sigs {
+		if _, err := pkcs7.ParsePKCS7(sig.Certificate); err != nil {
+			return nil, fmt.Errorf("parse PKCS7 for %s: %w", artifact, err)
+		}
 		for _, cert := range dbCerts {
-			if _, err := pkcs7.ParsePKCS7(sig.Certificate); err != nil {
-				return nil, fmt.Errorf("parse PKCS7 for %s: %w", artifact, err)
+			if !verifyAuthenticodeSignature(binary, sig, cert) {
+				continue
 			}
-			if verifyAuthenticodeSignature(binary, sig, cert) {
-				return cert, nil
+			if !slices.ContainsFunc(verified, func(c *x509.Certificate) bool { return c.Equal(cert) }) {
+				verified = append(verified, cert)
 			}
 		}
 	}
-	return nil, fmt.Errorf("no DB cert verifies %s", artifact)
+	if len(verified) == 0 {
+		return nil, fmt.Errorf("no DB cert verifies %s", artifact)
+	}
+	return verified, nil
 }
 
 // verifyAuthenticodeSignature reports whether sig is a valid Authenticode

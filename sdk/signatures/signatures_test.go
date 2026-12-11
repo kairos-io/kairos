@@ -139,16 +139,70 @@ var _ = Describe("Uki utils", Label("uki", "utils"), func() {
 			Expect(err.Error()).To(ContainSubstring("could not find a signature in EFIVars DB that matches the artifact"))
 		})
 
-		It("VerifyingDBCert rejects it", func() {
-			cert, err := VerifyingDBCert(fs, "/efitest.tampered.efi")
+		It("VerifyingDBCerts rejects it", func() {
+			certs, err := VerifyingDBCerts(fs, "/efitest.tampered.efi")
 			Expect(err).To(HaveOccurred())
-			Expect(cert).To(BeNil())
+			Expect(certs).To(BeNil())
+		})
+	})
+
+	Context("VerifyingDBCerts", func() {
+		var signedAB, signedBA []byte
+
+		BeforeEach(func() {
+			unsigned := testartifacts.MinimalPE(testartifacts.PEOptions{})
+			var err error
+			signedAB, err = testartifacts.SignPEMulti(unsigned, signer, other)
+			Expect(err).ToNot(HaveOccurred())
+			signedBA, err = testartifacts.SignPEMulti(unsigned, other, signer)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(fs.WriteFile("/efitest.ab.efi", signedAB, os.ModePerm)).To(Succeed())
+			Expect(fs.WriteFile("/efitest.ba.efi", signedBA, os.ModePerm)).To(Succeed())
 		})
 
-		It("still accepts the untouched signed artifact", func() {
-			cert, err := VerifyingDBCert(fs, "/efitest.signed.efi")
+		It("returns the certificate of a file signed by one key", func() {
+			writeVar("db", dbVar)
+			certs, err := VerifyingDBCerts(fs, "/efitest.signed.efi")
 			Expect(err).ToNot(HaveOccurred())
-			Expect(SameSigner(cert, signer.Cert)).To(BeTrue())
+			Expect(certs).To(HaveLen(1))
+			Expect(certs[0].Raw).To(Equal(signer.Cert.Raw))
+		})
+
+		It("returns both certificates in the order of the signatures", func() {
+			writeVar("db", dbVar)
+			certs, err := VerifyingDBCerts(fs, "/efitest.ab.efi")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(certs).To(HaveLen(2))
+			Expect(certs[0].Raw).To(Equal(signer.Cert.Raw))
+			Expect(certs[1].Raw).To(Equal(other.Cert.Raw))
+		})
+
+		It("follows the signature order when it is reversed", func() {
+			writeVar("db", dbVar)
+			certs, err := VerifyingDBCerts(fs, "/efitest.ba.efi")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(certs).To(HaveLen(2))
+			Expect(certs[0].Raw).To(Equal(other.Cert.Raw))
+			Expect(certs[1].Raw).To(Equal(signer.Cert.Raw))
+		})
+
+		It("returns only the certificates that are in db", func() {
+			writeVar("db", dbWrongVar)
+			certs, err := VerifyingDBCerts(fs, "/efitest.ab.efi")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(certs).To(HaveLen(1))
+			Expect(certs[0].Raw).To(Equal(other.Cert.Raw))
+		})
+
+		It("fails when no signer is in db", func() {
+			onlyOther, err := testartifacts.NewKeyPair("signatures test third")
+			Expect(err).ToNot(HaveOccurred())
+			dbThird, err := testartifacts.CertDBVar(onlyOther.Cert)
+			Expect(err).ToNot(HaveOccurred())
+			writeVar("db", dbThird)
+			certs, err := VerifyingDBCerts(fs, "/efitest.signed.efi")
+			Expect(err).To(HaveOccurred())
+			Expect(certs).To(BeNil())
 		})
 	})
 

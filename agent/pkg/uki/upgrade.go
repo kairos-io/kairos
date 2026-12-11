@@ -227,7 +227,7 @@ var requireSameSignerAsBootedFn = requireSameSignerAsBooted
 // signer is not the same cert that verifies the .efi the machine is
 // currently booted from. Being signed by "anything in DB" is not the
 // bar for an upgrade — see the block comment at the call site in Run
-// and the doc on signatures.VerifyingDBCert. Called BEFORE rotation
+// and the doc on signatures.VerifyingDBCerts. Called BEFORE rotation
 // so a refusal leaves the ESP unchanged.
 //
 // The reference file is picked from the current UKI boot role rather
@@ -242,14 +242,15 @@ func requireSameSignerAsBooted(cfg *sdkConfig.Config, noroleEfi string) error {
 	}
 	bootedEfi := filepath.Join(constants.UkiEfiDir, "EFI", "Kairos", role+".efi")
 
-	bootedCert, err := signatures.VerifyingDBCert(cfg.Fs, bootedEfi)
+	bootedCerts, err := signatures.VerifyingDBCerts(cfg.Fs, bootedEfi)
 	if err != nil {
 		return fmt.Errorf("cannot identify the signer of the currently-booted %s: %w", bootedEfi, err)
 	}
-	targetCert, err := signatures.VerifyingDBCert(cfg.Fs, noroleEfi)
+	targetCerts, err := signatures.VerifyingDBCerts(cfg.Fs, noroleEfi)
 	if err != nil {
 		return fmt.Errorf("cannot identify the signer of %s: %w", noroleEfi, err)
 	}
+	bootedCert, targetCert := bootedCerts[0], targetCerts[0]
 	if !signatures.SameSigner(bootedCert, targetCert) {
 		return fmt.Errorf(
 			"refusing to upgrade: %s is signed by %q but the currently-booted %s is signed by %q; "+

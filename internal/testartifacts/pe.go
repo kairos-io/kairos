@@ -93,6 +93,22 @@ func SignPE(img []byte, kp *KeyPair) ([]byte, error) {
 	return bin.Bytes(), nil
 }
 
+// SignPEMulti returns a copy of img with one Authenticode signature per key
+// appended to the certificate table, in the order of kps. img itself is left
+// untouched.
+func SignPEMulti(img []byte, kps ...*KeyPair) ([]byte, error) {
+	bin, err := authenticode.Parse(bytes.NewReader(bytes.Clone(img)))
+	if err != nil {
+		return nil, fmt.Errorf("parsing PE: %w", err)
+	}
+	for _, kp := range kps {
+		if _, err := bin.Sign(kp.Key, kp.Cert); err != nil {
+			return nil, fmt.Errorf("signing PE: %w", err)
+		}
+	}
+	return bin.Bytes(), nil
+}
+
 // PEHash returns the SHA-256 Authenticode hash of img, the value a dbx
 // hash entry holds to deny it. Signing does not change it.
 func PEHash(img []byte) ([]byte, error) {
