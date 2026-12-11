@@ -1,0 +1,98 @@
+{
+  "status": 200,
+  "body": {
+    "id": 27564118,
+    "name": "main",
+    "target": "branch",
+    "source_type": "Repository",
+    "source": "kairos-io/kairos",
+    "enforcement": "active",
+    "conditions": {
+      "ref_name": {
+        "exclude": [],
+        "include": [
+          "~DEFAULT_BRANCH"
+        ]
+      }
+    },
+    "rules": [
+      {
+        "type": "deletion"
+      },
+      {
+        "type": "non_fast_forward"
+      },
+      {
+        "type": "pull_request",
+        "parameters": {
+          "required_approving_review_count": 1,
+          "dismiss_stale_reviews_on_push": true,
+          "required_reviewers": [],
+          "require_code_owner_review": true,
+          "dismissal_restriction": {
+            "enabled": false,
+            "allowed_actors": []
+          },
+          "require_last_push_approval": true,
+          "required_review_thread_resolution": false,
+          "require_extra_approval_for_unattributed_changes": true,
+          "allowed_merge_methods": [
+            "squash",
+            "rebase"
+          ]
+        }
+      },
+      {
+        "type": "required_status_checks",
+        "parameters": {
+          "strict_required_status_checks_policy": false,
+          "do_not_enforce_on_create": false,
+          "required_status_checks": [
+            {
+              "context": "unit-tests / test",
+              "integration_id": 15368
+            },
+            {
+              "context": "lint / lint / golangci_lint",
+              "integration_id": 15368
+            },
+            {
+              "context": "lint / lint / shellcheck-lint",
+              "integration_id": 15368
+            },
+            {
+              "context": "lint / lint / hadolint",
+              "integration_id": 15368
+            },
+            {
+              "context": "lint / lint / yamllint",
+              "integration_id": 15368
+            },
+            {
+              "context": "qa-gate",
+              "integration_id": 15368
+            },
+            {
+              "context": "conventional-title",
+              "integration_id": 15368
+            },
+            {
+              "context": "pr-gate"
+            }
+          ]
+        }
+      }
+    ],
+    "node_id": "RRS_lACqUmVwb3NpdG9yec4XUCF-zgGkmFY",
+    "created_at": "2026-11-18T16:28:42.480Z",
+    "updated_at": "2026-12-02T12:57:30.390Z",
+    "_links": {
+      "self": {
+        "href": "https://api.github.com/repos/kairos-io/kairos/rulesets/27564118"
+      },
+      "html": {
+        "href": "https://github.com/kairos-io/kairos/rules/27564118"
+      }
+    }
+  }
+}
