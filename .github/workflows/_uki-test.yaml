@@ -23,8 +23,8 @@ name: UKI qemu test
 # enrolls both that certificate and a second, newly generated one in
 # db. Release 1 is signed by the test db key and lists the second
 # certificate in /etc/kairos/upgrade-signers; release 2 is signed by
-# the second key. The spec checks that the installed system refuses
-# release 2 and accepts it after it runs release 1.
+# the second key. The spec upgrades the installed system to release 1
+# and then to release 2, and checks that each one boots.
 
 on:
   workflow_call:

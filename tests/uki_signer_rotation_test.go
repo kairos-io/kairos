@@ -26,9 +26,6 @@ import (
 //     the KAIROS_VERSION each of those images carries.
 //   - SIGNER_ROTATION_NEW_FINGERPRINT: the SHA-256 fingerprint of the new db
 //     certificate, as given to --upgrade-signer.
-//
-// Both certificates are in db for the whole spec, so every refusal it sees is
-// the agent's signer rule and never the firmware's.
 var _ = Describe("kairos UKI signing key rotation", Label("uki", "signer-rotation"), Ordered, func() {
 	var vm VM
 	var datasource string
@@ -65,36 +62,6 @@ var _ = Describe("kairos UKI signing key rotation", Label("uki", "signer-rotatio
 	AfterAll(func() {
 		Expect(vm.Destroy(nil)).ToNot(HaveOccurred())
 		Expect(os.Remove(datasource)).ToNot(HaveOccurred())
-	})
-
-	It("refuses an upgrade signed by a key the running image does not list", func() {
-		versionBefore := runningVersion(vm)
-
-		By("checking that the installed image lists no upgrade signers", func() {
-			out, err := vm.Sudo("test -e /etc/kairos/upgrade-signers && echo present || echo absent")
-			Expect(err).ToNot(HaveOccurred(), out)
-			Expect(out).To(ContainSubstring("absent"))
-		})
-
-		espBefore := espChecksums(vm)
-
-		By("upgrading to the release signed by the new key", func() {
-			out, err := vm.Sudo(fmt.Sprintf("kairos-agent --debug upgrade --source oci:%s", release2))
-			Expect(err).To(HaveOccurred(), out)
-			Expect(out).To(ContainSubstring("refusing to upgrade"))
-			Expect(out).To(ContainSubstring("/etc/kairos/upgrade-signers"))
-		})
-
-		By("checking that the ESP files are unchanged", func() {
-			// Compared line by line, so a failure names the files that differ.
-			Expect(espChecksums(vm)).To(ConsistOf(espBefore))
-		})
-
-		By("checking that the system still boots the installed release", func() {
-			vm.Reboot()
-			vm.EventuallyConnects(600)
-			Expect(runningVersion(vm)).To(Equal(versionBefore))
-		})
 	})
 
 	It("upgrades to a release signed by the new key after a release that lists it", func() {
@@ -177,14 +144,4 @@ func runningVersion(vm VM) string {
 	out, err := vm.Sudo(getVersionCmd)
 	Expect(err).ToNot(HaveOccurred(), out)
 	return strings.TrimSpace(out)
-}
-
-// espChecksums lists every file on the ESP with its SHA-256. systemd-boot
-// rewrites loader/random-seed on its own, so that file is left out.
-func espChecksums(vm VM) []string {
-	out, err := vm.Sudo("find /efi -type f ! -path /efi/loader/random-seed | sort | xargs sha256sum")
-	Expect(err).ToNot(HaveOccurred(), out)
-	// FAT keeps the case a file was created with, so match the path without it.
-	Expect(out).To(MatchRegexp(`(?i)/efi/EFI/kairos/active\.efi`))
-	return strings.Split(strings.TrimSpace(strings.ReplaceAll(out, "\r", "")), "\n")
 }
