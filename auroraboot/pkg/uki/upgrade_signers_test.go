@@ -67,6 +67,26 @@ var _ = Describe("upgrade signers", func() {
 		Expect(st.Mode().Perm()).To(Equal(os.FileMode(0o644)))
 	})
 
+	Describe("checking the list that ends up in the rootfs", func() {
+		It("passes when there is no list", func() {
+			Expect(checkUpgradeSigners(rootfs)).To(Succeed())
+		})
+
+		It("passes for a valid list", func() {
+			Expect(os.MkdirAll(filepath.Dir(signersPath()), 0o755)).To(Succeed())
+			Expect(os.WriteFile(signersPath(), []byte("# c\n"+fpA+"\n"), 0o644)).To(Succeed())
+			Expect(checkUpgradeSigners(rootfs)).To(Succeed())
+		})
+
+		It("fails for a malformed list and names the file and line", func() {
+			Expect(os.MkdirAll(filepath.Dir(signersPath()), 0o755)).To(Succeed())
+			Expect(os.WriteFile(signersPath(), []byte(fpA+"\nnot-a-fingerprint\n"), 0o644)).To(Succeed())
+			err := checkUpgradeSigners(rootfs)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("upgrade-signers line 2"))
+		})
+	})
+
 	Describe("symlinks in the rootfs", func() {
 		var outside string
 

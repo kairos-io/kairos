@@ -37,6 +37,7 @@ import (
 	"github.com/kairos-io/kairos/v4/sdk/types/logger"
 	imageutils "github.com/kairos-io/kairos/v4/sdk/utils/image"
 	"github.com/klauspost/compress/zstd"
+	"github.com/twpayne/go-vfs/v5"
 	"github.com/u-root/u-root/pkg/cpio"
 	"golang.org/x/exp/maps"
 	"gopkg.in/yaml.v3"
@@ -300,6 +301,9 @@ func Build(opts Options) (err error) {
 	if err := writeUpgradeSigners(sourceDir, opts.UpgradeSigners); err != nil {
 		return err
 	}
+	if err := checkUpgradeSigners(sourceDir); err != nil {
+		return err
+	}
 
 	kairosVersion, err := findKairosVersion(sourceDir)
 	if err != nil {
@@ -492,6 +496,18 @@ func writeUpgradeSigners(rootfs string, fingerprints []string) error {
 	// WriteFile keeps the mode of an existing file and applies the umask to a new one.
 	if err := root.Chmod(rel, 0o644); err != nil {
 		return fmt.Errorf("setting mode of %s in %s: %w", rel, rootfs, err)
+	}
+	return nil
+}
+
+// checkUpgradeSigners fails when the rootfs holds an upgrade signers file the
+// agent cannot read, whether it came from the base image, the overlay or the
+// flag. The agent refuses every upgrade when it cannot read the list. A missing
+// file is fine.
+func checkUpgradeSigners(rootfs string) error {
+	path := filepath.Join(rootfs, signatures.UpgradeSignersFile)
+	if _, err := signatures.ReadUpgradeSigners(vfs.OSFS, path); err != nil {
+		return fmt.Errorf("the rootfs has an unreadable upgrade signers file: %w", err)
 	}
 	return nil
 }
