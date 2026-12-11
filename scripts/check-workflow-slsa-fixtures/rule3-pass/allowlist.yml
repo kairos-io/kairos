@@ -1,0 +1,3 @@
+- workflow: ok.yaml
+  job: token-with-reason
+  reason: Logs in to a cloud with the OIDC token.
