@@ -31,7 +31,7 @@ check() {
 
 # variant <name> <source dir> <file> <jq filter>: a copy of a fixture with one change
 variant() {
-  rm -rf "$work/$1"; cp -r "$2" "$work/$1"
+  rm -rf "${work:?}/$1"; cp -r "$2" "$work/$1"
   jq "$4" "$2/$3" > "$work/$1/$3"
 }
 
@@ -46,14 +46,14 @@ done
 variant "main-approvals" "$FIX/pass" main.json '(.rules[] | select(.type == "pull_request") | .parameters.required_approving_review_count) = 0'
 check "main.json without an approval fails" fail "$work/main-approvals" "main.json: pull request rule is too weak"
 
-rm -rf "$work/no-pr-rule"; cp -r "$FIX/pass" "$work/no-pr-rule"
+rm -rf "${work:?}/no-pr-rule"; cp -r "$FIX/pass" "$work/no-pr-rule"
 jq '.rules = []' "$FIX/pass/main.json" > "$work/no-pr-rule/main.json"
 check "main.json without a pull request rule fails" fail "$work/no-pr-rule" "main.json has no pull request rule"
-rm -rf "$work/bad-json"; cp -r "$FIX/pass" "$work/bad-json"; echo '{' > "$work/bad-json/org-main.json"
+rm -rf "${work:?}/bad-json"; cp -r "$FIX/pass" "$work/bad-json"; echo '{' > "$work/bad-json/org-main.json"
 check "invalid JSON in org-main.json fails" fail "$work/bad-json" "org-main.json is not valid JSON"
-rm -rf "$work/no-org"; cp -r "$FIX/pass" "$work/no-org"; rm "$work/no-org/org-main.json"
+rm -rf "${work:?}/no-org"; cp -r "$FIX/pass" "$work/no-org"; rm "$work/no-org/org-main.json"
 check "a missing org-main.json fails" fail "$work/no-org" "org-main.json is missing"
-rm -rf "$work/no-main"; cp -r "$FIX/pass" "$work/no-main"; rm "$work/no-main/main.json"
+rm -rf "${work:?}/no-main"; cp -r "$FIX/pass" "$work/no-main"; rm "$work/no-main/main.json"
 check "a missing main.json fails" fail "$work/no-main" "main.json is missing"
 
 check "the rulesets of the repository pass" pass "$ROOT/.github/rulesets"
