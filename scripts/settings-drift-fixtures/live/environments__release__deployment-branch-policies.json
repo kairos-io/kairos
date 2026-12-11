@@ -1,0 +1,14 @@
+{
+  "status": 200,
+  "body": {
+    "total_count": 1,
+    "branch_policies": [
+      {
+        "id": 66197744,
+        "node_id": "MDE2OkdhdGVCcmFuY2hQb2xpY3k2NjE5Nzc0NA==",
+        "name": "v*",
+        "type": "tag"
+      }
+    ]
+  }
+}

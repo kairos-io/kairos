@@ -7,6 +7,20 @@ ruleset can be imported again (Settings, Rules, Rulesets, New ruleset, Import a
 ruleset). A file here does not enforce anything by itself: an administrator
 applies it in the settings.
 
+The files are compared with the live settings every day by the `settings-drift`
+workflow (`scripts/settings-drift.py`). It also compares the `release`
+environment (`.github/environments/release.json`) and the repository Actions
+settings (`.github/actions-settings.json`). A difference opens an issue,
+or comments on the open one, and posts to Slack. Fix it either by applying the
+file in the settings, or by changing the file in the same pull request as the
+setting. The comparison ignores the fields GitHub adds itself and treats a
+value at GitHub's default as absent. The bypass actors of a ruleset and the
+Actions settings are visible only with administration access, so the workflow
+reads them with the secret `SETTINGS_READ_TOKEN` when it exists. Without it the
+summary says they were not compared. The bypass actors of the organization
+ruleset are never compared, because they are hidden from repository
+administrators. A file named `org-*.json` records an organization ruleset.
+
 - `org-main.json` is a copy of the `main` ruleset that the `kairos-io`
   organization applies to every repository. Only organization administrators
   can open it in the settings, so the copy is here for everyone else. It

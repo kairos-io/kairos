@@ -209,6 +209,8 @@ jobs:
         run: scripts/auroraboot-release-values_test.sh
       - name: Test the factory base_image parsing
         run: scripts/factory-base-image_test.sh
+      - name: Test the settings drift check
+        run: scripts/settings-drift_test.sh
       - name: Test the release attestation verification
         run: scripts/verify-release-attestations_test.sh
       - name: Install PyYAML
