@@ -1,0 +1,128 @@
+name: settings-drift
+
+# Compares the live settings of this repository with the files in git and
+# fails on a difference (kairos-io/kairos#215, item 5.4): the rulesets in
+# .github/rulesets, the `release` environment in .github/environments and the
+# Actions settings in .github/actions-settings.json. An administrator can
+# weaken or disable these in the settings without leaving a trace in any
+# repository, and this is what notices. scripts/settings-drift.py does the
+# comparison and documents what it covers.
+#
+# The bypass actors of a ruleset and the Actions settings are visible only to
+# a token with administration access. Add the secret SETTINGS_READ_TOKEN (a
+# fine-grained token or a GitHub App token with read-only Administration on
+# this repository) to compare them. Without it the workflow compares
+# everything else and says in the summary and in a warning what it left out.
+# That is not a full pass.
+#
+# On a difference the job opens an issue, or comments on the open one, and a
+# second job posts to Slack with SLACK_RELEASE_WEBHOOK.
+
+on:
+  schedule:
+    - cron: '47 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: settings-drift
+  cancel-in-progress: false
+
+env:
+  ISSUE_TITLE: 'Repository settings differ from git'
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compare the live settings with git
+        env:
+          # The secret is optional: github.token sees the rulesets, the
+          # environment and the public parts, not the bypass actors.
+          GH_TOKEN: ${{ secrets.SETTINGS_READ_TOKEN || github.token }}
+          HAS_SETTINGS_TOKEN: ${{ secrets.SETTINGS_READ_TOKEN != '' }}
+        run: |
+          set -uo pipefail
+          out="$RUNNER_TEMP/drift.txt"
+          scripts/settings-drift.py "$GITHUB_REPOSITORY" .github | tee "$out"
+          status=${PIPESTATUS[0]}
+          {
+            echo "## Settings drift"
+            echo
+            if [[ "$HAS_SETTINGS_TOKEN" != "true" ]]; then
+              echo "The secret SETTINGS_READ_TOKEN is not set, so bypass actors and the Actions settings were **not compared**."
+              echo
+            fi
+            echo '```'
+            cat "$out"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if grep -q '^NOT COMPARED' "$out"; then
+            echo "::warning::Some settings were not compared, see the summary of this run"
+          fi
+          if [[ $status -ne 0 ]]; then
+            echo "DRIFTED=true" >> "$GITHUB_ENV"
+          fi
+
+      # One open issue from this workflow at a time: a difference that persists
+      # adds a comment to it instead of a new issue every day.
+      - name: Report the difference
+        if: env.DRIFTED == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          {
+            echo "The live settings of this repository differ from the files in git. Run: $RUN_URL"
+            echo
+            echo "Fix it either by applying the file in the settings, or by changing the file in the same pull request as the setting (see .github/rulesets/README.md)."
+            echo
+            echo '```'
+            grep -v '^NOT COMPARED' "$RUNNER_TEMP/drift.txt"
+            echo '```'
+          } > "$RUNNER_TEMP/body.md"
+          existing="$(gh issue list --state open --author 'app/github-actions' \
+            --search "\"$ISSUE_TITLE\" in:title" --json number,title \
+            --jq "[.[] | select(.title == \"$ISSUE_TITLE\")][0].number // empty")"
+          if [[ -n "$existing" ]]; then
+            gh issue comment "$existing" --body-file "$RUNNER_TEMP/body.md"
+          else
+            gh issue create --title "$ISSUE_TITLE" --body-file "$RUNNER_TEMP/body.md"
+          fi
+          echo "::error::the live settings differ from git, see the report"
+          exit 1
+
+  # Tells the maintainers on Slack, like notify-release-failure in
+  # release.yaml. It warns instead of failing when the secret is empty or the
+  # post fails.
+  notify-failure:
+    needs: compare
+    if: ${{ failure() }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Post to Slack
+        env:
+          SLACK_RELEASE_WEBHOOK: ${{ secrets.SLACK_RELEASE_WEBHOOK }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          text="Repository settings differ from git. Run: ${RUN_URL}"
+          if [ -z "${SLACK_RELEASE_WEBHOOK:-}" ]; then
+            echo "::warning::${text}"
+            exit 0
+          fi
+          if ! curl -fsS -X POST -H 'Content-Type: application/json' \
+            --data "$(jq -n --arg t "$text" '{text:$t}')" "$SLACK_RELEASE_WEBHOOK"; then
+            echo "::warning::Slack post failed"
+          fi
