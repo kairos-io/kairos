@@ -211,6 +211,10 @@ jobs:
         run: scripts/factory-base-image_test.sh
       - name: Test the release attestation verification
         run: scripts/verify-release-attestations_test.sh
+      - name: Install PyYAML
+        run: python3 -c 'import yaml' 2>/dev/null || { sudo apt-get update && sudo apt-get install -y python3-yaml; }
+      - name: Test the workflow SLSA checker
+        run: scripts/check-workflow-slsa_test.sh
       - name: Test the release image listing
         run: scripts/list-release-images_test.sh
       - name: Test the recent release selection
@@ -268,6 +272,22 @@ jobs:
       - name: Compare ISO sizes
         run: scripts/iso-size-diff.sh baseline candidate | tee -a "$GITHUB_STEP_SUMMARY"
 
+  # Fails when a workflow breaks one of the SLSA rules of
+  # scripts/check-workflow-slsa.py (kairos-io/kairos#215, item 5.3). It takes
+  # seconds, so it runs on every pull request and not only on the ones that
+  # touch .github/.
+  workflow-slsa:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install PyYAML
+        run: python3 -c 'import yaml' 2>/dev/null || { sudo apt-get update && sudo apt-get install -y python3-yaml; }
+      - name: Check the workflows
+        run: scripts/check-workflow-slsa.py .github/workflows .github/slsa-id-token-allowlist.yml
+
   # The one check the merge queue waits for. It runs whatever happened to the
   # jobs above, and passes when each of them succeeded or was skipped, which is
   # what a change that skips the image builds produces. A failed or cancelled
@@ -287,6 +307,7 @@ jobs:
       - build-iso
       - test-core
       - release-scripts
+      - workflow-slsa
       - size-diff
     runs-on: ubuntu-latest
     steps:

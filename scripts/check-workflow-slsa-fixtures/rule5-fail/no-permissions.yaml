@@ -1,0 +1,8 @@
+name: fixture
+on:
+  workflow_call:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: make build

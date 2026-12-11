@@ -396,6 +396,7 @@ jobs:
           file: examples/bundle/Dockerfile
           platforms: linux/${{ inputs.arch }}
           push: true
+          provenance: mode=max
           tags: ${{ env.BUNDLE_IMAGE_REPO }}:${{ inputs.bundle_image_tag }}
       - name: Export test bundle digest
         if: ${{ inputs.test == 'bundles' }}
