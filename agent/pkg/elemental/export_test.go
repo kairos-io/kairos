@@ -8,12 +8,12 @@ import (
 	sdkImages "github.com/kairos-io/kairos/v4/sdk/types/images"
 )
 
-// SetPartLabelDevice replaces the /dev/disk/by-partlabel lookup used by
+// SetPartitionDevice replaces the sysfs lookup of a partition device used by
 // PartitionAndFormatDevice and returns a restorer for the host lookup.
-func SetPartLabelDevice(fn func(name string) (string, error)) func() {
-	prev := partLabelDevice
-	partLabelDevice = fn
-	return func() { partLabelDevice = prev }
+func SetPartitionDevice(fn func(disk string, number int) (string, error)) func() {
+	prev := partitionDevice
+	partitionDevice = fn
+	return func() { partitionDevice = prev }
 }
 
 // SetFetchSSH replaces the SSH image fetch and returns a restorer.
