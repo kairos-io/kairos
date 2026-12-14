@@ -98,13 +98,22 @@ To renew it:
    repository (`kairos`) and the same permission (Administration, read-only), at
    https://github.com/settings/personal-access-tokens/new. An organization owner
    may have to approve the request.
-2. Check it before storing it. Read it into `GH_TOKEN` at a hidden prompt, run
-   the check, and unset the variable so that `gh` goes back to your own login,
-   which the next steps need:
+2. Check it before storing it. Use the id of the repository ruleset `main`, not
+   the organization ruleset of the same name, whose bypass actors are hidden
+   even from an administrator (the check would print `0`). To find the id, run
+   this with your own login, before the next block:
+
+   ```
+   gh api repos/kairos-io/kairos/rulesets --jq '.[] | select(.source_type == "Repository" and .name == "main") | .id'
+   ```
+
+   Then read the new token into `GH_TOKEN` at a hidden prompt, run the check,
+   and unset the variable so that `gh` goes back to your own login, which the
+   next steps need:
 
    ```
    read -rs GH_TOKEN && export GH_TOKEN
-   gh api repos/kairos-io/kairos/rulesets/<id of main> --jq '.bypass_actors|length'
+   gh api repos/kairos-io/kairos/rulesets/<id> --jq '.bypass_actors|length'
    unset GH_TOKEN
    ```
 

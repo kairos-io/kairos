@@ -123,7 +123,11 @@ jobs:
           else
             gh issue create --title "$title" --body-file "$RUNNER_TEMP/body.md"
           fi
-          echo "::error::the live settings differ from git, see the report"
+          if [[ "$TOKEN_EXPIRED" == "true" ]]; then
+            echo "::error::SETTINGS_READ_TOKEN is expired or revoked, see the report"
+          else
+            echo "::error::the live settings differ from git, see the report"
+          fi
           exit 1
 
   # Tells the maintainers on Slack, like notify-release-failure in
