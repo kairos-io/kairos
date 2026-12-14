@@ -23,8 +23,8 @@ read from files named like the API path with "/" replaced by "__" (for example
 rulesets__123.json; page n > 1 of a list is rulesets__page<n>.json), each
 holding {"status": 200, "body": ...}. The tests use that and no network.
 
-Output, one line each: `DRIFT <area>: <what differs>`, `NOT COMPARED <what>`
-and a `RESULT` line. The exit status is 1 when anything drifted or could not be
+Output, one line each: `DRIFT <area>: <what differs>`, `NOT COMPARED <what>`,
+`WARNING <what>` and a `RESULT` line. The exit status is 1 when anything drifted or could not be
 read, and 0 otherwise. Exit 0 with a NOT COMPARED line is not a full pass: the
 RESULT line says what was left out.
 
@@ -45,13 +45,22 @@ What is compared
   can_admins_bypass, the deployment branch policy and its branch or tag
   policies. An environment that does not exist is a difference.
   Actions settings: each key the file lists. They are readable only with
-  administration access, so a 401, 403 or 404 is reported as NOT COMPARED.
+  administration access. GitHub answers 403 to a fine-grained token that has
+  Administration read-only (observed), so a 401, 403 or 404 is reported as NOT
+  COMPARED, with the endpoint, and not as a failure. Nothing is claimed about
+  which permission would work.
+  Token: a 401 on the first call is reported as `DRIFT token` ("SETTINGS_READ_TOKEN
+  is expired or revoked") and nothing else is read. When GitHub sends the
+  github-authentication-token-expiration header, a WARNING line says so once
+  less than 30 days are left (the formats "YYYY-MM-DD HH:MM:SS UTC" and with a
+  numeric offset are read; any other value is ignored).
 """
 
 import json
 import os
 import subprocess
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 # GitHub fills these in; a file does not have to say them.
@@ -62,6 +71,12 @@ IGNORED = {"id", "source", "source_type", "created_at", "updated_at", "node_id",
 UNREADABLE = (401, 403, 404)
 # List endpoints answer 30 entries by default. The size is an environment
 # variable so that the tests can paginate small fixtures.
+# Warn when the token has less than this left. GitHub sends the expiry of a
+# token that has one in the github-authentication-token-expiration header.
+EXPIRY_WARNING = timedelta(days=30)
+EXPIRY_HEADER = "github-authentication-token-expiration"
+EXPIRY_FORMATS = ("%Y-%m-%d %H:%M:%S UTC", "%Y-%m-%d %H:%M:%S %z")
+EXPIRED_TOKEN = "SETTINGS_READ_TOKEN is expired or revoked. See .github/rulesets/README.md to renew it."
 PER_PAGE = int(os.environ.get("SETTINGS_DRIFT_PER_PAGE", "100"))
 
 
@@ -107,6 +122,7 @@ class Api:
     def __init__(self, repo, api_dir):
         self.repo = repo
         self.api_dir = api_dir
+        self.token_expiry = None  # the header value, when GitHub sent one
 
     def get(self, path, page=None):
         """(status, body). A file or a gh answer that cannot be read is (0, None).
@@ -120,10 +136,15 @@ class Api:
             if not f.exists():
                 return 404, None
             data = json.loads(f.read_text())
+            self.token_expiry = (data.get("headers") or {}).get(EXPIRY_HEADER) or self.token_expiry
             return data["status"], data["body"]
         query = f"?per_page={PER_PAGE}&page={page}" if page else ""
         proc = subprocess.run(["gh", "api", "-i", f"repos/{self.repo}/{path}{query}"], capture_output=True, text=True)
         head, sep, body = proc.stdout.replace("\r\n", "\n").partition("\n\n")
+        for line in head.splitlines()[1:]:
+            name, _, value = line.partition(":")
+            if name.strip().lower() == EXPIRY_HEADER:
+                self.token_expiry = value.strip()
         try:
             status = int(head.split()[1])
             return status, (json.loads(body) if body.strip() else None)
@@ -156,10 +177,14 @@ class Report:
     def __init__(self):
         self.drift = []
         self.not_compared = []
+        self.warnings = []
         self.compared = {"rulesets": 0, "environments": 0, "actions settings": 0}
 
     def add(self, area, text):
         self.drift.append(f"DRIFT {area}: {text}")
+
+    def warn(self, text):
+        self.warnings.append(f"WARNING {text}")
 
 
 def ruleset_view(doc):
@@ -184,9 +209,15 @@ def bypass_view(doc):
 
 def compare_rulesets(api, directory, report):
     status, listing = api.get_all("rulesets")
+    if status == 401:
+        # Bad credentials. The rulesets of a public repository are readable
+        # without a token, so a 401 on the first call means the token is
+        # refused, and every other call would be refused too.
+        report.add("token", EXPIRED_TOKEN)
+        return False
     if status != 200 or not isinstance(listing, list):
         report.add("rulesets", f"could not read the live rulesets (HTTP {status})")
-        return
+        return True
     files = {}
     for f in sorted((directory / "rulesets").glob("*.json")):
         doc = json.loads(f.read_text())
@@ -227,6 +258,7 @@ def compare_rulesets(api, directory, report):
         report.not_compared.append(f"bypass actors of the rulesets {', '.join(bypass_hidden)}: the token cannot see them (it needs administration access)")
     if org_hidden:
         report.not_compared.append(f"bypass actors of the organization rulesets {', '.join(org_hidden)}: hidden from repository administrators")
+    return True
 
 
 def reviewer_name(entry):
@@ -293,8 +325,13 @@ def compare_actions(api, directory, report):
         if section not in want:
             continue
         status, doc = api.get(path)
+        if status == 403:
+            report.not_compared.append(
+                f"Actions settings '{section}' ({path}, HTTP 403): the endpoint refuses a fine-grained token "
+                "that has Administration read-only. No other permission has been tried")
+            continue
         if status in UNREADABLE:
-            report.not_compared.append(f"Actions settings '{section}' (HTTP {status}): the token cannot read them (it needs administration access)")
+            report.not_compared.append(f"Actions settings '{section}' ({path}, HTTP {status}): not readable with this token")
             continue
         if status != 200 or not isinstance(doc, dict):
             report.add(f"actions settings '{section}'", f"could not read them (HTTP {status})")
@@ -303,6 +340,21 @@ def compare_actions(api, directory, report):
         got = {k: doc.get(k) for k in want[section]}
         for line in diff(canon(want[section]), canon(got), section):
             report.add("actions settings", f"{f.name}: {line}")
+
+
+def check_token_expiry(api, report, now=None):
+    if not api.token_expiry:
+        return
+    for fmt in EXPIRY_FORMATS:
+        try:
+            expires = datetime.strptime(api.token_expiry, fmt)
+        except ValueError:
+            continue
+        expires = expires if expires.tzinfo else expires.replace(tzinfo=timezone.utc)
+        left = expires - (now or datetime.now(timezone.utc))
+        if left < EXPIRY_WARNING:
+            report.warn(f"the token expires in {max(left.days, 0)} days ({api.token_expiry}). See .github/rulesets/README.md to renew it.")
+        return
 
 
 def main(argv):
@@ -317,10 +369,13 @@ def main(argv):
     repo, directory = args[0], Path(args[1])
     api = Api(repo, api_dir)
     report = Report()
-    compare_rulesets(api, directory, report)
-    compare_environments(api, directory, report)
-    compare_actions(api, directory, report)
+    if compare_rulesets(api, directory, report):
+        compare_environments(api, directory, report)
+        compare_actions(api, directory, report)
+    check_token_expiry(api, report)
 
+    for line in report.warnings:
+        print(line)
     for line in report.drift:
         print(line)
     for item in report.not_compared:

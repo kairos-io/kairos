@@ -145,8 +145,31 @@ for case in \
   edit "actions__$file" ".body.$key = (\"$value\" | if . == \"true\" then true elif . == \"false\" then false else . end)"
   check "Actions setting $key changes" fail "DRIFT actions settings: actions-settings.json: $want"
 done
-reset; admin; printf '{"status":403,"body":{"message":"Resource not accessible"}}' > "$work/live/actions__permissions.json"
-check "an Actions setting the token cannot read is left out, not failed" pass "NOT COMPARED Actions settings 'permissions' (HTTP 403)"
+reset; admin; printf '{"status":403,"body":{"message":"Resource not accessible by personal access token"}}' > "$work/live/actions__permissions__workflow.json"
+check "an Actions endpoint that refuses the token is left out, not failed" pass \
+  "NOT COMPARED Actions settings 'workflow' (actions/permissions/workflow, HTTP 403): the endpoint refuses a fine-grained token that has Administration read-only. No other permission has been tried"
+if grep -q "needs administration access" <<< "$(grep "Actions settings" "$work/out")"; then failed=$((failed + 1)); echo "FAIL the Actions message still claims a cause"; else passed=$((passed + 1)); echo "ok   the Actions message claims no cause"; fi
+
+# A refused token: every call answers 401, and the first one stops the run.
+reset; admin
+for f in "$work"/live/*.json; do printf '{"status":401,"body":{"message":"Bad credentials"}}' > "$f"; done
+check "an expired or revoked token fails with one message" fail \
+  "DRIFT token: SETTINGS_READ_TOKEN is expired or revoked. See .github/rulesets/README.md to renew it." "RESULT drift found in kairos-io/kairos: 1 differences"
+if [[ "$(grep -c '^DRIFT' "$work/out")" -eq 1 ]]; then passed=$((passed + 1)); echo "ok   nothing but the token message is reported"; else failed=$((failed + 1)); echo "FAIL more than the token message"; cat "$work/out"; fi
+
+# The token expiry header, when GitHub sends it.
+with_expiry() { jq --arg e "$1" '.headers = {"github-authentication-token-expiration": $e}' "$work/live/rulesets.json" > "$work/tmp" && mv "$work/tmp" "$work/live/rulesets.json"; }
+reset; admin; with_expiry "$(date -u -d '+10 days' '+%Y-%m-%d %H:%M:%S UTC')"
+check "a token with 10 days left is warned about" pass "WARNING the token expires in 9 days" "See .github/rulesets/README.md to renew it."
+reset; admin; with_expiry "$(date -u -d '+10 days' '+%Y-%m-%d %H:%M:%S %z')"
+check "an expiry with a numeric offset is read" pass "WARNING the token expires in"
+reset; admin; with_expiry "$(date -u -d '+90 days' '+%Y-%m-%d %H:%M:%S UTC')"
+check "a token with 90 days left is not warned about" pass "RESULT no drift in what was compared"
+if grep -q "^WARNING" "$work/out"; then failed=$((failed + 1)); echo "FAIL a warning for 90 days"; else passed=$((passed + 1)); echo "ok   no warning for 90 days"; fi
+reset; admin; with_expiry "sometime next year"
+check "an expiry that cannot be read is ignored" pass "RESULT no drift in what was compared"
+reset; admin; with_expiry "$(date -u -d '+10 days' '+%Y-%m-%d %H:%M:%S UTC')"; edit rulesets '.body |= map(select(.name != "releases"))'
+check "a warning does not hide a drift" fail "WARNING the token expires" "DRIFT ruleset 'releases'"
 reset; printf '{"status":500,"body":null}' > "$work/live/rulesets.json"
 check "an unreadable ruleset list fails" fail "could not read the live rulesets (HTTP 500)"
 
