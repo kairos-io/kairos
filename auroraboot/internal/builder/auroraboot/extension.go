@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
@@ -345,13 +344,11 @@ func dockerBuildArgv(args DockerBuildArgs) []string {
 }
 
 func (b *ExtensionBuilder) dockerBuildAndTag(ctx context.Context, id, arch, dockerfile, contextDir, outputDir string, logger io.Writer) (string, error) {
-	// Refuse a build the daemon cannot emulate only when a RUN stage needs the
-	// requested target architecture. RUN steps in a $BUILDPLATFORM stage can
-	// still produce a foreign-architecture final image through COPY.
-	if dockerfileNeedsTargetEmulation(dockerfile) {
-		if err := checkArchSupported(ctx, b.platformsFn, arch); err != nil {
-			return "", err
-		}
+	// The preflight only warns. Whether a stage really needs emulation depends
+	// on FROM platforms and multi-stage COPY, which this code does not parse; if
+	// emulation is really needed, docker fails with its own error below.
+	if err := checkArchSupported(ctx, b.platformsFn, arch); err != nil {
+		fmt.Fprintf(logger, "warning: %v\n", err)
 	}
 	dockerfilePath := filepath.Join(outputDir, "Dockerfile")
 	if err := os.WriteFile(dockerfilePath, []byte(dockerfile), 0o644); err != nil {
@@ -371,91 +368,6 @@ func (b *ExtensionBuilder) dockerBuildAndTag(ctx context.Context, id, arch, dock
 		return "", fmt.Errorf("docker build: %w", err)
 	}
 	return tag, nil
-}
-
-// dockerfileNeedsTargetEmulation reports whether a RUN instruction executes in
-// a stage using the requested target platform. Native $BUILDPLATFORM stages do
-// not need target emulation, even when their artifacts are copied into a
-// foreign-platform final stage.
-//
-// If a Dockerfile uses line continuations, leave the preflight advisory and let
-// Docker decide: this small scanner cannot reliably identify stage boundaries
-// in a continued instruction.
-func dockerfileNeedsTargetEmulation(dockerfile string) bool {
-	type stagePlatform int
-	const (
-		platformUnknown stagePlatform = iota
-		platformBuild
-		platformTarget
-	)
-
-	stagePlatforms := make(map[string]stagePlatform)
-	currentPlatform := platformUnknown
-	for _, line := range strings.Split(dockerfile, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		if strings.HasSuffix(line, "\\") || strings.HasSuffix(line, "`") {
-			return false
-		}
-
-		fields := strings.Fields(line)
-		if len(fields) == 0 {
-			continue
-		}
-		switch {
-		case strings.EqualFold(fields[0], "FROM"):
-			if len(fields) < 2 {
-				return false
-			}
-
-			platform := ""
-			imageIndex := 1
-			for imageIndex < len(fields) && strings.HasPrefix(fields[imageIndex], "--") {
-				option := strings.Trim(fields[imageIndex], `"'`)
-				if strings.HasPrefix(strings.ToLower(option), "--platform=") {
-					platform = strings.Trim(option[len("--platform="):], `"'`)
-				} else if strings.EqualFold(option, "--platform") {
-					imageIndex++
-					if imageIndex >= len(fields) {
-						return false
-					}
-					platform = strings.Trim(fields[imageIndex], `"'`)
-				}
-				imageIndex++
-			}
-			if imageIndex >= len(fields) {
-				return false
-			}
-
-			currentPlatform = platformTarget
-			if platform != "" {
-				if strings.EqualFold(platform, "$BUILDPLATFORM") || strings.EqualFold(platform, "${BUILDPLATFORM}") {
-					currentPlatform = platformBuild
-				}
-			} else if inherited, ok := stagePlatforms[strings.ToLower(fields[imageIndex])]; ok {
-				currentPlatform = inherited
-			}
-
-			for i := imageIndex + 1; i+1 < len(fields); i++ {
-				if strings.EqualFold(fields[i], "AS") {
-					stagePlatforms[strings.ToLower(fields[i+1])] = currentPlatform
-					break
-				}
-			}
-		case strings.EqualFold(fields[0], "RUN"):
-			if currentPlatform == platformUnknown {
-				// Malformed or unsupported Dockerfile syntax is not enough evidence
-				// to reject the build before Docker can inspect it.
-				return false
-			}
-			if currentPlatform == platformTarget {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func (b *ExtensionBuilder) updateContainerImage(id, image string) {

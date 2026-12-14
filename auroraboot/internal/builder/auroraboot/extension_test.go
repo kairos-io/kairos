@@ -292,28 +292,23 @@ var _ = Describe("ExtensionBuilder.Build — source resolution", func() {
 			"-t\nauroraboot-extbuild:e-arm\n-f\n/ctx/Dockerfile\n/ctx\n"))
 	})
 
-	It("refuses a cross-architecture Dockerfile build the daemon cannot emulate", func() {
+	It("warns in the build log and still builds when the daemon cannot emulate the arch", func() {
 		probed = []string{"linux/amd64"}
 		_, err := eb.Build(context.Background(), builder.ExtensionBuildOptions{
-			ID: "e-3-refused", Name: "ts", Type: "sysext", Arch: "arm64",
+			ID: "e-3-warned", Name: "ts", Type: "sysext", Arch: "arm64",
 			Source: builder.ExtensionSource{
 				Mode: "dockerfile", Dockerfile: "FROM alpine:3.20\nRUN true",
 			},
 		})
 		Expect(err).ToNot(HaveOccurred())
-		Eventually(func() string {
-			rec, _ := extStore.GetByID(context.Background(), "e-3-refused")
-			if rec == nil {
-				return ""
-			}
-			return rec.Phase
-		}, "2s", "20ms").Should(Equal(builder.BuildError))
-		rec, _ := extStore.GetByID(context.Background(), "e-3-refused")
-		Expect(rec.Message).To(ContainSubstring("binfmt_misc"))
-		Expect(dbCalls.Load()).To(Equal(int32(0)))
+		rec := awaitReady("e-3-warned")
+		Expect(probeCalls.Load()).To(Equal(int32(1)))
+		Expect(dbCalls.Load()).To(Equal(int32(1)))
+		Expect(rec.Logs).To(ContainSubstring("warning:"))
+		Expect(rec.Logs).To(ContainSubstring("binfmt_misc"))
 	})
 
-	It("builds a cross-architecture COPY-only Dockerfile without probing for emulation", func() {
+	It("builds a cross-architecture COPY-only Dockerfile after one platform probe", func() {
 		probed = []string{"linux/amd64"}
 		_, err := eb.Build(context.Background(), builder.ExtensionBuildOptions{
 			ID: "e-copy-only", Name: "ts", Type: "sysext", Arch: "arm64",
@@ -323,7 +318,7 @@ var _ = Describe("ExtensionBuilder.Build — source resolution", func() {
 		})
 		Expect(err).ToNot(HaveOccurred())
 		awaitReady("e-copy-only")
-		Expect(probeCalls.Load()).To(Equal(int32(0)))
+		Expect(probeCalls.Load()).To(Equal(int32(1)))
 		Expect(dbCalls.Load()).To(Equal(int32(1)))
 	})
 
@@ -340,7 +335,7 @@ var _ = Describe("ExtensionBuilder.Build — source resolution", func() {
 		})
 		Expect(err).ToNot(HaveOccurred())
 		awaitReady("e-native-build-stage")
-		Expect(probeCalls.Load()).To(Equal(int32(0)))
+		Expect(probeCalls.Load()).To(Equal(int32(1)))
 		Expect(dbCalls.Load()).To(Equal(int32(1)))
 	})
 
