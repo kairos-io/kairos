@@ -1,5 +1,5 @@
 # Demo image: kairos-agent (the p2p command is part of it), on a tiny base.
-FROM golang:1.27.4 AS build
+FROM golang:1.27.5 AS build
 WORKDIR /src
 COPY . .
 RUN CGO_ENABLED=0 go build -ldflags "-s -w" -o /kairos-agent ./agent && CGO_ENABLED=0 go build -ldflags "-s -w" -o /p2p-evil ./agent/hack/p2p-demo/evil

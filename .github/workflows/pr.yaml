@@ -201,6 +201,8 @@ jobs:
         run: scripts/green-commit_test.sh
       - name: Test the advisory severity script
         run: scripts/osv-findings_test.sh
+      - name: Test the advisory annotations script
+        run: scripts/osv-annotations_test.sh
       - name: Test the approval notification script
         run: scripts/notify-approval_test.sh
       - name: Test the changed parts script
