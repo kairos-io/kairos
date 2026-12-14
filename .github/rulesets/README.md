@@ -98,11 +98,20 @@ To renew it:
    repository (`kairos`) and the same permission (Administration, read-only), at
    https://github.com/settings/personal-access-tokens/new. An organization owner
    may have to approve the request.
-2. Check it before storing it: with the new token in `GH_TOKEN`,
-   `gh api repos/kairos-io/kairos/rulesets/<id of main> --jq '.bypass_actors|length'`
-   prints `1`.
-3. Store it with `gh secret set SETTINGS_READ_TOKEN --repo kairos-io/kairos` and
-   paste it at the masked prompt. Never put it in a command line or a chat.
+2. Check it before storing it. Read it into `GH_TOKEN` at a hidden prompt, run
+   the check, and unset the variable so that `gh` goes back to your own login,
+   which the next steps need:
+
+   ```
+   read -rs GH_TOKEN && export GH_TOKEN
+   gh api repos/kairos-io/kairos/rulesets/<id of main> --jq '.bypass_actors|length'
+   unset GH_TOKEN
+   ```
+
+   The check prints `1`.
+3. With `GH_TOKEN` unset, store it with
+   `gh secret set SETTINGS_READ_TOKEN --repo kairos-io/kairos` and paste it at the
+   masked prompt. Never put it in a command line or a chat.
 4. Dispatch `settings-drift` and check that no line says the bypass actors of
    the repository rulesets were not compared.
 5. Delete the old token.
