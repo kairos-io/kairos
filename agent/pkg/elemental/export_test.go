@@ -3,6 +3,7 @@ package elemental
 import (
 	"context"
 	"os"
+	"time"
 
 	"github.com/kairos-io/kairos/v4/agent/pkg/sshimage"
 	sdkImages "github.com/kairos-io/kairos/v4/sdk/types/images"
@@ -21,4 +22,15 @@ func SetFetchSSH(fn func(ctx context.Context, o sshimage.Options, t sdkImages.SS
 	prev := fetchSSH
 	fetchSSH = fn
 	return func() { fetchSSH = prev }
+}
+
+// UnmountBusyAttempts is how many times an unmount is tried while the target is busy.
+const UnmountBusyAttempts = unmountBusyAttempts
+
+// SetUnmountBusyDelay replaces the wait between busy unmount retries and
+// returns a restorer.
+func SetUnmountBusyDelay(d time.Duration) func() {
+	prev := unmountBusyDelay
+	unmountBusyDelay = d
+	return func() { unmountBusyDelay = prev }
 }

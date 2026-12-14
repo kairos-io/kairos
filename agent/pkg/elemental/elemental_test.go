@@ -103,6 +103,27 @@ func countOpenFDsForPath(path string) int {
 // noResolveExtractor hides the DigestResolver of the extractor it wraps.
 type noResolveExtractor struct{ sdkImages.ImageExtractor }
 
+// busyMounter fails the first busy Unmount calls with the error umount(8)
+// gives for a target in use, then unmounts through the wrapped mounter.
+// err, when set, is returned instead of the busy error.
+type busyMounter struct {
+	*v1mock.ErrorMounter
+	busy  int
+	err   error
+	calls int
+}
+
+func (b *busyMounter) Unmount(target string) error {
+	b.calls++
+	if b.err != nil {
+		return b.err
+	}
+	if b.calls <= b.busy {
+		return fmt.Errorf("unmount failed: exit status 32\nUnmounting arguments: %s\nOutput: umount: %s: target is busy.\n", target, target)
+	}
+	return b.ErrorMounter.Unmount(target)
+}
+
 var _ = Describe("Elemental", Label("elemental"), func() {
 	var config *sdkConfig.Config
 	var runner *v1mock.FakeRunner
@@ -296,6 +317,16 @@ var _ = Describe("Elemental", Label("elemental"), func() {
 			err := el.UnmountPartitions(parts.PartitionsByMountPoint(true))
 			Expect(err).NotTo(BeNil())
 		})
+
+		It("Retries unmounting a busy partition", func() {
+			DeferCleanup(elemental.SetUnmountBusyDelay(0))
+			busy := &busyMounter{ErrorMounter: mounter, busy: 3}
+			config.Mounter = busy
+			Expect(el.UnmountPartition(parts.State)).To(Succeed())
+			Expect(busy.calls).To(Equal(4))
+			notMnt, _ := mounter.IsLikelyNotMountPoint(parts.State.MountPoint)
+			Expect(notMnt).To(BeTrue())
+		})
 	})
 	Describe("MountImage", Label("MountImage", "mount", "image"), func() {
 		var el *elemental.Elemental
@@ -381,6 +412,43 @@ var _ = Describe("Elemental", Label("elemental"), func() {
 		It("Fails to unset a loop device", Label("loop"), func() {
 			syscall.ReturnValue = 10
 			Expect(el.UnmountImage(img)).NotTo(BeNil())
+		})
+
+		Context("when the mountpoint is busy", func() {
+			BeforeEach(func() {
+				DeferCleanup(elemental.SetUnmountBusyDelay(0))
+			})
+
+			It("Retries until the unmount succeeds", func() {
+				busy := &busyMounter{ErrorMounter: mounter, busy: 3}
+				config.Mounter = busy
+				Expect(el.UnmountImage(img)).To(Succeed())
+				Expect(busy.calls).To(Equal(4))
+				Expect(img.LoopDevice).To(Equal(""))
+			})
+
+			It("Gives up after a bounded number of attempts", func() {
+				busy := &busyMounter{ErrorMounter: mounter, busy: elemental.UnmountBusyAttempts + 10}
+				config.Mounter = busy
+				err := el.UnmountImage(img)
+				Expect(err).To(MatchError(ContainSubstring("target is busy")))
+				Expect(busy.calls).To(Equal(elemental.UnmountBusyAttempts))
+				Expect(img.LoopDevice).NotTo(BeEmpty())
+			})
+
+			It("Retries on a plain EBUSY error", func() {
+				busy := &busyMounter{ErrorMounter: mounter, err: sc.EBUSY}
+				config.Mounter = busy
+				Expect(el.UnmountImage(img)).To(MatchError(sc.EBUSY))
+				Expect(busy.calls).To(Equal(elemental.UnmountBusyAttempts))
+			})
+
+			It("Does not retry other errors", func() {
+				busy := &busyMounter{ErrorMounter: mounter, err: errors.New("unmount failed: exit status 32\nOutput: umount: /x: not mounted.")}
+				config.Mounter = busy
+				Expect(el.UnmountImage(img)).To(MatchError(ContainSubstring("not mounted")))
+				Expect(busy.calls).To(Equal(1))
+			})
 		})
 	})
 	Describe("CreateFileSystemImage", Label("CreateFileSystemImage", "image"), func() {
