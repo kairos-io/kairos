@@ -102,7 +102,26 @@ func ManualInstall(c, sourceImgURL, device string, reboot, poweroff, strictValid
 		return err
 	}
 
-	return RunInstall(cc)
+	cc, err = announceInstall(cc, func() ([]collector.Option, error) {
+		configSource, err := prepareConfiguration(c)
+		if err != nil {
+			return nil, err
+		}
+		opts := []collector.Option{
+			collector.Readers(configSource, strings.NewReader(cliConf), strings.NewReader(cliConfManualArgs)),
+			collector.MergeBootLine,
+			collector.StrictValidation(strictValidations),
+		}
+		if useDefaultDirs {
+			opts = append(opts, collector.Directories(constants.GetUserConfigDirs()...))
+		}
+		return opts, nil
+	})
+	if err != nil {
+		return err
+	}
+
+	return runInstallFn(cc)
 }
 
 // autoInstallRequested reports whether the config asks to be installed without
@@ -111,9 +130,87 @@ func autoInstallRequested(cc *sdkConfig.Config) bool {
 	return cc != nil && cc.Install != nil && cc.Install.Auto
 }
 
-// runInstallFn is a seam so a spec can assert AutoInstall took the unattended
-// branch without running a real installation against a real disk.
+// runInstallFn is a seam so a spec can assert AutoInstall and ManualInstall
+// reached the install without running a real installation against a real
+// disk.
 var runInstallFn = RunInstall
+
+// publishInstallFn is a seam so a spec can stand in for the providers that
+// answer agent.install.
+var publishInstallFn = publishInstall
+
+// publishInstall sends agent.install to the providers on the bus and returns
+// the data each of them answered with. With no provider registered it sends
+// nothing and returns nothing.
+func publishInstall(payload events.InstallPayload) ([]string, error) {
+	bus.Manager.Initialize()
+	if !bus.Manager.HasRegisteredPlugins() {
+		return nil, nil
+	}
+
+	// The bus has no way to drop a listener, so this one stops collecting
+	// once the publish below is over and a later publish does not reach it.
+	var answers []string
+	listening := true
+	bus.Manager.Response(events.EventInstall, func(_ *pluggable.Plugin, r *pluggable.EventResponse) {
+		if listening && r.Data != "" {
+			answers = append(answers, r.Data)
+		}
+	})
+	defer func() { listening = false }()
+
+	_, err := bus.Manager.Publish(events.EventInstall, payload)
+	return answers, err
+}
+
+// withEventConfig scans the config again with the cloud config a provider
+// answered agent.install with laid over it. A cloud config that does not scan
+// is reported and the config in hand is kept.
+func withEventConfig(cc *sdkConfig.Config, cloudConfig string, opts ...collector.Option) *sdkConfig.Config {
+	newcc, err := config.Scan(append(opts, collector.Overwrites(cloudConfig), collector.NoLogs)...)
+	if err != nil {
+		fmt.Printf("WARNING: ignoring the cloud-config sent with the install event: %s\n", err)
+		return cc
+	}
+	return newcc
+}
+
+// announceInstall publishes agent.install for an install that is about to
+// run and returns the config to install, with the cloud config of any
+// provider that answered with one laid over it. scanOpts gives the options
+// the config was scanned with; it is a function because a reader can only be
+// read once.
+func announceInstall(cc *sdkConfig.Config, scanOpts func() ([]collector.Option, error)) (*sdkConfig.Config, error) {
+	configStr, err := cc.Collector.String()
+	if err != nil {
+		return cc, err
+	}
+
+	answers, err := publishInstallFn(events.InstallPayload{Config: configStr})
+	if err != nil {
+		return cc, err
+	}
+
+	for _, data := range answers {
+		r := map[string]string{}
+		if err := json.Unmarshal([]byte(data), &r); err != nil {
+			fmt.Println(err)
+			continue
+		}
+		cloudConfig, exists := r["cc"]
+		if !exists {
+			continue
+		}
+		opts, err := scanOpts()
+		if err != nil {
+			fmt.Printf("WARNING: ignoring the cloud-config sent with the install event: %s\n", err)
+			continue
+		}
+		cc = withEventConfig(cc, cloudConfig, opts...)
+	}
+
+	return cc, nil
+}
 
 // startGetty puts a login back on tty1, which is what both install
 // entrypoints do when they are done drawing on the console.
@@ -189,6 +286,17 @@ func AutoInstall(sourceImgURL string, allowInsecureRegistries bool, dir ...strin
 	// TUI is drawing on.
 	exitOnInstallSignal()
 
+	cc, err = announceInstall(cc, func() ([]collector.Option, error) {
+		return []collector.Option{
+			collector.Directories(dir...),
+			collector.Readers(strings.NewReader(generateInstallConfForCLIArgs(sourceImgURL, allowInsecureRegistries))),
+			collector.MergeBootLine,
+		}, nil
+	})
+	if err != nil {
+		return true, cc, nil, err
+	}
+
 	if err := runInstallFn(cc); err != nil {
 		return true, cc, nil, err
 	}
@@ -228,12 +336,7 @@ func Install(cc *sdkConfig.Config, scanErr error, sourceImgURL string, allowInse
 		cloudConfig, exists := r["cc"]
 		if exists {
 			// Re-read the full config and add the config coming from the event
-			newcc, err := config.Scan(collector.Directories(dir...), collector.Overwrites(cloudConfig), collector.MergeBootLine, collector.NoLogs)
-			if err != nil {
-				fmt.Printf("WARNING: ignoring the cloud-config sent with the install event: %s\n", err)
-				return
-			}
-			cc = newcc
+			cc = withEventConfig(cc, cloudConfig, collector.Directories(dir...), collector.MergeBootLine)
 		}
 	})
 
