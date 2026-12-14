@@ -52,6 +52,9 @@ jobs:
           GH_TOKEN: ${{ secrets.SETTINGS_READ_TOKEN || github.token }}
           HAS_SETTINGS_TOKEN: ${{ secrets.SETTINGS_READ_TOKEN != '' }}
         run: |
+          # The runner starts bash with -e, which would stop this step at the
+          # checker's exit status 1 before the summary and DRIFTED are written.
+          set +e
           set -uo pipefail
           out="$RUNNER_TEMP/drift.txt"
           scripts/settings-drift.py "$GITHUB_REPOSITORY" .github | tee "$out"

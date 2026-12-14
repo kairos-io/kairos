@@ -150,5 +150,26 @@ check "an Actions setting the token cannot read is left out, not failed" pass "N
 reset; printf '{"status":500,"body":null}' > "$work/live/rulesets.json"
 check "an unreadable ruleset list fails" fail "could not read the live rulesets (HTTP 500)"
 
+# Pagination: with a page size of 3 the five rulesets are on two pages, and the
+# two deployment policies of the environment are on two pages of size 1.
+split_rulesets() {
+  jq '.body |= .[0:3]' "$work/live/rulesets.json" > "$work/tmp"
+  jq '.body |= .[3:]' "$work/live/rulesets.json" > "$work/live/rulesets__page2.json"
+  mv "$work/tmp" "$work/live/rulesets.json"
+}
+reset; admin; split_rulesets
+SETTINGS_DRIFT_PER_PAGE=3 check "rulesets on two pages are all compared" pass "5 rulesets" "RESULT no drift in what was compared"
+reset; admin; split_rulesets; rm "$work/live/rulesets__page2.json"
+SETTINGS_DRIFT_PER_PAGE=3 check "a page that cannot be read is not ignored" fail "could not read the live rulesets (HTTP 404)"
+reset; admin; split_rulesets
+edit "rulesets__page2" '.body |= map(select(.name != "releases"))'
+SETTINGS_DRIFT_PER_PAGE=3 check "a ruleset that is missing from the later page is reported" fail "DRIFT ruleset 'releases': releases.json has no live ruleset"
+reset; admin; split_rulesets
+jq -n '{status: 200, body: {total_count: 4, branch_policies: [{name: "v*", type: "tag"}, {name: "a", type: "branch"}, {name: "b", type: "branch"}]}}' > "$work/live/environments__release__deployment-branch-policies.json"
+jq -n '{status: 200, body: {total_count: 4, branch_policies: [{name: "c", type: "branch"}]}}' > "$work/live/environments__release__deployment-branch-policies__page2.json"
+SETTINGS_DRIFT_PER_PAGE=3 check "a deployment policy on the second page is seen" fail "DRIFT environment 'release': release.json: deployment_policies: only live" '"name": "c"'
+jq '.deployment_policies += [{"type": "branch", "name": "a"}, {"type": "branch", "name": "b"}, {"type": "branch", "name": "c"}]' "$work/git/environments/release.json" > "$work/tmp" && mv "$work/tmp" "$work/git/environments/release.json"
+SETTINGS_DRIFT_PER_PAGE=3 check "deployment policies on two pages are all compared" pass "RESULT no drift in what was compared"
+
 echo "passed: $passed failed: $failed"
 [ "$failed" -eq 0 ]

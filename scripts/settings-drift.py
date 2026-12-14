@@ -17,10 +17,11 @@ Usage: settings-drift.py <owner/repo> <directory> [--api-dir DIR]
   actions-settings.json   permissions, workflow and fork_pr_contributor_approval,
                           the repository Actions settings that are recorded
 
-The live state is read with `gh api` (token from GH_TOKEN). With --api-dir it is
+The live state is read with `gh api` (token from GH_TOKEN), following the pages of
+the list endpoints (rulesets and deployment branch policies). With --api-dir it is
 read from files named like the API path with "/" replaced by "__" (for example
-rulesets__123.json), each holding {"status": 200, "body": ...}. The tests use
-that and no network.
+rulesets__123.json; page n > 1 of a list is rulesets__page<n>.json), each
+holding {"status": 200, "body": ...}. The tests use that and no network.
 
 Output, one line each: `DRIFT <area>: <what differs>`, `NOT COMPARED <what>`
 and a `RESULT` line. The exit status is 1 when anything drifted or could not be
@@ -48,6 +49,7 @@ What is compared
 """
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -58,6 +60,9 @@ DEFAULTS = {
 }
 IGNORED = {"id", "source", "source_type", "created_at", "updated_at", "node_id", "_links", "current_user_can_bypass"}
 UNREADABLE = (401, 403, 404)
+# List endpoints answer 30 entries by default. The size is an environment
+# variable so that the tests can paginate small fixtures.
+PER_PAGE = int(os.environ.get("SETTINGS_DRIFT_PER_PAGE", "100"))
 
 
 def canon(value):
@@ -103,21 +108,48 @@ class Api:
         self.repo = repo
         self.api_dir = api_dir
 
-    def get(self, path):
-        """(status, body). A file or a gh answer that cannot be read is (0, None)."""
+    def get(self, path, page=None):
+        """(status, body). A file or a gh answer that cannot be read is (0, None).
+
+        With a page, the answer is that page of a list endpoint. Page 1 of a
+        recorded answer is the file of the path, page n > 1 is <path>__page<n>.
+        """
         if self.api_dir:
-            f = Path(self.api_dir) / (path.replace("/", "__") + ".json")
+            name = path.replace("/", "__") + (f"__page{page}" if page and page > 1 else "")
+            f = Path(self.api_dir) / (name + ".json")
             if not f.exists():
                 return 404, None
             data = json.loads(f.read_text())
             return data["status"], data["body"]
-        proc = subprocess.run(["gh", "api", "-i", f"repos/{self.repo}/{path}"], capture_output=True, text=True)
+        query = f"?per_page={PER_PAGE}&page={page}" if page else ""
+        proc = subprocess.run(["gh", "api", "-i", f"repos/{self.repo}/{path}{query}"], capture_output=True, text=True)
         head, sep, body = proc.stdout.replace("\r\n", "\n").partition("\n\n")
         try:
             status = int(head.split()[1])
             return status, (json.loads(body) if body.strip() else None)
         except (IndexError, ValueError):
             return 0, None
+
+
+    def get_all(self, path, key=None):
+        """(status, entries) of every page of a list endpoint.
+
+        The entries are the answer itself, or its `key` member for the endpoints
+        that wrap the list in an object. A page that cannot be read ends it with
+        that page's status.
+        """
+        entries, page = [], 1
+        while True:
+            status, body = self.get(path, page)
+            if status != 200:
+                return status, None
+            items = body.get(key) if key and isinstance(body, dict) else body
+            if not isinstance(items, list):
+                return status, None
+            entries += items
+            if len(items) < PER_PAGE:
+                return 200, entries
+            page += 1
 
 
 class Report:
@@ -151,7 +183,7 @@ def bypass_view(doc):
 
 
 def compare_rulesets(api, directory, report):
-    status, listing = api.get("rulesets")
+    status, listing = api.get_all("rulesets")
     if status != 200 or not isinstance(listing, list):
         report.add("rulesets", f"could not read the live rulesets (HTTP {status})")
         return
@@ -233,11 +265,10 @@ def compare_environments(api, directory, report):
             continue
         policies = []
         if (doc.get("deployment_branch_policy") or {}).get("custom_branch_policies"):
-            pstatus, pdoc = api.get(f"environments/{name}/deployment-branch-policies")
+            pstatus, policies = api.get_all(f"environments/{name}/deployment-branch-policies", "branch_policies")
             if pstatus != 200:
                 report.add(f"environment '{name}'", f"could not read its deployment policies (HTTP {pstatus})")
                 continue
-            policies = pdoc.get("branch_policies") or []
         report.compared["environments"] += 1
         expected = canon({k: v for k, v in want.items() if k != "name"} | {})
         expected["deployment_policies"] = canon(want.get("deployment_policies") or [])
