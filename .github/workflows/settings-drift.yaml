@@ -8,12 +8,15 @@ name: settings-drift
 # repository, and this is what notices. scripts/settings-drift.py does the
 # comparison and documents what it covers.
 #
-# The bypass actors of a ruleset and the Actions settings are visible only to
-# a token with administration access. Add the secret SETTINGS_READ_TOKEN (a
-# fine-grained token or a GitHub App token with read-only Administration on
-# this repository) to compare them. Without it the workflow compares
-# everything else and says in the summary and in a warning what it left out.
-# That is not a full pass.
+# The bypass actors of a ruleset are visible only to a token with administration
+# access, which the secret SETTINGS_READ_TOKEN provides (a fine-grained token
+# with read-only Administration on this repository). Without it the workflow
+# compares everything else and says in the summary and in a warning what it
+# left out. That is not a full pass. The Actions settings are not compared
+# today: their endpoints answer 403 to that token. A token that has expired or
+# was revoked fails the run with one message and the same issue and Slack
+# steps as a difference. See the "Drift check" section of
+# .github/rulesets/README.md for the expiry date and how to renew the token.
 #
 # On a difference the job opens an issue, or comments on the open one, and a
 # second job posts to Slack with SLACK_RELEASE_WEBHOOK.
@@ -32,10 +35,13 @@ concurrency:
 
 env:
   ISSUE_TITLE: 'Repository settings differ from git'
+  TOKEN_ISSUE_TITLE: 'Settings drift check cannot read the settings'
 
 jobs:
   compare:
     runs-on: ubuntu-latest
+    outputs:
+      token_expired: ${{ steps.compare.outputs.token_expired }}
     permissions:
       contents: read
       issues: write
@@ -46,6 +52,7 @@ jobs:
           persist-credentials: false
 
       - name: Compare the live settings with git
+        id: compare
         env:
           # The secret is optional: github.token sees the rulesets, the
           # environment and the public parts, not the bypass actors.
@@ -63,7 +70,7 @@ jobs:
             echo "## Settings drift"
             echo
             if [[ "$HAS_SETTINGS_TOKEN" != "true" ]]; then
-              echo "The secret SETTINGS_READ_TOKEN is not set, so bypass actors and the Actions settings were **not compared**."
+              echo "The secret SETTINGS_READ_TOKEN is not set, so the bypass actors of the rulesets were **not compared**."
               echo
             fi
             echo '```'
@@ -72,6 +79,10 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           if grep -q '^NOT COMPARED' "$out"; then
             echo "::warning::Some settings were not compared, see the summary of this run"
+          fi
+          grep '^WARNING' "$out" | sed 's/^WARNING /::warning::/' || true
+          if grep -q '^DRIFT token:' "$out"; then
+            echo "token_expired=true" >> "$GITHUB_OUTPUT"
           fi
           if [[ $status -ne 0 ]]; then
             echo "DRIFTED=true" >> "$GITHUB_ENV"
@@ -84,26 +95,39 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          TOKEN_EXPIRED: ${{ steps.compare.outputs.token_expired }}
         run: |
           set -euo pipefail
+          title="$ISSUE_TITLE"
           {
-            echo "The live settings of this repository differ from the files in git. Run: $RUN_URL"
-            echo
-            echo "Fix it either by applying the file in the settings, or by changing the file in the same pull request as the setting (see .github/rulesets/README.md)."
+            if [[ "$TOKEN_EXPIRED" == "true" ]]; then
+              title="$TOKEN_ISSUE_TITLE"
+              echo "The settings drift check could not run: the token it reads the settings with was refused. Run: $RUN_URL"
+              echo
+              echo "Renew the secret SETTINGS_READ_TOKEN (see the Drift check section of .github/rulesets/README.md)."
+            else
+              echo "The live settings of this repository differ from the files in git. Run: $RUN_URL"
+              echo
+              echo "Fix it either by applying the file in the settings, or by changing the file in the same pull request as the setting (see .github/rulesets/README.md)."
+            fi
             echo
             echo '```'
             grep -v '^NOT COMPARED' "$RUNNER_TEMP/drift.txt"
             echo '```'
           } > "$RUNNER_TEMP/body.md"
           existing="$(gh issue list --state open --author 'app/github-actions' \
-            --search "\"$ISSUE_TITLE\" in:title" --json number,title \
-            --jq "[.[] | select(.title == \"$ISSUE_TITLE\")][0].number // empty")"
+            --search "\"$title\" in:title" --json number,title \
+            --jq "[.[] | select(.title == \"$title\")][0].number // empty")"
           if [[ -n "$existing" ]]; then
             gh issue comment "$existing" --body-file "$RUNNER_TEMP/body.md"
           else
-            gh issue create --title "$ISSUE_TITLE" --body-file "$RUNNER_TEMP/body.md"
+            gh issue create --title "$title" --body-file "$RUNNER_TEMP/body.md"
           fi
-          echo "::error::the live settings differ from git, see the report"
+          if [[ "$TOKEN_EXPIRED" == "true" ]]; then
+            echo "::error::SETTINGS_READ_TOKEN is expired or revoked, see the report"
+          else
+            echo "::error::the live settings differ from git, see the report"
+          fi
           exit 1
 
   # Tells the maintainers on Slack, like notify-release-failure in
@@ -119,8 +143,12 @@ jobs:
         env:
           SLACK_RELEASE_WEBHOOK: ${{ secrets.SLACK_RELEASE_WEBHOOK }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          TOKEN_EXPIRED: ${{ needs.compare.outputs.token_expired }}
         run: |
           text="Repository settings differ from git. Run: ${RUN_URL}"
+          if [ "${TOKEN_EXPIRED}" = "true" ]; then
+            text="Settings drift check failed: SETTINGS_READ_TOKEN is expired or revoked. Run: ${RUN_URL}"
+          fi
           if [ -z "${SLACK_RELEASE_WEBHOOK:-}" ]; then
             echo "::warning::${text}"
             exit 0

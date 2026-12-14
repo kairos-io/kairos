@@ -259,6 +259,11 @@ next version is chosen.
   installation, only its URL in the secret
   (`gh secret set SLACK_RELEASE_WEBHOOK`). Without the secret the messages
   appear only as warnings in the workflow run, and the release still works.
+- The repository secret `SETTINGS_READ_TOKEN`. The `settings-drift` workflow
+  uses it to read the bypass actors of the rulesets, which only a token with
+  administration access sees. The workflow still runs without it, and compares
+  less. See the Drift check section of `.github/rulesets/README.md` for the
+  expiry date and how to renew it.
 - The rulesets in `.github/rulesets/` (Settings, Rules, Rulesets, New
   ruleset, Import a ruleset). They carry the repository's expected state, so a
   change to the rulesets in the settings should come with a change to the
