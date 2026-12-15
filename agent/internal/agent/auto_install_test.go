@@ -138,6 +138,13 @@ func fakeInstallProvider(dir, received string, answer map[string]string) {
 	Expect(os.WriteFile(filepath.Join(dir, "agent-provider-fake"), []byte(script), 0o755)).To(Succeed())
 }
 
+// failingInstallProvider writes an agent-provider into dir that answers every
+// event with the error the bundled k3s provider gives when it has no token.
+func failingInstallProvider(dir string) {
+	script := "#!/bin/sh\ncat >/dev/null\necho '{\"error\": \"no token supplied\"}'\n"
+	Expect(os.WriteFile(filepath.Join(dir, "agent-provider-failing"), []byte(script), 0o755)).To(Succeed())
+}
+
 var _ = Describe("agent.install on unattended installs", func() {
 	var configDir, providerDir, received string
 
@@ -229,11 +236,8 @@ var _ = Describe("agent.install on unattended installs", func() {
 		})
 
 		It("installs the scanned config when a provider fails the event", func() {
-			originalPublish := publishInstallFn
-			publishInstallFn = func(events.InstallPayload) ([]string, error) {
-				return nil, errors.New("no token supplied or couldn't read from providers")
-			}
-			DeferCleanup(func() { publishInstallFn = originalPublish })
+			failingInstallProvider(providerDir)
+			bus.Manager.Initialize(providerDir)
 
 			var got *sdkConfig.Config
 			original := runInstallFn
@@ -253,27 +257,19 @@ var _ = Describe("agent.install on unattended installs", func() {
 		})
 
 		It("still installs the cloud config a provider answered with when another one fails the event", func() {
-			originalPublish := publishInstallFn
-			publishInstallFn = func(events.InstallPayload) ([]string, error) {
-				return []string{`{"cc":"#cloud-config\ninstall:\n  auto: true\n  reboot: true\n  device: /dev/fromprovider\n"}`},
-					errors.New("no token supplied or couldn't read from providers")
-			}
-			DeferCleanup(func() { publishInstallFn = originalPublish })
-
-			var got *sdkConfig.Config
-			original := runInstallFn
-			runInstallFn = func(cc *sdkConfig.Config) error {
-				got = cc
-				return nil
-			}
-			DeferCleanup(func() { runInstallFn = original })
+			fakeInstallProvider(providerDir, received, map[string]string{
+				"cc": "#cloud-config\ninstall:\n  auto: true\n  reboot: true\n  device: /dev/fromprovider\n",
+			})
+			failingInstallProvider(providerDir)
+			bus.Manager.Initialize(providerDir)
+			got := stubInstall()
 
 			installed, _, _, err := AutoInstall("", false, configDir)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(installed).To(BeTrue())
-			Expect(got).ToNot(BeNil())
-			Expect(got.Install.Device).To(Equal("/dev/fromprovider"))
-			Expect(got.Debug).To(BeTrue())
+			Expect(*got).ToNot(BeNil())
+			Expect((*got).Install.Device).To(Equal("/dev/fromprovider"))
+			Expect((*got).Debug).To(BeTrue())
 		})
 	})
 
@@ -321,11 +317,8 @@ var _ = Describe("agent.install on unattended installs", func() {
 		})
 
 		It("installs the scanned config when a provider fails the event", func() {
-			originalPublish := publishInstallFn
-			publishInstallFn = func(events.InstallPayload) ([]string, error) {
-				return nil, errors.New("no token supplied or couldn't read from providers")
-			}
-			DeferCleanup(func() { publishInstallFn = originalPublish })
+			failingInstallProvider(providerDir)
+			bus.Manager.Initialize(providerDir)
 
 			var got *sdkConfig.Config
 			original := runInstallFn
@@ -339,6 +332,20 @@ var _ = Describe("agent.install on unattended installs", func() {
 			Expect(got).ToNot(BeNil())
 			Expect(got.Install.Device).To(Equal("/dev/fromconfig"))
 			Expect(got.Debug).To(BeTrue())
+		})
+
+		It("still installs the cloud config a provider answered with when another one fails the event", func() {
+			fakeInstallProvider(providerDir, received, map[string]string{
+				"cc": "#cloud-config\ninstall:\n  device: /dev/fromprovider\n",
+			})
+			failingInstallProvider(providerDir)
+			bus.Manager.Initialize(providerDir)
+			got := stubInstall()
+
+			Expect(ManualInstall(configFile, "", "", false, false, false, false, false)).To(Succeed())
+			Expect(*got).ToNot(BeNil())
+			Expect((*got).Install.Device).To(Equal("/dev/fromprovider"))
+			Expect((*got).Debug).To(BeTrue())
 		})
 	})
 })

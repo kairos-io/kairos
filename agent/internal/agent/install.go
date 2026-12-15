@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -135,13 +136,10 @@ func autoInstallRequested(cc *sdkConfig.Config) bool {
 // disk.
 var runInstallFn = RunInstall
 
-// publishInstallFn is a seam so a spec can stand in for the providers that
-// answer agent.install.
-var publishInstallFn = publishInstall
-
 // publishInstall sends agent.install to the providers on the bus and returns
-// the data each of them answered with. With no provider registered it sends
-// nothing and returns nothing.
+// the data each of them answered with. A provider that fails the event does
+// not end the process: its error is returned with the answers of the others.
+// With no provider registered it sends nothing and returns nothing.
 func publishInstall(payload events.InstallPayload) ([]string, error) {
 	bus.Manager.Initialize()
 	if !bus.Manager.HasRegisteredPlugins() {
@@ -150,16 +148,25 @@ func publishInstall(payload events.InstallPayload) ([]string, error) {
 
 	// The bus has no way to drop a listener, so this one stops collecting
 	// once the publish below is over and a later publish does not reach it.
-	var answers []string
-	listening := true
+	// The providers answer concurrently, hence the lock.
+	var (
+		mu        sync.Mutex
+		answers   []string
+		listening = true
+	)
 	bus.Manager.Response(events.EventInstall, func(_ *pluggable.Plugin, r *pluggable.EventResponse) {
-		if listening && r.Data != "" {
+		mu.Lock()
+		defer mu.Unlock()
+		if listening && !r.Errored() && r.Data != "" {
 			answers = append(answers, r.Data)
 		}
 	})
-	defer func() { listening = false }()
 
-	_, err := bus.Manager.Publish(events.EventInstall, payload)
+	err := bus.Manager.PublishCollectingErrors(events.EventInstall, payload)
+
+	mu.Lock()
+	defer mu.Unlock()
+	listening = false
 	return answers, err
 }
 
@@ -187,7 +194,7 @@ func announceInstall(cc *sdkConfig.Config, scanOpts func() ([]collector.Option, 
 		return cc, err
 	}
 
-	answers, err := publishInstallFn(events.InstallPayload{Config: configStr})
+	answers, err := publishInstall(events.InstallPayload{Config: configStr})
 	if err != nil {
 		fmt.Printf("WARNING: ignoring the error from the install event: %s\n", err)
 	}
