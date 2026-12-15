@@ -179,7 +179,8 @@ func withEventConfig(cc *sdkConfig.Config, cloudConfig string, opts ...collector
 // run and returns the config to install, with the cloud config of any
 // provider that answered with one laid over it. scanOpts gives the options
 // the config was scanned with; it is a function because a reader can only be
-// read once.
+// read once. A provider that fails the event does not stop the install: the
+// error is reported and the answers that did come back are still applied.
 func announceInstall(cc *sdkConfig.Config, scanOpts func() ([]collector.Option, error)) (*sdkConfig.Config, error) {
 	configStr, err := cc.Collector.String()
 	if err != nil {
@@ -188,7 +189,7 @@ func announceInstall(cc *sdkConfig.Config, scanOpts func() ([]collector.Option, 
 
 	answers, err := publishInstallFn(events.InstallPayload{Config: configStr})
 	if err != nil {
-		return cc, err
+		fmt.Printf("WARNING: ignoring the error from the install event: %s\n", err)
 	}
 
 	for _, data := range answers {

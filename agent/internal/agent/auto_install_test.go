@@ -228,24 +228,52 @@ var _ = Describe("agent.install on unattended installs", func() {
 			Expect(got.Install.Device).To(Equal("/dev/fromconfig"))
 		})
 
-		It("does not install when the event cannot be published", func() {
-			sentinel := errors.New("publish failed")
+		It("installs the scanned config when a provider fails the event", func() {
 			originalPublish := publishInstallFn
-			publishInstallFn = func(events.InstallPayload) ([]string, error) { return nil, sentinel }
+			publishInstallFn = func(events.InstallPayload) ([]string, error) {
+				return nil, errors.New("no token supplied or couldn't read from providers")
+			}
 			DeferCleanup(func() { publishInstallFn = originalPublish })
 
-			ran := false
+			var got *sdkConfig.Config
 			original := runInstallFn
-			runInstallFn = func(*sdkConfig.Config) error {
-				ran = true
+			runInstallFn = func(cc *sdkConfig.Config) error {
+				got = cc
+				return nil
+			}
+			DeferCleanup(func() { runInstallFn = original })
+
+			installed, cc, _, err := AutoInstall("", false, configDir)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(installed).To(BeTrue())
+			Expect(got).ToNot(BeNil())
+			Expect(got).To(BeIdenticalTo(cc))
+			Expect(got.Install.Device).To(Equal("/dev/fromconfig"))
+			Expect(got.Debug).To(BeTrue())
+		})
+
+		It("still installs the cloud config a provider answered with when another one fails the event", func() {
+			originalPublish := publishInstallFn
+			publishInstallFn = func(events.InstallPayload) ([]string, error) {
+				return []string{`{"cc":"#cloud-config\ninstall:\n  auto: true\n  reboot: true\n  device: /dev/fromprovider\n"}`},
+					errors.New("no token supplied or couldn't read from providers")
+			}
+			DeferCleanup(func() { publishInstallFn = originalPublish })
+
+			var got *sdkConfig.Config
+			original := runInstallFn
+			runInstallFn = func(cc *sdkConfig.Config) error {
+				got = cc
 				return nil
 			}
 			DeferCleanup(func() { runInstallFn = original })
 
 			installed, _, _, err := AutoInstall("", false, configDir)
+			Expect(err).ToNot(HaveOccurred())
 			Expect(installed).To(BeTrue())
-			Expect(err).To(MatchError(sentinel))
-			Expect(ran).To(BeFalse())
+			Expect(got).ToNot(BeNil())
+			Expect(got.Install.Device).To(Equal("/dev/fromprovider"))
+			Expect(got.Debug).To(BeTrue())
 		})
 	})
 
@@ -290,6 +318,27 @@ var _ = Describe("agent.install on unattended installs", func() {
 			Expect(ManualInstall(configFile, "", "/dev/fromflag", false, false, false, false, false)).To(Succeed())
 			Expect(got).ToNot(BeNil())
 			Expect(got.Install.Device).To(Equal("/dev/fromflag"))
+		})
+
+		It("installs the scanned config when a provider fails the event", func() {
+			originalPublish := publishInstallFn
+			publishInstallFn = func(events.InstallPayload) ([]string, error) {
+				return nil, errors.New("no token supplied or couldn't read from providers")
+			}
+			DeferCleanup(func() { publishInstallFn = originalPublish })
+
+			var got *sdkConfig.Config
+			original := runInstallFn
+			runInstallFn = func(cc *sdkConfig.Config) error {
+				got = cc
+				return nil
+			}
+			DeferCleanup(func() { runInstallFn = original })
+
+			Expect(ManualInstall(configFile, "", "", false, false, false, false, false)).To(Succeed())
+			Expect(got).ToNot(BeNil())
+			Expect(got.Install.Device).To(Equal("/dev/fromconfig"))
+			Expect(got.Debug).To(BeTrue())
 		})
 	})
 })
