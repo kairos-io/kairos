@@ -496,8 +496,23 @@ var _ = Describe("Elemental", Label("elemental"), func() {
 			var restore func()
 
 			BeforeEach(func() {
-				restore = elemental.SetPartLabelDevice(func(name string) (string, error) {
-					return "/dev/" + name, nil
+				// The fake device of a partition is /dev/<partition name>.
+				restore = elemental.SetPartitionDevice(func(disk string, number int) (string, error) {
+					d, err := diskfs.Open(disk)
+					if err != nil {
+						return "", err
+					}
+					defer func() { _ = d.Close() }()
+					table, err := d.GetPartitionTable()
+					if err != nil {
+						return "", err
+					}
+					for _, p := range table.GetPartitions() {
+						if gp, ok := p.(*gpt.Partition); ok && gp.Index == number {
+							return "/dev/" + gp.Name, nil
+						}
+					}
+					return "", fmt.Errorf("no partition %d on %s", number, disk)
 				})
 			})
 

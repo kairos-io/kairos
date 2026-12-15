@@ -78,9 +78,9 @@ func resolveTarget(target string) (string, error) {
 			return "", fmt.Errorf("target contains 'parlabel' or 'partuuid', looks like its a partition instead of a disk: %s", target)
 		}
 		// Use EvanSymlinks to properly resolve the full path to the target
-		device, err := filepath.EvalSymlinks(target)
+		device, err := yipPlugins.ResolveDisk(target)
 		if err != nil {
-			return "", fmt.Errorf("failed to read device link for %s: %w", target, err)
+			return "", err
 		}
 		if !strings.HasPrefix(device, "/dev/") {
 			return "", fmt.Errorf("device %s is not a valid device path", device)

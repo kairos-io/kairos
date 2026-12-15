@@ -48,6 +48,7 @@ import (
 	sdkPartitions "github.com/kairos-io/kairos/v4/sdk/types/partitions"
 	sdkSpec "github.com/kairos-io/kairos/v4/sdk/types/spec"
 	sdkImage "github.com/kairos-io/kairos/v4/sdk/utils/image"
+	yipPlugins "github.com/mudler/yip/pkg/plugins"
 )
 
 // fetchSSH is a variable so tests can fetch without a server.
@@ -161,14 +162,15 @@ func (e *Elemental) PartitionAndFormatDevice(i sdkSpec.SharedInstallSpec) error 
 					continue
 				}
 				e.config.Logger.Debugf("Formatting partition: %s", configPart.FilesystemLabel)
-				// Get full partition path by the /dev/disk/by-partlabel/ facility
-				// So we don't need to infer the actual device under it but get udev to tell us
-				// So this works for "normal" devices that have the "expected" partitions (i.e. /dev/sda has /dev/sda1, /dev/sda2)
-				// And "weird" devices that have special subdevices like mmc or nvme
-				// i.e. /dev/mmcblk0 has /dev/mmcblk0p1, /dev/mmcblk0p2
-				device, err := partLabelDevice(configPart.Name)
+				// Ask the kernel which device holds this partition of the target disk, so the
+				// name does not have to be inferred: /dev/sda has /dev/sda1, /dev/mmcblk0 has
+				// /dev/mmcblk0p1 and a device-mapper disk has dm devices of its own.
+				// The lookup is per disk, a partition of another disk with the same name
+				// is never picked.
+				device, err := partitionDevice(i.GetTarget(), p.(*gpt.Partition).Index)
 				if err != nil {
-					e.config.Logger.Errorf("Failed finding partition %s by partition label: %s", configPart.FilesystemLabel, err)
+					e.config.Logger.Errorf("Failed finding the device of partition %s: %s", configPart.FilesystemLabel, err)
+					return err
 				}
 				err = partitioner.FormatDevice(e.config.Logger, e.config.Runner, device, fs, configPart.FilesystemLabel)
 				if err != nil {
@@ -188,9 +190,7 @@ func (e *Elemental) PartitionAndFormatDevice(i sdkSpec.SharedInstallSpec) error 
 	return nil
 }
 
-var partLabelDevice = func(name string) (string, error) {
-	return filepath.EvalSymlinks(fmt.Sprintf("/dev/disk/by-partlabel/%s", name))
-}
+var partitionDevice = yipPlugins.PartitionDevice
 
 // MountPartitions mounts configured partitions. Partitions with an unset mountpoint are not mounted.
 // Note umounts must be handled by caller logic.
