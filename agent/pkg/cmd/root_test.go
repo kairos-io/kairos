@@ -13,6 +13,7 @@ import (
 	"github.com/kairos-io/kairos/v4/agent/internal/phonehome"
 	agentConfig "github.com/kairos-io/kairos/v4/agent/pkg/config"
 	"github.com/kairos-io/kairos/v4/agent/pkg/constants"
+	v1mock "github.com/kairos-io/kairos/v4/agent/tests/mocks"
 	"github.com/kairos-io/kairos/v4/sdk/bundles"
 	"github.com/kairos-io/kairos/v4/sdk/collector"
 	sdkConfig "github.com/kairos-io/kairos/v4/sdk/types/config"
@@ -20,6 +21,7 @@ import (
 	sdkLogger "github.com/kairos-io/kairos/v4/sdk/types/logger"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
+	"github.com/twpayne/go-vfs/v5"
 	"github.com/twpayne/go-vfs/v5/vfst"
 )
 
@@ -70,6 +72,143 @@ func TestCatalogMissPreservesErrorForNonURI(t *testing.T) {
 	err = installCatalogOrURIExtension(cfg, []string{extensiontypes.DefaultCatalogURL}, "not-a-source", "", "sysext")
 	if err == nil || !strings.Contains(err.Error(), "download failed") {
 		t.Fatalf("expected catalog error for a non-URI request, got %v", err)
+	}
+}
+
+// recordingClient serves documents by URL onto the test filesystem and keeps
+// every URL it was asked for. A URL with no document fails, which is how an
+// unreachable host is simulated.
+type recordingClient struct {
+	fs        vfs.FS
+	documents map[string]string
+	requested []string
+}
+
+func (c *recordingClient) GetURL(_ sdkLogger.KairosLogger, url, destination string) error {
+	c.requested = append(c.requested, url)
+	document, found := c.documents[url]
+	if !found {
+		return errors.New("connection refused")
+	}
+	return c.fs.WriteFile(destination, []byte(document), 0644)
+}
+
+func sysextInstallConfig(t *testing.T, documents map[string]string) (*sdkConfig.Config, *recordingClient, *v1mock.FakeImageExtractor) {
+	t.Helper()
+	fs, cleanup, err := vfst.NewTestFS(map[string]interface{}{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cleanup)
+	logger := sdkLogger.NewNullLogger()
+	client := &recordingClient{fs: fs, documents: documents}
+	extractor := v1mock.NewFakeImageExtractor(logger)
+	cfg := agentConfig.NewConfig(
+		agentConfig.WithFs(fs),
+		agentConfig.WithLogger(logger),
+		agentConfig.WithClient(client),
+		agentConfig.WithImageExtractor(extractor),
+	)
+	cfg.Platform.GolangArch = "amd64"
+	return cfg, client, extractor
+}
+
+// A local image installs with no catalog reachable: the path is already the
+// answer, so nothing is fetched before the copy.
+func TestSysextInstallFromAPathFetchesNoCatalog(t *testing.T) {
+	cfg, client, _ := sysextInstallConfig(t, nil)
+	if err := vfs.MkdirAll(cfg.Fs, "/src", 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Fs.WriteFile("/src/tools.sysext.raw", []byte("local image"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := installCatalogOrURIExtension(cfg, []string{extensiontypes.DefaultCatalogURL}, "/src/tools.sysext.raw", "", "sysext"); err != nil {
+		t.Fatalf("installing a local image with no catalog reachable: %v", err)
+	}
+	if len(client.requested) != 0 {
+		t.Fatalf("requested %q, want no catalog fetched for a path", client.requested)
+	}
+	copied, err := cfg.Fs.ReadFile("/var/lib/kairos/extensions/tools.sysext.raw")
+	if err != nil {
+		t.Fatalf("the local image was not installed: %v", err)
+	}
+	if string(copied) != "local image" {
+		t.Fatalf("installed content = %q", copied)
+	}
+}
+
+func TestSysextInstallFromARegistryFetchesNoCatalog(t *testing.T) {
+	cfg, client, extractor := sysextInstallConfig(t, nil)
+
+	if err := installCatalogOrURIExtension(cfg, []string{extensiontypes.DefaultCatalogURL}, "docker://ghcr.io/example/tools.sysext.raw:1.0", "", "sysext"); err != nil {
+		t.Fatal(err)
+	}
+	if len(client.requested) != 0 {
+		t.Fatalf("requested %q, want no catalog fetched for an image reference", client.requested)
+	}
+	if !extractor.WasCalledWithImageRef("ghcr.io/example/tools.sysext.raw:1.0") {
+		t.Fatalf("extractor calls = %+v, want the image pulled", extractor.ClientCalls)
+	}
+}
+
+// A failed download is reported as it is, after one attempt, rather than once
+// as a catalog and again as the image.
+func TestSysextInstallFromAnHTTPSURIDownloadsOnce(t *testing.T) {
+	cfg, client, _ := sysextInstallConfig(t, nil)
+	const uri = "https://example.test/tools.sysext.raw"
+
+	err := installCatalogOrURIExtension(cfg, []string{extensiontypes.DefaultCatalogURL}, uri, "", "sysext")
+	if err == nil || !strings.Contains(err.Error(), "connection refused") {
+		t.Fatalf("expected the download error, got %v", err)
+	}
+	if len(client.requested) != 1 || client.requested[0] != uri {
+		t.Fatalf("requested %q, want only %q, once", client.requested, uri)
+	}
+}
+
+func TestSysextInstallRefusesAVersionOnAReference(t *testing.T) {
+	cfg, client, _ := sysextInstallConfig(t, nil)
+
+	err := installCatalogOrURIExtension(cfg, []string{extensiontypes.DefaultCatalogURL}, "oci:ghcr.io/example/tools.sysext.raw", "1.0.0", "sysext")
+	if err == nil || !strings.Contains(err.Error(), "cannot also take version") {
+		t.Fatalf("expected a version-on-reference error, got %v", err)
+	}
+	if len(client.requested) != 0 {
+		t.Fatalf("requested %q, want nothing fetched", client.requested)
+	}
+}
+
+func TestSysextInstallResolvesANameThroughTheCatalog(t *testing.T) {
+	const digest = "1111111111111111111111111111111111111111111111111111111111111111"
+	const catalogURL = "https://example.test/releases.json"
+	cfg, client, extractor := sysextInstallConfig(t, map[string]string{
+		catalogURL: `{"repo": "kairos-io/hadron-layers", "layers": [{"name": "git", "latest": "2.55.0", "tags": [
+			{"tag": "2.55.0", "sysext": {"amd64": {"oci": "ghcr.io/kairos-io/hadron-layers/sysext/git@sha256:` + digest + `"}}}
+		]}]}`,
+	})
+
+	if err := installCatalogOrURIExtension(cfg, []string{catalogURL}, "git", "", "sysext"); err != nil {
+		t.Fatal(err)
+	}
+	if len(client.requested) != 1 || client.requested[0] != catalogURL {
+		t.Fatalf("requested %q, want the catalog fetched once", client.requested)
+	}
+	if !extractor.WasCalledWithImageRef("ghcr.io/kairos-io/hadron-layers/sysext/git@sha256:" + digest) {
+		t.Fatalf("extractor calls = %+v, want the catalog image pulled", extractor.ClientCalls)
+	}
+}
+
+func TestConfextInstallRefusesANameWithNoCatalog(t *testing.T) {
+	cfg, client, _ := sysextInstallConfig(t, nil)
+
+	err := installCatalogOrURIExtension(cfg, nil, "git", "", "confext")
+	if err == nil || !strings.Contains(err.Error(), "docker:") {
+		t.Fatalf("expected an error listing the accepted sources, got %v", err)
+	}
+	if len(client.requested) != 0 {
+		t.Fatalf("requested %q, want nothing fetched", client.requested)
 	}
 }
 
@@ -127,7 +266,7 @@ func TestSysextInstallCatalogValidation(t *testing.T) {
 	if err := runCommand(t, confextInstall, "--catalog", "https://example.test/catalog.json", "git"); err == nil || err.Error() != "--catalog is only supported for sysext" {
 		t.Fatalf("expected confext catalog error, got %v", err)
 	}
-	if err := runCommand(t, confextInstall, "--version", "1.0.0", "oci:example.test/git:1.0.0"); err == nil || err.Error() != "--version requires --catalog" {
+	if err := runCommand(t, confextInstall, "--version", "1.0.0", "oci:example.test/git:1.0.0"); err == nil || err.Error() != "--version is only supported for sysext" {
 		t.Fatalf("expected version validation error, got %v", err)
 	}
 }
@@ -183,6 +322,21 @@ func TestStartForceFlagIsDeprecatedNoOp(t *testing.T) {
 	}
 	if !strings.HasPrefix(force.Usage, "Deprecated") {
 		t.Fatalf("start --force usage = %q, want it to say the flag is deprecated", force.Usage)
+	}
+}
+
+func TestSysextEnableDisableBootStateFlagUsage(t *testing.T) {
+	for _, verb := range []string{"Enable", "Disable"} {
+		command := findCommand(t, "sysext", strings.ToLower(verb))
+		for _, name := range []string{"recovery", "common"} {
+			flag := command.Flags().Lookup(name)
+			if flag == nil {
+				t.Fatalf("sysext %s has no --%s flag", command.Name(), name)
+			}
+			if !strings.HasPrefix(flag.Usage, verb) || strings.Contains(flag.Usage, "List") {
+				t.Fatalf("sysext %s --%s usage = %q, want it to start with %q", command.Name(), name, flag.Usage, verb)
+			}
+		}
 	}
 }
 
@@ -630,6 +784,76 @@ func TestUpgradeRegistersDryRunFlag(t *testing.T) {
 	}
 }
 
+// executeUpgrade runs `kairos-agent args` through the whole command tree with
+// the actions of upgrade and list-releases swapped for recorders, and returns
+// the path and positionals of the action that ran, if any, and the error.
+func executeUpgrade(t *testing.T, args ...string) ([]string, []string, error) {
+	t.Helper()
+	root := NewCommand()
+	root.SetOut(io.Discard)
+	root.SetErr(io.Discard)
+	var ranPath, ranArgs []string
+	for _, path := range [][]string{{"upgrade"}, listReleases} {
+		command, _, err := root.Find(path)
+		if err != nil || command.Name() != path[len(path)-1] {
+			t.Fatalf("command %q not found: %v", strings.Join(path, " "), err)
+		}
+		command.PreRunE = nil
+		command.RunE = func(c *cobra.Command, positional []string) error {
+			ranPath = strings.Fields(c.CommandPath())[1:]
+			ranArgs = positional
+			return nil
+		}
+	}
+	root.SetArgs(args)
+	err := root.Execute()
+	return ranPath, ranArgs, err
+}
+
+// Flags are read only up to the first positional, so `upgrade IMAGE --dry-run`
+// used to run a real upgrade from IMAGE with --dry-run dropped on the floor.
+func TestUpgradeRefusesArgumentsAfterTheSource(t *testing.T) {
+	for _, args := range [][]string{
+		{"upgrade", "oci:quay.io/kairos/foo:v1", "--dry-run"},
+		{"upgrade", "oci:quay.io/kairos/foo:v1", "--recovery"},
+		{"upgrade", "oci:quay.io/kairos/foo:v1", "oci:quay.io/kairos/bar:v2"},
+	} {
+		ranPath, _, err := executeUpgrade(t, args...)
+		if ranPath != nil {
+			t.Fatalf("%q ran %q, want it refused before any action", args, ranPath)
+		}
+		if err == nil || !strings.Contains(err.Error(), "at most one source argument") || !strings.Contains(err.Error(), args[2]) {
+			t.Fatalf("%q = %v, want an error naming the extra argument %q", args, err, args[2])
+		}
+	}
+}
+
+func TestUpgradeAcceptsFlagsFirstAndASingleSource(t *testing.T) {
+	for _, tc := range []struct {
+		args     []string
+		wantPath []string
+		wantArgs []string
+	}{
+		{args: []string{"upgrade"}, wantPath: []string{"upgrade"}, wantArgs: []string{}},
+		{args: []string{"upgrade", "oci:quay.io/kairos/foo:v1"}, wantPath: []string{"upgrade"}, wantArgs: []string{"oci:quay.io/kairos/foo:v1"}},
+		{args: []string{"upgrade", "--dry-run", "oci:quay.io/kairos/foo:v1"}, wantPath: []string{"upgrade"}, wantArgs: []string{"oci:quay.io/kairos/foo:v1"}},
+		{args: []string{"upgrade", "--dry-run", "--source", "oci:quay.io/kairos/foo:v1"}, wantPath: []string{"upgrade"}, wantArgs: []string{}},
+		{args: []string{"upgrade", "list-releases"}, wantPath: listReleases, wantArgs: []string{}},
+		{args: []string{"upgrade", "list-releases", "--output", "json"}, wantPath: listReleases, wantArgs: []string{}},
+	} {
+		ranPath, ranArgs, err := executeUpgrade(t, tc.args...)
+		if err != nil {
+			t.Fatalf("%q = %v, want it accepted", tc.args, err)
+		}
+		if strings.Join(ranPath, " ") != strings.Join(tc.wantPath, " ") {
+			t.Fatalf("%q ran %q, want %q", tc.args, ranPath, tc.wantPath)
+		}
+		if strings.Join(ranArgs, " ") != strings.Join(tc.wantArgs, " ") {
+			t.Fatalf("%q ran with positionals %q, want %q", tc.args, ranArgs, tc.wantArgs)
+		}
+	}
+}
+
 func TestReleaseCollectorKeepsEveryProvidersReleases(t *testing.T) {
 	rc := &releaseCollector{}
 	rc.collect(`["v3.5.0","v3.4.2"]`)
@@ -935,4 +1159,17 @@ func TestInstallBundleFlagsHaveUsage(t *testing.T) {
 			t.Errorf("flag %s has no usage text", f.Name)
 		}
 	})
+}
+
+func TestVerifyImagesCommand(t *testing.T) {
+	cmd, _, err := NewCommand().Find([]string{"verify-images"})
+	if err != nil || cmd == nil || cmd.Name() != "verify-images" {
+		t.Fatalf("verify-images is not registered: cmd=%v err=%v", cmd, err)
+	}
+	if cmd.Flags().Lookup("dir") == nil {
+		t.Fatal("verify-images has no --dir flag")
+	}
+	if err := cmd.Args(cmd, []string{"extra"}); err == nil {
+		t.Fatal("verify-images should refuse positional arguments")
+	}
 }

@@ -13,7 +13,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/avast/retry-go"
 	"github.com/google/go-tpm/tpm2"
 	"github.com/google/go-tpm/tpm2/transport"
 	"github.com/google/go-tpm/tpm2/transport/linuxtpm"
@@ -21,6 +20,7 @@ import (
 	"github.com/kairos-io/kairos/v4/immucore/internal/constants"
 	"github.com/kairos-io/kairos/v4/sdk/blockdev"
 	sdkConstants "github.com/kairos-io/kairos/v4/sdk/constants"
+	"github.com/kairos-io/kairos/v4/sdk/retry"
 	"github.com/kairos-io/kairos/v4/sdk/state"
 	"golang.org/x/term"
 )
@@ -227,6 +227,20 @@ func RebootOrWait(msg string, err error) {
 	announceOnConsoles(ConsoleDevices(), failureLine(msg, err, "Halting boot"))
 	if herr := syscall.Reboot(syscall.LINUX_REBOOT_CMD_HALT); herr != nil {
 		KLog.Logger.Err(herr).Msg("halt syscall failed; blocking to avoid boot continuation")
+		select {}
+	}
+}
+
+// RebootWithMessage writes msg to every console and restarts the machine. It
+// is for a planned reboot, not a failure: the caller has already told the boot
+// loader what to start next. It blocks if the reboot syscall fails, so the
+// boot never continues past it.
+func RebootWithMessage(msg string) {
+	KLog.Logger.Info().Msg(msg)
+	announceOnConsoles(ConsoleDevices(), msg+" - Rebooting")
+	syscall.Sync()
+	if err := syscall.Reboot(syscall.LINUX_REBOOT_CMD_RESTART); err != nil {
+		KLog.Logger.Err(err).Msg("reboot syscall failed; blocking to avoid boot continuation")
 		select {}
 	}
 }
@@ -698,13 +712,13 @@ func detectWriteProtected() bool {
 			}
 			return errors.New("no candidate device answered")
 		},
-		retry.Delay(writeProtectedRetryDelay),
-		retry.Attempts(writeProtectedRetryAttempts),
-		retry.DelayType(retry.FixedDelay),
-		retry.LastErrorOnly(true),
-		retry.OnRetry(func(n uint, _ error) {
-			KLog.Logger.Debug().Uint("try", n).Msg("No block device has answered whether it is read-only yet, waiting for udev")
-		}),
+		retry.Config{
+			Attempts: writeProtectedRetryAttempts,
+			Delay:    retry.Fixed(writeProtectedRetryDelay),
+			OnRetry: func(n uint, _ error) {
+				KLog.Logger.Debug().Uint("try", n).Msg("No block device has answered whether it is read-only yet, waiting for udev")
+			},
+		},
 	)
 	if err != nil {
 		// Nothing answered. Report writable, which is what every install before
@@ -739,12 +753,13 @@ func GetState() string {
 			}
 			return nil
 		},
-		retry.Delay(1*time.Second),
-		retry.Attempts(10),
-		retry.DelayType(retry.FixedDelay),
-		retry.OnRetry(func(n uint, _ error) {
-			KLog.Logger.Debug().Uint("try", n).Msg("Cannot get state label, retrying")
-		}),
+		retry.Config{
+			Attempts: 10,
+			Delay:    retry.Fixed(1 * time.Second),
+			OnRetry: func(n uint, _ error) {
+				KLog.Logger.Debug().Uint("try", n).Msg("Cannot get state label, retrying")
+			},
+		},
 	)
 	if err != nil {
 		KLog.Logger.Panic().Err(err).Msg("Could not get state label")
