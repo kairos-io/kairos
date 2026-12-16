@@ -66,6 +66,10 @@ var _ = Describe("Uki upgrade action", func() {
 		extractor = v1mock.NewFakeImageExtractor(logger)
 		cloudInit = &v1mock.FakeCloudInitRunner{}
 
+		oldLockPath := upgradeLockPath
+		upgradeLockPath = filepath.Join(GinkgoT().TempDir(), "upgrade.lock")
+		DeferCleanup(func() { upgradeLockPath = oldLockPath })
+
 		var err error
 		fs, cleanup, err = vfst.NewTestFS(map[string]interface{}{})
 		Expect(err).ToNot(HaveOccurred())
@@ -110,6 +114,17 @@ var _ = Describe("Uki upgrade action", func() {
 			GinkgoWriter.Print(memLog.String())
 		}
 		cleanup()
+	})
+
+	It("refuses to run while another upgrade holds the lock", func() {
+		release, err := lockUpgrade(upgradeLockPath)
+		Expect(err).ToNot(HaveOccurred())
+		defer release()
+
+		err = upgrader.Run()
+
+		Expect(err).To(MatchError(ContainSubstring("another upgrade is running")))
+		Expect(extractor.ClientCalls).To(BeEmpty())
 	})
 
 	It("fails when the EFI partition can not be remounted RW", func() {

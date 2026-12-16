@@ -37,6 +37,14 @@ func (i *UpgradeAction) Run() (err error) {
 	e := elemental.NewElemental(i.cfg)
 	cleanup := utils.NewCleanStack()
 	defer func() { err = cleanup.Cleanup(err) }()
+
+	// Two upgrades would share the staging directory and the files they replace.
+	release, err := lockUpgrade(upgradeLockPath)
+	if err != nil {
+		return err
+	}
+	cleanup.Push(release)
+
 	// Run pre-install stage
 	if err = elementalUtils.RunStage(i.cfg, "kairos-uki-upgrade.pre"); err != nil {
 		i.cfg.Logger.Errorf("running kairos-uki-upgrade.pre stage: %s", err.Error())
