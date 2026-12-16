@@ -25,6 +25,7 @@ import (
 	"path"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -52,6 +53,12 @@ import (
 
 // fetchSSH is a variable so tests can fetch without a server.
 var fetchSSH = sshimage.Fetch
+
+// An unmount that fails because the target is busy is retried every
+// unmountBusyDelay, up to unmountBusyAttempts times (about 5 s in total).
+const unmountBusyAttempts = 100
+
+var unmountBusyDelay = 50 * time.Millisecond
 
 // Elemental is the struct meant to self-contain most utils and actions related to Elemental, like installing or applying selinux
 type Elemental struct {
@@ -289,7 +296,36 @@ func (e Elemental) UnmountPartition(part *sdkPartitions.Partition) error {
 		return nil
 	}
 	e.config.Logger.Debugf("Unmounting partition %s", part.FilesystemLabel)
-	return e.config.Mounter.Unmount(part.MountPoint)
+	return e.unmount(part.MountPoint)
+}
+
+// unmount unmounts target, retrying for a bounded time while the target is
+// busy. Any other error is returned at once.
+func (e Elemental) unmount(target string) error {
+	return retry.Do(func() error {
+		err := e.config.Mounter.Unmount(target)
+		if err != nil && !isBusy(err) {
+			return retry.Unrecoverable(err)
+		}
+		return err
+	}, retry.Config{
+		Attempts: unmountBusyAttempts,
+		Delay:    func(uint) time.Duration { return unmountBusyDelay },
+		OnRetry: func(n uint, err error) {
+			e.config.Logger.Debugf("Unmounting %s: target busy, retrying (attempt %d): %s", target, n+1, err)
+		},
+	})
+}
+
+// isBusy reports whether an unmount error means the target is still in use.
+// The mount-utils mounter shells out to umount(8), so EBUSY only shows up in
+// the command output.
+func isBusy(err error) bool {
+	if errors.Is(err, syscall.EBUSY) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "target is busy") || strings.Contains(msg, "device is busy")
 }
 
 // MountImage mounts an image with the given mount options
@@ -327,7 +363,7 @@ func (e Elemental) UnmountImage(img *sdkImages.Image) error {
 	}
 
 	e.config.Logger.Debugf("Unmounting image %s", img.Label)
-	err := e.config.Mounter.Unmount(img.MountPoint)
+	err := e.unmount(img.MountPoint)
 	if err != nil {
 		return err
 	}
