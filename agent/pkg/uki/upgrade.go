@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/kairos-io/kairos/v4/agent/pkg/action"
 	"github.com/kairos-io/kairos/v4/agent/pkg/constants"
@@ -164,6 +165,14 @@ func (i *UpgradeAction) writeArtifacts(e *elemental.Elemental, cleanup *utils.Cl
 		return err
 	}
 
+	// The image also carries the boot loader that starts the machine and any
+	// other EFI binary, and they are about to replace the installed ones. The
+	// firmware rejects a binary it does not trust, and a loader it rejects
+	// leaves nothing to boot, recovery entry included.
+	if err = checkStagedBinariesAreSigned(i.cfg, stagingDir, noroleEfi); err != nil {
+		return err
+	}
+
 	// Extract the target's kairos binary + its kairos-release from the
 	// staged norole.efi's .initrd, run the KAIROS_INIT_VERSION
 	// downgrade gate against it, and stage the extracted binary for the
@@ -218,6 +227,25 @@ func (i *UpgradeAction) writeArtifacts(e *elemental.Elemental, cleanup *utils.Cl
 	// staged out of the norole.efi's .initrd above, so a change to any
 	// of those file shapes ships with the image that owns them.
 	return i.runFinalizeStep(stage)
+}
+
+// checkStagedBinariesAreSigned checks that every EFI binary under stagingDir,
+// except the artifact that was checked already, is signed by a key in the
+// machine's db.
+func checkStagedBinariesAreSigned(cfg *sdkConfig.Config, stagingDir, checked string) error {
+	return fsutils.WalkDirFs(cfg.Fs, stagingDir, func(path string, info os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if info.IsDir() || !strings.EqualFold(filepath.Ext(path), ".efi") || path == checked {
+			return nil
+		}
+		if err := signatures.CheckArtifactSignatureIsValid(cfg.Fs, path, cfg.Logger); err != nil {
+			rel, _ := filepath.Rel(stagingDir, path)
+			return fmt.Errorf("the upgrade source carries %s, which the machine would not boot: %w", rel, err)
+		}
+		return nil
+	})
 }
 
 // finalizeStage holds the outputs of prepareFinalize: a temp dir on the

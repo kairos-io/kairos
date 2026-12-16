@@ -264,13 +264,15 @@ var _ = Describe("Uki upgrade action", func() {
 	})
 
 	Describe("with a validly signed artifact in place", func() {
+		var signed []byte
+
 		BeforeEach(func() {
 			// redirect the efivars lookup to the test fs and install a db that
 			// contains the certificate which signed the test artifact
 			Expect(fsutils.MkdirAll(fs, "/sys/firmware/efi/efivars", constants.DirPerm)).To(Succeed())
 			signer, err := testartifacts.NewKeyPair("uki upgrade test signer")
 			Expect(err).ToNot(HaveOccurred())
-			signed, err := testartifacts.SignPE(testartifacts.MinimalPE(testartifacts.PEOptions{}), signer)
+			signed, err = testartifacts.SignPE(testartifacts.MinimalPE(testartifacts.PEOptions{}), signer)
 			Expect(err).ToNot(HaveOccurred())
 			db, err := testartifacts.CertDBVar(signer.Cert)
 			Expect(err).ToNot(HaveOccurred())
@@ -327,6 +329,54 @@ var _ = Describe("Uki upgrade action", func() {
 				return found, nil
 			}
 			DeferCleanup(func() { extractFromInitrd = origExtract })
+		})
+
+		Describe("that comes with a boot loader", func() {
+			// artifactWithLoader makes the source carry the signed artifact and
+			// the given boot loader.
+			artifactWithLoader := func(loader []byte) {
+				extractor.SideEffect = func(_, destination, _ string) error {
+					for _, dir := range []string{"EFI/Kairos", "EFI/BOOT"} {
+						if err := fsutils.MkdirAll(fs, filepath.Join(destination, dir), constants.DirPerm); err != nil {
+							return err
+						}
+					}
+					if err := fs.WriteFile(filepath.Join(destination, "EFI", "BOOT", "BOOTX64.EFI"), loader, os.ModePerm); err != nil {
+						return err
+					}
+					return fs.WriteFile(filepath.Join(destination, "EFI", "Kairos", UnassignedArtifactRole+".efi"), signed, os.ModePerm)
+				}
+			}
+
+			BeforeEach(func() {
+				Expect(fsutils.MkdirAll(fs, "/efi/EFI/BOOT", constants.DirPerm)).To(Succeed())
+				Expect(fs.WriteFile("/efi/EFI/BOOT/BOOTX64.EFI", []byte("installed loader"), os.ModePerm)).To(Succeed())
+			})
+
+			It("refuses a boot loader that is not signed by a key in the db and replaces nothing", func() {
+				artifactWithLoader([]byte("a loader nobody signed"))
+
+				err := upgrader.Run()
+
+				Expect(err).To(HaveOccurred())
+				loader, err := fs.ReadFile("/efi/EFI/BOOT/BOOTX64.EFI")
+				Expect(err).ToNot(HaveOccurred())
+				Expect(string(loader)).To(Equal("installed loader"))
+				exists, err := fsutils.Exists(fs, "/efi/EFI/Kairos/"+UnassignedArtifactRole+".efi")
+				Expect(err).ToNot(HaveOccurred())
+				Expect(exists).To(BeFalse())
+			})
+
+			It("replaces the boot loader when it is signed by a key in the db", func() {
+				artifactWithLoader(signed)
+
+				// the run fails later, removing the unassigned set through real OS paths
+				_ = upgrader.Run()
+
+				loader, err := fs.ReadFile("/efi/EFI/BOOT/BOOTX64.EFI")
+				Expect(err).ToNot(HaveOccurred())
+				Expect(loader).To(Equal(signed))
+			})
 		})
 
 		It("installs the new artifact as active and fails removing the unassigned set", func() {
