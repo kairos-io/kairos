@@ -119,7 +119,7 @@ func (i *UpgradeAction) writeArtifacts(e *elemental.Elemental, cleanup *utils.Cl
 	// and a refused upgrade must not have replaced any of them. Whatever way this
 	// function ends, the staging directory goes away: after a refusal it holds
 	// the refused image, and after a promotion it is empty.
-	stagingDir := filepath.Join(constants.UkiEfiDir, upgradeStagingDirName)
+	stagingDir := filepath.Join(constants.UkiEfiDir, constants.UkiUpgradeStagingDir)
 	if err = i.cfg.Fs.RemoveAll(stagingDir); err != nil {
 		return fmt.Errorf("removing a staging directory left by an earlier upgrade: %w", err)
 	}
