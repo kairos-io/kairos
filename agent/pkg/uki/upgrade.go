@@ -10,6 +10,7 @@ import (
 	"github.com/kairos-io/kairos/v4/agent/pkg/elemental"
 	v1 "github.com/kairos-io/kairos/v4/agent/pkg/implementations/spec"
 	elementalUtils "github.com/kairos-io/kairos/v4/agent/pkg/utils"
+	fsutils "github.com/kairos-io/kairos/v4/agent/pkg/utils/fs"
 	events "github.com/kairos-io/kairos/v4/sdk/bus"
 	"github.com/kairos-io/kairos/v4/sdk/signatures"
 	"github.com/kairos-io/kairos/v4/sdk/state"
@@ -122,6 +123,10 @@ func (i *UpgradeAction) writeArtifacts(e *elemental.Elemental, cleanup *utils.Cl
 		return fmt.Errorf("removing a staging directory left by an earlier upgrade: %w", err)
 	}
 	cleanup.Push(func() error { return i.cfg.Fs.RemoveAll(stagingDir) })
+	// The image extractor writes into a directory that already exists.
+	if err = fsutils.MkdirAll(i.cfg.Fs, stagingDir, constants.DirPerm); err != nil {
+		return fmt.Errorf("creating the staging directory: %w", err)
+	}
 
 	// We copy first and then rotate, so the sizes that matter are only known
 	// once the new set is on disk. The check runs after the dump below and

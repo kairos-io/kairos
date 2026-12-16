@@ -139,6 +139,10 @@ var _ = Describe("Uki upgrade action", func() {
 			// The image carries its own boot loader and an artifact that has
 			// no valid signature.
 			extractor.SideEffect = func(_, destination, _ string) error {
+				// The real extractor does not create the directory it extracts into.
+				if _, err := fs.Stat(destination); err != nil {
+					return err
+				}
 				if err := fsutils.MkdirAll(fs, filepath.Join(destination, "EFI", "BOOT"), constants.DirPerm); err != nil {
 					return err
 				}
@@ -282,6 +286,10 @@ var _ = Describe("Uki upgrade action", func() {
 			// the source carries the signed artifact as the unassigned role
 			spec.Active.Source = sdkImages.NewDockerSrc("example.com/signed:latest")
 			extractor.SideEffect = func(_, destination, _ string) error {
+				// The real extractor does not create the directory it extracts into.
+				if _, err := fs.Stat(destination); err != nil {
+					return err
+				}
 				if err := fsutils.MkdirAll(fs, filepath.Join(destination, "EFI", "Kairos"), constants.DirPerm); err != nil {
 					return err
 				}
