@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/kairos-io/kairos/v4/agent/pkg/constants"
 	fsutils "github.com/kairos-io/kairos/v4/agent/pkg/utils/fs"
@@ -23,6 +24,7 @@ import (
 // and the error says what failed. When a restore fails too, the backup
 // directory stays and the error names it. The next promotion removes it, since
 // every path that had a file still has one.
+// A leftover file of the unassigned artifact set is replaced without a backup.
 func promoteStaged(fs sdkFs.KairosFS, stagingDir, efiDir string) (err error) {
 	staged, err := stagedFiles(fs, stagingDir)
 	if err != nil {
@@ -41,7 +43,8 @@ func promoteStaged(fs sdkFs.KairosFS, stagingDir, efiDir string) (err error) {
 		return fmt.Errorf("removing a backup directory left by an earlier upgrade: %w", err)
 	}
 
-	// replaced lists the files that existed before, created the ones that did not.
+	// replaced lists the files that were backed up, created the ones that were
+	// not, which rollback removes.
 	var replaced, created []string
 	defer func() {
 		if err == nil {
@@ -63,6 +66,11 @@ func promoteStaged(fs sdkFs.KairosFS, stagingDir, efiDir string) (err error) {
 
 		_, statErr := fs.Stat(target)
 		switch {
+		case statErr == nil && isUnassignedArtifact(rel):
+			// The rotation that follows deletes and rewrites this set, so a
+			// leftover one is not worth a second full-size copy on a partition
+			// that is sized for three.
+			created = append(created, rel)
 		case statErr == nil:
 			backup := filepath.Join(backupDir, rel)
 			if err = fsutils.MkdirAll(fs, filepath.Dir(backup), constants.DirPerm); err != nil {
@@ -133,6 +141,12 @@ func rollbackPromotion(fs sdkFs.KairosFS, efiDir, backupDir string, replaced, cr
 		cause = fmt.Errorf("%w; the original files are kept in %s", cause, backupDir)
 	}
 	return cause, restored
+}
+
+// isUnassignedArtifact reports whether rel names a file of the artifact set
+// that has no role yet, the one the rotation consumes.
+func isUnassignedArtifact(rel string) bool {
+	return strings.HasPrefix(filepath.Base(rel), UnassignedArtifactRole)
 }
 
 // copyWithinFs copies the file src to dst on fs and flushes it to the device.

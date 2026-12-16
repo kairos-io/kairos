@@ -40,6 +40,17 @@ func (f failingStatFS) Stat(name string) (os.FileInfo, error) {
 	return f.FS.Stat(name)
 }
 
+// recordingCreateFS records the path of every file created through it.
+type recordingCreateFS struct {
+	vfs.FS
+	created *[]string
+}
+
+func (r recordingCreateFS) Create(name string) (*os.File, error) {
+	*r.created = append(*r.created, name)
+	return r.FS.Create(name)
+}
+
 var _ = Describe("promoteStaged", func() {
 	var fs vfs.FS
 	var cleanup func()
@@ -149,6 +160,39 @@ var _ = Describe("promoteStaged", func() {
 			exists, err := fsutils.Exists(fs, "/efi/"+constants.UkiUpgradeBackupDir)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(exists).To(BeFalse())
+		})
+	})
+
+	Describe("when an earlier upgrade left a norole artifact on the partition", func() {
+		BeforeEach(func() {
+			Expect(fsutils.MkdirAll(fs, "/efi/EFI/Kairos", constants.DirPerm)).To(Succeed())
+			Expect(fs.WriteFile("/efi/EFI/Kairos/norole.efi", []byte("left behind"), os.ModePerm)).To(Succeed())
+		})
+
+		It("replaces it without copying it to the backup", func() {
+			var created []string
+			recording := recordingCreateFS{FS: fs, created: &created}
+
+			Expect(promoteStaged(recording, "/efi/"+constants.UkiUpgradeStagingDir, "/efi")).To(Succeed())
+
+			uki, err := fs.ReadFile("/efi/EFI/Kairos/norole.efi")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(string(uki)).To(Equal("new uki"))
+			// the boot loader is still copied
+			Expect(created).To(ContainElement(HaveSuffix("/EFI/BOOT/BOOTX64.EFI")))
+			Expect(created).ToNot(ContainElement(ContainSubstring("norole")))
+		})
+
+		It("does not bring the leftover back when the promotion fails", func() {
+			failing := failingRenameFS{FS: fs, fail: func(oldpath, newpath string) bool {
+				return strings.HasSuffix(newpath, "/EFI/Kairos/norole.efi")
+			}}
+
+			Expect(promoteStaged(failing, "/efi/"+constants.UkiUpgradeStagingDir, "/efi")).ToNot(Succeed())
+
+			loader, err := fs.ReadFile("/efi/EFI/BOOT/BOOTX64.EFI")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(string(loader)).To(Equal("old loader"))
 		})
 	})
 
