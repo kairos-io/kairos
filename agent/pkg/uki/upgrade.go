@@ -108,6 +108,14 @@ func (i *UpgradeAction) Run() (err error) {
 func (i *UpgradeAction) writeArtifacts(e *elemental.Elemental, cleanup *utils.CleanStack) error {
 	var err error
 
+	// The staging directory of an earlier, interrupted upgrade still holds
+	// files. The size check that ran before this counts them as free space, so
+	// every flavor removes them before it uses the partition.
+	stagingDir := filepath.Join(constants.UkiEfiDir, constants.UkiUpgradeStagingDir)
+	if err = i.cfg.Fs.RemoveAll(stagingDir); err != nil {
+		return fmt.Errorf("removing a staging directory left by an earlier upgrade: %w", err)
+	}
+
 	// When upgrading recovery or single entries, we don't want to replace loader.conf or any other
 	// files, thus we take a simpler approach and only install the new efi file
 	// and the relevant conf
@@ -128,10 +136,6 @@ func (i *UpgradeAction) writeArtifacts(e *elemental.Elemental, cleanup *utils.Cl
 	// and a refused upgrade must not have replaced any of them. Whatever way this
 	// function ends, the staging directory goes away: after a refusal it holds
 	// the refused image, and after a promotion it is empty.
-	stagingDir := filepath.Join(constants.UkiEfiDir, constants.UkiUpgradeStagingDir)
-	if err = i.cfg.Fs.RemoveAll(stagingDir); err != nil {
-		return fmt.Errorf("removing a staging directory left by an earlier upgrade: %w", err)
-	}
 	cleanup.Push(func() error { return i.cfg.Fs.RemoveAll(stagingDir) })
 	// The image extractor writes into a directory that already exists.
 	if err = fsutils.MkdirAll(i.cfg.Fs, stagingDir, constants.DirPerm); err != nil {

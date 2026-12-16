@@ -492,6 +492,28 @@ var _ = Describe("Uki upgrade action", func() {
 		Expect(err).To(HaveOccurred())
 	})
 
+	// The early size check counts the files of an interrupted upgrade as free
+	// space, so every flavor has to remove them before it uses the partition.
+	DescribeTable("removes the staging directory an interrupted upgrade left",
+		func(entry string) {
+			spec.Entry = entry
+			stale := "/efi/" + constants.UkiUpgradeStagingDir + "/EFI/Kairos"
+			Expect(fsutils.MkdirAll(fs, stale, constants.DirPerm)).To(Succeed())
+			Expect(fs.WriteFile(stale+"/norole.efi", []byte("left behind"), os.ModePerm)).To(Succeed())
+
+			// the entry is not installed, so the upgrade fails after it has
+			// made room
+			Expect(upgrader.Run()).ToNot(Succeed())
+
+			exists, err := fsutils.Exists(fs, "/efi/"+constants.UkiUpgradeStagingDir)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(exists).To(BeFalse())
+		},
+		Entry("a recovery upgrade", constants.BootEntryRecovery),
+		Entry("a single entry upgrade", "kairos-uki-test-nonexistent-entry"),
+		Entry("an active upgrade", ""),
+	)
+
 	It("fails a recovery upgrade when the recovery entry is not installed", func() {
 		spec.Entry = constants.BootEntryRecovery
 		Expect(spec.RecoveryUpgrade()).To(BeTrue())
