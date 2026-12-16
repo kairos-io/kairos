@@ -107,7 +107,7 @@ var _ = Describe("Uki upgrade action", func() {
 
 	AfterEach(func() {
 		if CurrentSpecReport().Failed() {
-			GinkgoWriter.Printf(memLog.String())
+			GinkgoWriter.Print(memLog.String())
 		}
 		cleanup()
 	})
