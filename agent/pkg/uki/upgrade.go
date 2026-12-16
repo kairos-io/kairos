@@ -15,6 +15,7 @@ import (
 	"github.com/kairos-io/kairos/v4/sdk/signatures"
 	"github.com/kairos-io/kairos/v4/sdk/state"
 	sdkConfig "github.com/kairos-io/kairos/v4/sdk/types/config"
+	sdkFs "github.com/kairos-io/kairos/v4/sdk/types/fs"
 	"github.com/kairos-io/kairos/v4/sdk/utils"
 	"github.com/rs/zerolog"
 )
@@ -247,7 +248,7 @@ var requireSameSignerAsBootedFn = requireSameSignerAsBooted
 // from, and comparing to active.efi in that case would enforce the
 // stale slot's key instead of the actually running one.
 func requireSameSignerAsBooted(cfg *sdkConfig.Config, noroleEfi string) error {
-	role, err := currentUkiBootRole(cfg.Logger.Logger)
+	role, err := currentUkiBootRole(cfg.Fs, cfg.Logger.Logger)
 	if err != nil {
 		return fmt.Errorf("cannot identify the current UKI boot role for the signer-match check: %w", err)
 	}
@@ -273,16 +274,15 @@ func requireSameSignerAsBooted(cfg *sdkConfig.Config, noroleEfi string) error {
 	return nil
 }
 
-// currentUkiBootRole returns the UKI loader-entry role name of the .efi
-// this machine is currently booted from ("active", "passive", "recovery").
-// Delegates to kairos-sdk state.DetectBoot, which reads systemd-boot's
-// LoaderEntrySelected from efivarfs — that is the only reliable source
-// under UKI, since the boot role does not appear on the kernel cmdline
-// the way it does with GRUB. Boot states we cannot map to a role we own
-// (LiveCD, AutoReset, Unknown) return an error rather than default to
-// active, so a refusal is preferred over comparing against the wrong
-// slot's key.
-func currentUkiBootRole(logger zerolog.Logger) (string, error) {
+// currentUkiBootRole returns the UKI loader-entry name of the .efi this
+// machine is currently booted from: "active", "passive" or "recovery", or the
+// name of an entry added with --boot-entry. It uses kairos-sdk state.DetectBoot,
+// which reads systemd-boot's LoaderEntrySelected from efivarfs, the only
+// reliable source under UKI because the boot role does not appear on the kernel
+// cmdline the way it does with GRUB. A boot state that is not an installed
+// entry (LiveCD, AutoReset) returns an error rather than default to active, so
+// a refusal is preferred over comparing against the wrong slot's key.
+func currentUkiBootRole(fs sdkFs.KairosFS, logger zerolog.Logger) (string, error) {
 	switch b := state.DetectBoot(logger); b {
 	case state.Active:
 		return "active", nil
@@ -290,9 +290,29 @@ func currentUkiBootRole(logger zerolog.Logger) (string, error) {
 		return "passive", nil
 	case state.Recovery:
 		return "recovery", nil
+	case state.Unknown:
+		// Unknown is what a custom entry looks like. It is accepted only when
+		// the entry has an artifact of its own on the partition.
+		entry, err := state.SelectedUKIEntry(logger)
+		if err != nil {
+			return "", fmt.Errorf("cannot identify the selected boot entry: %w", err)
+		}
+		return installedEntryName(fs, constants.UkiEfiDir, entry)
 	default:
 		return "", fmt.Errorf("cannot pick a signer-reference .efi from boot state %q", b)
 	}
+}
+
+// installedEntryName returns entry when it names an artifact on the EFI
+// partition at efiDir.
+func installedEntryName(fs sdkFs.KairosFS, efiDir, entry string) (string, error) {
+	if entry == "" || entry != filepath.Base(entry) {
+		return "", fmt.Errorf("%q is not the name of a boot entry", entry)
+	}
+	if _, err := fs.Stat(filepath.Join(efiDir, "EFI", "Kairos", entry+".efi")); err != nil {
+		return "", fmt.Errorf("the selected boot entry %q has no artifact on the EFI partition: %w", entry, err)
+	}
+	return entry, nil
 }
 
 // extractFromInitrd is what prepareFinalize uses to pull files out of the

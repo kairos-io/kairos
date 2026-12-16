@@ -113,3 +113,15 @@ var _ = Describe("DetectWriteProtectedWithVFS", func() {
 		Expect(DetectWriteProtectedWithVFS(fs)).To(BeFalse())
 	})
 })
+
+var _ = DescribeTable("UKIEntryName",
+	func(raw string, want string) { Expect(UKIEntryName([]byte(raw))).To(Equal(want)) },
+	// efivarfs prefixes the value with 4 attribute bytes and the name is UTF-16.
+	Entry("a role", "\x06\x00\x00\x00a\x00c\x00t\x00i\x00v\x00e\x00.\x00c\x00o\x00n\x00f\x00\x00\x00", "active"),
+	Entry("plain text", "testentry.conf", "testentry"),
+	Entry("with boot assessment counters", "active+2-1.conf", "active"),
+	Entry("with only a tries left counter", "passive+3.conf", "passive"),
+	Entry("a name that holds a plus sign", "my+entry.conf", "my+entry"),
+	Entry("not a loader entry", "auto-windows", ""),
+	Entry("empty", "", ""),
+)
