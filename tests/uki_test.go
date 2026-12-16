@@ -213,6 +213,9 @@ var _ = Describe("kairos UKI test", Label("uki"), Ordered, func() {
 				Expect(err).ToNot(HaveOccurred(), out)
 				Expect(out).To(ContainSubstring("boot: active_boot"))
 
+				out, err = vm.Sudo(`dmesg|grep -i secure| grep -i enabled`)
+				Expect(err).ToNot(HaveOccurred(), "Secure Boot is not enabled after the upgrade: "+out)
+
 				out, err = vm.Sudo("cat /etc/kairos-release")
 				Expect(err).ToNot(HaveOccurred(), out)
 				Expect(out).To(MatchRegexp(fmt.Sprintf("KAIROS_VERSION=\"?%s\"?", os.Getenv("EXPECTED_NEW_VERSION"))))
