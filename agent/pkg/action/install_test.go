@@ -220,7 +220,7 @@ var _ = Describe("Install action tests", func() {
 		})
 		AfterEach(func() {
 			if CurrentSpecReport().Failed() {
-				GinkgoWriter.Printf(memLog.String())
+				GinkgoWriter.Print(memLog.String())
 			}
 			Expect(os.RemoveAll(device)).ToNot(HaveOccurred())
 			ghwTest.Clean()
