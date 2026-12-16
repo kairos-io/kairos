@@ -2,6 +2,7 @@ package uki
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -15,10 +16,13 @@ import (
 // stagingDir. It is the step that makes an unpacked upgrade source visible to
 // the boot manager, so it runs only after the source has been accepted.
 //
-// A file that is replaced is kept under constants.UkiUpgradeBackupDir until the
-// last file is in place. If any move fails, the files already moved are taken
-// back out and the replaced ones are restored, so the partition is left as it
-// was found and the error says what failed.
+// A file that is replaced is first copied to constants.UkiUpgradeBackupDir, and
+// the staged file is then renamed over it, so a path that had a file never
+// stands empty. If any move fails, the files already moved are taken back out
+// and the replaced ones are restored, so the partition is left as it was found
+// and the error says what failed. When a restore fails too, the backup
+// directory stays and the error names it. The next promotion removes it, since
+// every path that had a file still has one.
 func promoteStaged(fs sdkFs.KairosFS, stagingDir, efiDir string) (err error) {
 	staged, err := stagedFiles(fs, stagingDir)
 	if err != nil {
@@ -40,10 +44,15 @@ func promoteStaged(fs sdkFs.KairosFS, stagingDir, efiDir string) (err error) {
 	// replaced lists the files that existed before, created the ones that did not.
 	var replaced, created []string
 	defer func() {
-		if err != nil {
-			err = rollbackPromotion(fs, efiDir, backupDir, replaced, created, err)
+		if err == nil {
+			_ = fs.RemoveAll(backupDir)
+			return
 		}
-		_ = fs.RemoveAll(backupDir)
+		var restored bool
+		err, restored = rollbackPromotion(fs, efiDir, backupDir, replaced, created, err)
+		if restored {
+			_ = fs.RemoveAll(backupDir)
+		}
 	}()
 
 	for _, rel := range staged {
@@ -52,17 +61,22 @@ func promoteStaged(fs sdkFs.KairosFS, stagingDir, efiDir string) (err error) {
 			return fmt.Errorf("creating the directory for %s: %w", target, err)
 		}
 
-		if _, statErr := fs.Stat(target); statErr == nil {
+		_, statErr := fs.Stat(target)
+		switch {
+		case statErr == nil:
 			backup := filepath.Join(backupDir, rel)
 			if err = fsutils.MkdirAll(fs, filepath.Dir(backup), constants.DirPerm); err != nil {
 				return fmt.Errorf("creating the backup directory for %s: %w", target, err)
 			}
-			if err = fs.Rename(target, backup); err != nil {
+			if err = copyWithinFs(fs, target, backup); err != nil {
 				return fmt.Errorf("keeping a copy of %s: %w", target, err)
 			}
 			replaced = append(replaced, rel)
-		} else {
+		case os.IsNotExist(statErr):
 			created = append(created, rel)
+		default:
+			err = statErr
+			return fmt.Errorf("checking %s: %w", target, err)
 		}
 
 		if err = fs.Rename(filepath.Join(stagingDir, rel), target); err != nil {
@@ -97,18 +111,50 @@ func stagedFiles(fs sdkFs.KairosFS, dir string) ([]string, error) {
 }
 
 // rollbackPromotion undoes a promotion that failed with cause. It returns
-// cause, with the failures of the undo added to it.
-func rollbackPromotion(fs sdkFs.KairosFS, efiDir, backupDir string, replaced, created []string, cause error) error {
+// cause, with the failures of the undo added to it, and whether every replaced
+// file is back in place. When it is not, the backup directory still holds the
+// rest and the returned error names it.
+func rollbackPromotion(fs sdkFs.KairosFS, efiDir, backupDir string, replaced, created []string, cause error) (error, bool) {
 	for _, rel := range created {
 		// The file may never have been moved, so a missing one is fine.
 		_ = fs.Remove(filepath.Join(efiDir, rel))
 	}
+	restored := true
 	for _, rel := range replaced {
 		target := filepath.Join(efiDir, rel)
-		_ = fs.Remove(target)
+		// The rename replaces whatever is at the target, so the path is never
+		// empty.
 		if err := fs.Rename(filepath.Join(backupDir, rel), target); err != nil {
+			restored = false
 			cause = fmt.Errorf("%w; restoring %s also failed: %v", cause, target, err)
 		}
 	}
-	return cause
+	if !restored {
+		cause = fmt.Errorf("%w; the original files are kept in %s", cause, backupDir)
+	}
+	return cause, restored
+}
+
+// copyWithinFs copies the file src to dst on fs and flushes it to the device.
+func copyWithinFs(fs sdkFs.KairosFS, src, dst string) (err error) {
+	in, err := fs.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	out, err := fs.Create(dst)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if cerr := out.Close(); cerr != nil && err == nil {
+			err = cerr
+		}
+	}()
+
+	if _, err = io.Copy(out, in); err != nil {
+		return err
+	}
+	return out.Sync()
 }
