@@ -49,4 +49,41 @@ var _ = Describe("promoteStaged", func() {
 		Expect(err).ToNot(HaveOccurred())
 		Expect(exists).To(BeFalse())
 	})
+	Describe("when the promotion fails part way", func() {
+		BeforeEach(func() {
+			// /efi/EFI/Kairos is a file, so the artifact cannot be placed after
+			// the boot loader has been replaced
+			Expect(fs.WriteFile("/efi/EFI/Kairos", []byte("in the way"), os.ModePerm)).To(Succeed())
+		})
+
+		It("returns the error", func() {
+			Expect(promoteStaged(fs, "/efi/"+constants.UkiUpgradeStagingDir, "/efi")).ToNot(Succeed())
+		})
+
+		It("puts the files it had replaced back", func() {
+			Expect(promoteStaged(fs, "/efi/"+constants.UkiUpgradeStagingDir, "/efi")).ToNot(Succeed())
+
+			loader, err := fs.ReadFile("/efi/EFI/BOOT/BOOTX64.EFI")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(string(loader)).To(Equal("old loader"))
+		})
+
+		It("leaves no backup directory behind", func() {
+			Expect(promoteStaged(fs, "/efi/"+constants.UkiUpgradeStagingDir, "/efi")).ToNot(Succeed())
+
+			exists, err := fsutils.Exists(fs, "/efi/"+constants.UkiUpgradeBackupDir)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(exists).To(BeFalse())
+		})
+	})
+
+	It("refuses before it changes anything when a destination is a directory", func() {
+		Expect(fsutils.MkdirAll(fs, "/efi/EFI/Kairos/norole.efi", constants.DirPerm)).To(Succeed())
+
+		Expect(promoteStaged(fs, "/efi/"+constants.UkiUpgradeStagingDir, "/efi")).ToNot(Succeed())
+
+		loader, err := fs.ReadFile("/efi/EFI/BOOT/BOOTX64.EFI")
+		Expect(err).ToNot(HaveOccurred())
+		Expect(string(loader)).To(Equal("old loader"))
+	})
 })

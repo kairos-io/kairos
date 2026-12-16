@@ -136,7 +136,10 @@ const (
 	// upgrade source is unpacked until it has been checked. Its name starts
 	// with a dot so that nothing reads it as a boot entry.
 	UkiUpgradeStagingDir = ".kairos-upgrade-staging"
-	UkiMaxEntries        = 3
+	// UkiUpgradeBackupDir holds the files an upgrade replaces until it has
+	// replaced them all, so that a failure part way can put them back.
+	UkiUpgradeBackupDir = ".kairos-upgrade-backup"
+	UkiMaxEntries       = 3
 
 	// Upgrade-finalize handoff constants. See the block comment on
 	// UpgradeAction.handoffFinalizeToTarget for the shape of the handoff.
