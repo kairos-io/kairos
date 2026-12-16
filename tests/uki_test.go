@@ -136,6 +136,60 @@ var _ = Describe("kairos UKI test", Label("uki"), Ordered, func() {
 			Expect(selectedEntry).To(Equal(fmt.Sprintf("%s.conf", strings.TrimSpace(os.Getenv("EXPECTED_SINGLE_ENTRY")))))
 		})
 	})
+	// UNTRUSTED_UPGRADE_IMAGE is the same OS as UPGRADE_IMAGE, signed with a key
+	// that is not in the machine's Secure Boot db. The agent refuses it, and a
+	// refusal has to leave the EFI partition as it was.
+	Describe("Uki refused upgrade tests", Label("uki", "install-upgrade", "refused-upgrade"), func() {
+		// Every file on the EFI partition except the random seed, which
+		// systemd-boot rewrites on each boot.
+		const efiChecksums = "cd /efi && find . -type f ! -path ./loader/random-seed -exec sha256sum {} + | sort -k2"
+
+		var untrustedImage string
+
+		BeforeAll(func() {
+			untrustedImage = os.Getenv("UNTRUSTED_UPGRADE_IMAGE")
+			if untrustedImage == "" {
+				Fail("UNTRUSTED_UPGRADE_IMAGE environment variable is needed for the refused UKI upgrade test")
+			}
+		})
+
+		BeforeEach(func() {
+			datasource = CreateDatasource("assets/uki-install.yaml")
+			Expect(os.Setenv("DATASOURCE", datasource)).ToNot(HaveOccurred())
+			_, vm = startVM()
+			vm.EventuallyConnects(300)
+		})
+		AfterEach(func() {
+			Expect(os.Remove(datasource)).ToNot(HaveOccurred())
+		})
+
+		It("leaves the EFI partition untouched when an active upgrade is refused", func() {
+			before, err := vm.Sudo(efiChecksums)
+			Expect(err).ToNot(HaveOccurred(), before)
+
+			out, err := vm.Sudo(fmt.Sprintf("kairos-agent --debug upgrade --source oci:%s", untrustedImage))
+			Expect(err).To(HaveOccurred(), out)
+			Expect(out).To(ContainSubstring("could not find a signature in EFIVars DB that matches the artifact"))
+
+			after, err := vm.Sudo(efiChecksums)
+			Expect(err).ToNot(HaveOccurred(), after)
+			Expect(after).To(Equal(before), "a refused upgrade changed files on the EFI partition")
+		})
+
+		It("refuses a recovery upgrade to an image signed by an untrusted key", func() {
+			before, err := vm.Sudo(efiChecksums)
+			Expect(err).ToNot(HaveOccurred(), before)
+
+			out, err := vm.Sudo(fmt.Sprintf("kairos-agent --debug upgrade --recovery --source oci:%s", untrustedImage))
+			Expect(err).To(HaveOccurred(), out)
+			Expect(out).To(ContainSubstring("could not find a signature in EFIVars DB that matches the artifact"))
+
+			after, err := vm.Sudo(efiChecksums)
+			Expect(err).ToNot(HaveOccurred(), after)
+			Expect(after).To(Equal(before), "a refused recovery upgrade changed files on the EFI partition")
+		})
+	})
+
 	Describe("Uki boot assessment tests", Label("uki", "boot-assessment"), func() {
 		BeforeEach(func() {
 			datasource = CreateDatasource("assets/uki-assessment.yaml")
