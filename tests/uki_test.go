@@ -151,6 +151,9 @@ var _ = Describe("kairos UKI test", Label("uki"), Ordered, func() {
 			if untrustedImage == "" {
 				Fail("UNTRUSTED_UPGRADE_IMAGE environment variable is needed for the refused UKI upgrade test")
 			}
+			if os.Getenv("UPGRADE_IMAGE") == "" || os.Getenv("EXPECTED_NEW_VERSION") == "" {
+				Fail("UPGRADE_IMAGE and EXPECTED_NEW_VERSION environment variables are needed for the refused UKI upgrade test")
+			}
 		})
 
 		BeforeEach(func() {
@@ -163,7 +166,7 @@ var _ = Describe("kairos UKI test", Label("uki"), Ordered, func() {
 			Expect(os.Remove(datasource)).ToNot(HaveOccurred())
 		})
 
-		It("refuses images signed by an untrusted key and leaves the EFI partition untouched", func() {
+		It("refuses images signed by an untrusted key, leaves the EFI partition untouched and still upgrades to a trusted image", func() {
 			By("Checking SecureBoot is enabled", func() {
 				out, err := vm.Sudo(`dmesg|grep -i secure| grep -i enabled`)
 				Expect(err).ToNot(HaveOccurred(), out)
@@ -196,6 +199,26 @@ var _ = Describe("kairos UKI test", Label("uki"), Ordered, func() {
 				after, err := vm.Sudo(efiChecksums)
 				Expect(err).ToNot(HaveOccurred(), after)
 				Expect(after).To(Equal(before), "a refused recovery upgrade changed files on the EFI partition")
+			})
+
+			// The refusals above must not get in the way of a good upgrade, and
+			// the system has to boot from what the upgrade installed.
+			By("upgrading to an image signed by a trusted key", func() {
+				out, err := vm.Sudo(fmt.Sprintf("kairos-agent --debug upgrade --source oci:%s", os.Getenv("UPGRADE_IMAGE")))
+				Expect(err).ToNot(HaveOccurred(), out)
+				vm.Reboot()
+				vm.EventuallyConnects(600)
+
+				out, err = vm.Sudo("kairos-agent state")
+				Expect(err).ToNot(HaveOccurred(), out)
+				Expect(out).To(ContainSubstring("boot: active_boot"))
+
+				out, err = vm.Sudo("cat /etc/kairos-release")
+				Expect(err).ToNot(HaveOccurred(), out)
+				Expect(out).To(MatchRegexp(fmt.Sprintf("KAIROS_VERSION=\"?%s\"?", os.Getenv("EXPECTED_NEW_VERSION"))))
+
+				out, err = vm.Sudo("ls /efi/.kairos-upgrade-staging /efi/.kairos-upgrade-backup")
+				Expect(err).To(HaveOccurred(), "an upgrade left its staging or backup directory behind: "+out)
 			})
 		})
 	})
