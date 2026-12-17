@@ -395,6 +395,19 @@ on:
         default: false
         description: "Remove preinstalled packages to free disk space on the runner"
 
+      runs_on:
+        type: string
+        required: false
+        default: ''
+        description: |
+          Runner every job of this workflow runs on, written as a JSON array
+          of runner labels, for example '["self-hosted", "linux", "x64"]'.
+          A runner must carry all the labels to pick up a job. Leave empty
+          to use the GitHub-hosted runners: ubuntu-24.04-arm for the build
+          job when arch is arm64, ubuntu-24.04 otherwise. The labels apply to
+          the build job and the sign job alike, so for an arm64 build they
+          must select an arm64 runner.
+
 # Every job declares the permissions it needs, so nothing is granted by
 # default.
 permissions: {}
@@ -420,7 +433,7 @@ jobs:
     name: "${{ inputs.custom_job_name_format != '' && inputs.custom_job_name_format || format('{0}-{1}-{2}-{3}{4}{5}',
       inputs.base_image, (inputs.kubernetes_distro != '' && 'standard' || 'core'), inputs.arch, inputs.model,
       (inputs.kubernetes_distro != '' && format('-{0}', inputs.kubernetes_distro) || ''), (inputs.trusted_boot && '-uki' || '')) }}"
-    runs-on: ${{ inputs.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    runs-on: ${{ inputs.runs_on != '' && fromJSON(inputs.runs_on) || (inputs.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04') }}
     outputs:
       image_repo: ${{ steps.setup.outputs.image_repo }}
       image_digest: ${{ steps.image-ref.outputs.digest }}
@@ -2020,7 +2033,7 @@ jobs:
       artifact-metadata: write  # storage record for push-to-registry
       packages: write  # push signature and attestation to the registry
       contents: write  # add the signatures to the GitHub Release
-    runs-on: ubuntu-24.04
+    runs-on: ${{ inputs.runs_on != '' && fromJSON(inputs.runs_on) || 'ubuntu-24.04' }}
     env:
       IMAGE_REPO: ${{ needs.build.outputs.image_repo }}
       IMAGE_DIGEST: ${{ needs.build.outputs.image_digest }}
