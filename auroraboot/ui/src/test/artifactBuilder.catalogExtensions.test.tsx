@@ -27,7 +27,7 @@ import {
 } from "@/lib/catalogExtensions";
 import { createArtifact } from "@/api/artifacts";
 
-const CATALOG_URL = "https://kairos-io.github.io/hadron-layers/releases.json";
+const CATALOG_URL = "https://hadron-linux.io/layers/releases.json";
 
 // Shaped like the published hadron-layers index: a per-version `sysext` map
 // keyed by architecture is what decides whether an extension can be

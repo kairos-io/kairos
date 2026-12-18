@@ -52,7 +52,7 @@ const CATALOG = {
 // What the server answers for a base running kernel 7.3.5: drbd resolves to
 // the 7.3.5 build and the 7.3.7 build is listed, not hidden.
 const COMPAT: ExtensionCatalogCompat = {
-  catalog: "https://kairos-io.github.io/hadron-layers/releases.json",
+  catalog: "https://hadron-linux.io/layers/releases.json",
   host: { kernel: "7.3.5-hadron", hadron: "v0.7.0" },
   hostKnown: true,
   layers: [

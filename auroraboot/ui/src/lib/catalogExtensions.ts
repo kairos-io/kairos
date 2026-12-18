@@ -13,7 +13,7 @@ import type { ExtensionCatalogCompat, ExtensionLayerCompat } from "@/api/extensi
 // what is being read, but a build that did not override it sends no catalog
 // at all and lets the server stay authoritative.
 export const DEFAULT_EXTENSIONS_CATALOG =
-  "https://kairos-io.github.io/hadron-layers/releases.json";
+  "https://hadron-linux.io/layers/releases.json";
 
 // The default catalog publishes extensions built for Hadron only. Other
 // flavors get the catalogs the operator configured (`web

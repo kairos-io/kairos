@@ -24,7 +24,7 @@ const rawMediaType types.MediaType = "application/vnd.kairos.sysext.raw"
 // configures none of its own: the hadron-layers index Kairos publishes, which
 // is also the default the agent reads on the node. A build that wants another
 // index states it, and then this one is not consulted at all.
-const DefaultCatalog = "https://kairos-io.github.io/hadron-layers/releases.json"
+const DefaultCatalog = "https://hadron-linux.io/layers/releases.json"
 
 var requestPart = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]*$`)
 
