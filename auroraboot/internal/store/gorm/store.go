@@ -637,7 +637,7 @@ func (s *Store) AdvanceUpgrade(ctx context.Context, nodeID string, fromStates []
 // no reboot in the first place.
 func (s *Store) SettleAfterReboot(ctx context.Context, nodeID, bootState string, bootedAt time.Time) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := lockNodes(tx, []string{nodeID}); err != nil {
+		if err := lockNode(tx, nodeID); err != nil {
 			return err
 		}
 		var n store.ManagedNode
@@ -960,6 +960,19 @@ func (s *Store) ListByNode(ctx context.Context, nodeID string) ([]*store.NodeCom
 		return nil, err
 	}
 	return cmds, nil
+}
+
+// lockNode locks one node row for a transaction that reads it before it
+// writes. On PostgreSQL that is lockNodes. On SQLite its first statement is a
+// no-op UPDATE of the row, which takes the database write lock before the
+// transaction reads anything: under WAL a transaction that read first fails
+// its write with "database is locked" (SQLITE_BUSY_SNAPSHOT) when another
+// connection committed in between, and busy_timeout does not retry it.
+func lockNode(tx *gorm.DB, id string) error {
+	if tx.Dialector.Name() == "sqlite" {
+		return tx.Exec("UPDATE managed_nodes SET id = id WHERE id = ?", id).Error
+	}
+	return lockNodes(tx, []string{id})
 }
 
 // lockNodes takes the row locks of the given nodes, in id order, before a
