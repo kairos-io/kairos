@@ -5,6 +5,8 @@
 // `sysext` map, because only that says which architectures an extension is
 // actually published for.
 
+import type { ExtensionCatalogCompat, ExtensionLayerCompat } from "@/api/extensionCatalog";
+
 // DEFAULT_EXTENSIONS_CATALOG is the catalog a build resolves names against
 // when the operator does not name one. It mirrors extensions.DefaultCatalog
 // in pkg/extensions: the UI pre-fills it so the operator can see and override
@@ -141,4 +143,56 @@ export function parseExtensionSelection(values: string[]): Record<string, string
     }
   }
   return selection;
+}
+
+// What the server says about one layer's fit with the base image, by name.
+export type ExtensionCompatIndex = {
+  host: { kernel?: string; hadron?: string };
+  layers: Record<string, ExtensionLayerCompat>;
+};
+
+// indexExtensionCompat turns the server's answer into a lookup by layer name.
+// It returns null when there is nothing to show: the base could not be read,
+// so "compatible" would only mean "not checked", or the answer is not the
+// shape this expects.
+export function indexExtensionCompat(
+  report: ExtensionCatalogCompat | null | undefined,
+): ExtensionCompatIndex | null {
+  if (!report || !report.hostKnown || !Array.isArray(report.layers)) return null;
+  const layers: Record<string, ExtensionLayerCompat> = {};
+  for (const layer of report.layers) {
+    if (typeof layer?.name === "string") {
+      layers[layer.name] = { ...layer, tags: Array.isArray(layer.tags) ? layer.tags : [] };
+    }
+  }
+  return { host: report.host ?? {}, layers };
+}
+
+export type IncompatibleExtension = { name: string; version: string; reason: string };
+
+// incompatibleSelections lists the picks that will not work with the base. A
+// bare pick is judged by the layer as a whole, since the build takes the
+// newest tag that fits; a pinned pick is judged by that tag.
+export function incompatibleSelections(
+  selection: Record<string, string>,
+  compat: ExtensionCompatIndex | null,
+): IncompatibleExtension[] {
+  if (!compat) return [];
+  const out: IncompatibleExtension[] = [];
+  for (const name of Object.keys(selection).sort()) {
+    const layer = compat.layers[name];
+    if (!layer) continue;
+    const version = selection[name];
+    if (version === LATEST_VERSION) {
+      if (!layer.compatible) {
+        out.push({ name, version: "latest", reason: layer.reason ?? "no version fits this base" });
+      }
+      continue;
+    }
+    const tag = layer.tags.find((t) => t.tag === version);
+    if (tag && !tag.compatible) {
+      out.push({ name, version, reason: tag.reason ?? `${version} does not fit this base` });
+    }
+  }
+  return out;
 }
