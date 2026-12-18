@@ -157,6 +157,20 @@ var _ = Describe("CreateBindStateDir", func() {
 		Expect(info.Mode().Perm()).To(Equal(os.FileMode(0o700)))
 	})
 
+	It("keeps the sticky bit of the path it backs", func() {
+		mountpoint := filepath.Join(root, "tmp")
+		stateDir := filepath.Join(root, "var-tmp.bind")
+		Expect(os.MkdirAll(mountpoint, 0o777)).To(Succeed())
+		Expect(os.Chmod(mountpoint, os.ModeSticky|0o777)).To(Succeed())
+
+		Expect(CreateBindStateDir(mountpoint, stateDir)).To(Succeed())
+
+		info, err := os.Stat(stateDir)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(info.Mode() & os.ModeSticky).ToNot(BeZero())
+		Expect(info.Mode().Perm()).To(Equal(os.FileMode(0o777)))
+	})
+
 	It("creates the parents of the state directory", func() {
 		mountpoint := filepath.Join(root, "audit")
 		stateDir := filepath.Join(root, "usr/local/.state", "var-log-audit.bind")
