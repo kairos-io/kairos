@@ -117,6 +117,7 @@ var WebCMD = cli.Command{
 		&cli.IntFlag{Name: "node-rate-limit-burst", Usage: "Per-node instantaneous allowance for heartbeat and command polling (0 = the larger of 20 and one second of --node-rate-limit)", EnvVars: []string{"AURORABOOT_NODE_RATE_LIMIT_BURST"}},
 		&cli.IntFlag{Name: "register-rate-limit-burst", Usage: "Per-client-IP instantaneous registration allowance (0 = the larger of 20 and one second of --register-rate-limit). Lower it to tighten a token brute-force at a low sustained rate", EnvVars: []string{"AURORABOOT_REGISTER_RATE_LIMIT_BURST"}},
 		&cli.StringSliceFlag{Name: "trusted-proxy", Usage: "Reverse proxy address or CIDR whose X-Forwarded-For header is trusted for the client IP, repeatable. Unset means the TCP peer address is always the client IP", EnvVars: []string{"AURORABOOT_TRUSTED_PROXY"}},
+		&cli.BoolFlag{Name: "require-tpm", Usage: "Refuse to register a node that does not pass a TPM challenge. Nodes without a TPM cannot register while this is set", EnvVars: []string{"AURORABOOT_REQUIRE_TPM"}},
 		&cli.DurationFlag{Name: "reset-timeout", Value: handlers.DefaultResetTimeout, Usage: "Fail pending or in-progress resets that have not returned within this duration. The clock restarts when a node re-registers mid-reset, so a long wipe is not reported failed; set a negative duration to disable", EnvVars: []string{"AURORABOOT_RESET_TIMEOUT"}},
 	},
 	Action: runWeb,
@@ -475,6 +476,7 @@ func runWeb(c *cli.Context) error {
 		RegisterRateLimitBurst: c.Int("register-rate-limit-burst"),
 		TrustedProxies:         trustedProxies,
 		ResetTimeout:           resetTimeout,
+		RequireTPM:             c.Bool("require-tpm"),
 	})
 
 	fmt.Fprintf(os.Stderr, "AuroraBoot fleet server starting on %s\n", listenAddr)

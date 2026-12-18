@@ -64,6 +64,11 @@ type NodeHandler struct {
 	// batches settles batch rows of nodes that come back from a reboot and
 	// advances batches after a node is deleted. nil skips both.
 	batches *batches.Scheduler
+
+	// challenges holds the TPM challenges sent at registration.
+	challenges *registerChallenges
+	// requireTPM refuses a registration that does not pass a TPM challenge.
+	requireTPM bool
 }
 
 // NewNodeHandler creates a new NodeHandler.
@@ -77,6 +82,7 @@ func NewNodeHandler(nodes store.NodeStore, commands store.CommandStore, groups s
 		aurorabootURL: aurorabootURL,
 		baseCtx:       context.Background(),
 		resetTimeout:  DefaultResetTimeout,
+		challenges:    newRegisterChallenges(),
 	}
 }
 
@@ -84,6 +90,13 @@ func NewNodeHandler(nodes store.NodeStore, commands store.CommandStore, groups s
 // recording: heartbeats that carry metrics are accepted and the metrics ignored.
 func (h *NodeHandler) SetMetrics(b *metrics.Buffer) {
 	h.metrics = b
+}
+
+// WithRequireTPM makes registration refuse a node that does not pass a TPM
+// challenge. Off by default, so nodes without a TPM can register.
+func (h *NodeHandler) WithRequireTPM(require bool) *NodeHandler {
+	h.requireTPM = require
+	return h
 }
 
 // WithResetTimeout configures how long an automatic reset may remain pending or
@@ -177,21 +190,26 @@ type registerRequest struct {
 	Group string `json:"group,omitempty"`
 	// Labels are a new node's initial labels.
 	Labels map[string]string `json:"labels,omitempty"`
+	// Attestation is the optional TPM challenge exchange.
+	Attestation *registerAttestation `json:"attestation,omitempty"`
 }
 
 // Register handles POST /api/v1/nodes/register.
 //
 //	@Summary		Register a node
-//	@Description	Idempotent by machineID: if a node with the same machineID already exists, the existing record is returned so the agent can resume with its persisted API key. Authenticated by the registrationToken inside the request body.
+//	@Description	Idempotent by machineID: if a node with the same machineID already exists, the existing record is returned so the agent can resume with its persisted API key. Authenticated by the registrationToken inside the request body. A node with a TPM sends attestation.init first and gets a challenge back (202), then sends the same request again with attestation.challengeID and attestation.proof. A node that passed the challenge once must pass it again to register again.
 //	@Tags			Agent bootstrap
 //	@Accept			json
 //	@Produce		json
 //	@Param			body	body		APIRegisterRequest	true	"Registration payload"
 //	@Success		200		{object}	APIRegisterResponse
 //	@Success		201		{object}	APIRegisterResponse
+//	@Success		202		{object}	APIRegisterChallengeResponse	"TPM challenge to answer"
 //	@Failure		400		{object}	APIError
 //	@Failure		401		{object}	APIError
+//	@Failure		409		{object}	APIError	"Node is bound to a different TPM"
 //	@Failure		413		{object}	APIError
+//	@Failure		429		{object}	APIError
 //	@Router			/api/v1/nodes/register [post]
 func (h *NodeHandler) Register(c echo.Context) error {
 	var req registerRequest
@@ -203,9 +221,17 @@ func (h *NodeHandler) Register(c echo.Context) error {
 		return c.JSON(http.StatusBadRequest, map[string]string{"error": "machineID is required"})
 	}
 
+	proven, done, err := h.attestRegistration(c, &req)
+	if done {
+		return err
+	}
+
 	// Check if node already exists by machineID
 	existing, _ := h.nodes.GetByMachineID(c.Request().Context(), req.MachineID)
 	if existing != nil {
+		if done, err := h.checkReregisterTPM(c, existing, proven); done {
+			return err
+		}
 		// A re-register is a strong "OS is up" signal too (a freshly-installed node
 		// phones home on first boot): attempt the auto eject-on-phone-home.
 		h.triggerFinalize(existing.ID)
@@ -253,6 +279,9 @@ func (h *NodeHandler) Register(c echo.Context) error {
 	for k, v := range req.Labels {
 		node.Labels[k] = v
 	}
+	if proven != nil {
+		proven.ApplyTo(node)
+	}
 
 	if err := h.nodes.Register(c.Request().Context(), node); err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": "failed to register node"})
@@ -266,6 +295,28 @@ func (h *NodeHandler) Register(c echo.Context) error {
 		"id":     node.ID,
 		"apiKey": node.APIKey,
 	})
+}
+
+// checkReregisterTPM keeps a node bound to the TPM it first proved: a node
+// with a TPM must prove the same one again before it gets its API key back. A
+// node that registered without a TPM is bound to the first one it proves.
+// done reports that a refusal was written.
+func (h *NodeHandler) checkReregisterTPM(c echo.Context, existing *store.ManagedNode, proven *store.NodeAttestation) (bool, error) {
+	if proven == nil {
+		if existing.TPMHash == "" {
+			return false, nil
+		}
+		return true, c.JSON(http.StatusUnauthorized, APIError{Error: errTPMAttestationRequired})
+	}
+	recorded, err := h.nodes.RecordAttestation(c.Request().Context(), existing.ID, *proven)
+	if err != nil {
+		return true, c.JSON(http.StatusInternalServerError, APIError{Error: "failed to record TPM attestation"})
+	}
+	if !recorded {
+		c.Logger().Warnf("machine %s re-registered with a different TPM", existing.MachineID)
+		return true, c.JSON(http.StatusConflict, APIError{Error: "node is bound to a different TPM"})
+	}
+	return false, nil
 }
 
 // resolveGroupID returns the ID of the group whose ID or name is ref, or nil
