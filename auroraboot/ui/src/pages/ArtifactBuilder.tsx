@@ -36,7 +36,6 @@ import {
   type CatalogExtensionItem,
 } from "@/lib/catalogExtensions";
 import { getExtensionCatalogCompat, type ExtensionCatalogCompat } from "@/api/extensionCatalog";
-import { StatusBadge } from "@/components/StatusBadge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -2692,9 +2691,9 @@ export function ArtifactBuilder() {
                   {!hadronBuild && configuredCatalogs.length === 0 && catalogMissing && (
                     <div className="rounded-md border border-dashed p-3 grid gap-3">
                       <p className="text-sm text-muted-foreground">
-                        The default catalog publishes extensions built for Hadron,
-                        so this flavor has no catalog yet. Use one of the catalogs
-                        below, type the URL of your own, or save catalogs in{" "}
+                        The default catalog publishes extensions built for Hadron
+                        only, so this flavor has no catalog yet. Type the URL of
+                        your own, or save catalogs in{" "}
                         <Link to="/settings" className="underline text-foreground">
                           Settings
                         </Link>{" "}
@@ -2702,7 +2701,9 @@ export function ArtifactBuilder() {
                         with <code className="font-mono text-xs">--extensions-catalog</code>.
                       </p>
                       <div className="grid gap-2">
-                        {SUGGESTED_EXTENSION_CATALOGS.map((suggestion) => (
+                        {SUGGESTED_EXTENSION_CATALOGS.filter(
+                          (suggestion) => suggestion.url !== DEFAULT_EXTENSIONS_CATALOG,
+                        ).map((suggestion) => (
                           <div
                             key={suggestion.url}
                             className="rounded-md border p-2 flex items-start gap-2"
@@ -2839,12 +2840,20 @@ export function ArtifactBuilder() {
                                   {item.name}
                                 </Label>
                                 {layerCompat && (
-                                  <span title={layerCompat.reason ?? undefined}>
-                                    <StatusBadge
-                                      status={layerCompat.compatible ? "ready" : "pending"}
-                                      label={layerCompat.compatible ? "Compatible" : "Not compatible"}
-                                      className="text-[10px] px-1.5 py-0"
-                                    />
+                                  <span
+                                    role="img"
+                                    aria-label={layerCompat.compatible ? "Compatible" : "Not compatible"}
+                                    title={
+                                      layerCompat.compatible
+                                        ? "Fits this base image"
+                                        : (layerCompat.reason ?? "Does not fit this base image")
+                                    }
+                                  >
+                                    {layerCompat.compatible ? (
+                                      <Check className="h-3.5 w-3.5 text-green-600" aria-hidden />
+                                    ) : (
+                                      <X className="h-3.5 w-3.5 text-red-600" aria-hidden />
+                                    )}
                                   </span>
                                 )}
                               </div>
@@ -2883,9 +2892,21 @@ export function ArtifactBuilder() {
                                       );
                                       return (
                                         <SelectItem key={v.version} value={v.version}>
-                                          {tagCompat && !tagCompat.compatible
-                                            ? `${v.version} (not compatible)`
-                                            : v.version}
+                                          <span className="inline-flex items-center gap-1.5">
+                                            {v.version}
+                                            {tagCompat &&
+                                              (tagCompat.compatible ? (
+                                                <>
+                                                  <Check className="h-3.5 w-3.5 text-green-600" aria-hidden />
+                                                  <span className="sr-only">(compatible)</span>
+                                                </>
+                                              ) : (
+                                                <>
+                                                  <X className="h-3.5 w-3.5 text-red-600" aria-hidden />
+                                                  <span className="sr-only">(not compatible)</span>
+                                                </>
+                                              ))}
+                                          </span>
                                         </SelectItem>
                                       );
                                     })}

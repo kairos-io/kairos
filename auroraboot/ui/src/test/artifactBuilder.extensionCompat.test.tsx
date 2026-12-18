@@ -196,7 +196,7 @@ describe("ArtifactBuilder: extension compatibility", () => {
     await gotoExtensionsStep();
 
     expect(await screen.findByText("drbd")).toBeInTheDocument();
-    await waitFor(() => expect(screen.getAllByText("Compatible")).toHaveLength(2));
+    await waitFor(() => expect(screen.getAllByLabelText("Compatible")).toHaveLength(2));
 
     const calls = compatCalls();
     expect(calls).toHaveLength(1);
@@ -210,7 +210,7 @@ describe("ArtifactBuilder: extension compatibility", () => {
     renderBuilder();
     await gotoExtensionsStep();
 
-    await waitFor(() => expect(screen.getByText("Not compatible")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByLabelText("Not compatible")).toBeInTheDocument());
     // The incompatible layer is listed, not filtered out.
     const box = screen.getByLabelText("drbd");
     expect(box).not.toBeDisabled();
@@ -236,15 +236,15 @@ describe("ArtifactBuilder: extension compatibility", () => {
     expect(trigger).toHaveTextContent("Latest that fits (9.3.5-k7.3.5)");
 
     fireEvent.keyDown(trigger, { key: "ArrowDown" });
-    expect(await screen.findByRole("option", { name: "9.3.5-k7.3.7 (not compatible)" })).toBeInTheDocument();
-    expect(screen.getByRole("option", { name: "9.3.5-k7.3.5" })).toBeInTheDocument();
+    expect(await screen.findByRole("option", { name: /^9\.3\.5-k7\.3\.7\s*\(not compatible\)$/ })).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: /^9\.3\.5-k7\.3\.5\s*\(compatible\)$/ })).toBeInTheDocument();
   });
 
   it("sends the kernel and Hadron version of the base with the picks", async () => {
     renderBuilder();
     await gotoExtensionsStep();
 
-    await waitFor(() => expect(screen.getAllByText("Compatible")).toHaveLength(2));
+    await waitFor(() => expect(screen.getAllByLabelText("Compatible")).toHaveLength(2));
     fireEvent.click(screen.getByLabelText("drbd"));
     gotoReviewStep();
     fireEvent.click(await screen.findByRole("button", { name: /Start Build/i }));
@@ -263,8 +263,8 @@ describe("ArtifactBuilder: extension compatibility", () => {
 
     expect(await screen.findByText("drbd")).toBeInTheDocument();
     await waitFor(() => expect(compatCalls()).toHaveLength(1));
-    expect(screen.queryByText("Compatible")).not.toBeInTheDocument();
-    expect(screen.queryByText("Not compatible")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Compatible")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Not compatible")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByLabelText("drbd"));
     gotoReviewStep();
@@ -293,7 +293,7 @@ describe("ArtifactBuilder: extension compatibility", () => {
     await gotoExtensionsStep();
 
     fireEvent.click(await screen.findByLabelText("drbd"));
-    expect(screen.queryByText("Compatible")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Compatible")).not.toBeInTheDocument();
     gotoReviewStep();
     fireEvent.click(await screen.findByRole("button", { name: /Start Build/i }));
     await waitFor(() => expect(createArtifact).toHaveBeenCalled());
@@ -302,7 +302,7 @@ describe("ArtifactBuilder: extension compatibility", () => {
     expect(input.kernel).toBeUndefined();
   });
 
-  it("does not ask about a base that is not Hadron", async () => {
+  it("does not offer the Hadron layers or ask about a base that is not Hadron", async () => {
     renderBuilder();
     fireEvent.click(await screen.findByText(/^Ubuntu \d+\.\d+$/));
     fireEvent.change(screen.getByPlaceholderText(/Production v4\.0\.3/), {
@@ -310,11 +310,11 @@ describe("ArtifactBuilder: extension compatibility", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Next: System" }));
     fireEvent.click(screen.getByRole("button", { name: "Next: Extensions" }));
-    await screen.findByRole("button", { name: "Use Kairos hadron-layers" });
-    fireEvent.click(screen.getByRole("button", { name: "Use Kairos hadron-layers" }));
-    expect(await screen.findByText("drbd")).toBeInTheDocument();
+    await screen.findByLabelText(/Extension catalog URL/i);
 
+    expect(screen.queryByRole("button", { name: "Use Kairos hadron-layers" })).not.toBeInTheDocument();
+    expect(screen.queryByText("drbd")).not.toBeInTheDocument();
     expect(compatCalls()).toHaveLength(0);
-    expect(screen.queryByText("Compatible")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Compatible")).not.toBeInTheDocument();
   });
 });

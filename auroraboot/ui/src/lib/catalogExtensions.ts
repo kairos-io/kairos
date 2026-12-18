@@ -18,16 +18,15 @@ export const DEFAULT_EXTENSIONS_CATALOG =
 // The default catalog publishes extensions built for Hadron only. Other
 // flavors get the catalogs the operator configured (`web
 // --extensions-catalog` or Settings), and none by default.
-const HADRON_IMAGE_REPO = "ghcr.io/kairos-io/hadron";
+const HADRON_IMAGE_REPOS = ["ghcr.io/kairos-io/hadron", "quay.io/kairos/hadron"];
 
 // isHadronBaseImage reports whether a base image ref is a Hadron image, so a
 // Custom build from a Hadron image gets the Hadron catalog too.
 export function isHadronBaseImage(ref: string): boolean {
   const trimmed = ref.trim();
-  return (
-    trimmed === HADRON_IMAGE_REPO ||
-    trimmed.startsWith(`${HADRON_IMAGE_REPO}:`) ||
-    trimmed.startsWith(`${HADRON_IMAGE_REPO}@`)
+  return HADRON_IMAGE_REPOS.some(
+    (repo) =>
+      trimmed === repo || trimmed.startsWith(`${repo}:`) || trimmed.startsWith(`${repo}@`),
   );
 }
 
@@ -51,9 +50,13 @@ export const SUGGESTED_EXTENSION_CATALOGS: SuggestedExtensionCatalog[] = [
 
 // extensionCatalogChoices lists the catalogs the builder offers: the Hadron
 // default first for a Hadron build, then the configured ones, without
-// duplicates.
+// duplicates. The Hadron catalog is never offered for another flavor, even
+// when it is configured in Settings, because its layers are built for Hadron
+// only.
 export function extensionCatalogChoices(hadron: boolean, configured: string[]): string[] {
-  const all = hadron ? [DEFAULT_EXTENSIONS_CATALOG, ...configured] : configured;
+  const all = hadron
+    ? [DEFAULT_EXTENSIONS_CATALOG, ...configured]
+    : configured.filter((url) => url !== DEFAULT_EXTENSIONS_CATALOG);
   return all.filter((url, index) => url !== "" && all.indexOf(url) === index);
 }
 
