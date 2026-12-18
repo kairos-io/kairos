@@ -847,6 +847,23 @@ func (s *Store) ClaimForDelivery(ctx context.Context, id string) (bool, error) {
 	return res.RowsAffected == 1, nil
 }
 
+// ReleaseClaim moves a Delivered command back to Pending and clears
+// delivered_at, for a claim whose push never reached the node. The phase
+// predicate makes it a compare-and-set like ClaimForDelivery: a command the
+// node has already reported Running, Completed or Failed is left alone.
+func (s *Store) ReleaseClaim(ctx context.Context, id string) (bool, error) {
+	res := s.db.WithContext(ctx).Model(&store.NodeCommand{}).
+		Where("id = ? AND phase = ?", id, store.CommandDelivered).
+		Updates(map[string]any{
+			"phase":        store.CommandPending,
+			"delivered_at": nil,
+		})
+	if res.Error != nil {
+		return false, res.Error
+	}
+	return res.RowsAffected == 1, nil
+}
+
 // UpdateStatus records a command's phase and result. A command that does not
 // exist surfaces as store.ErrCommandNotFound, one that already ended in
 // another terminal phase as store.ErrCommandTerminal.
