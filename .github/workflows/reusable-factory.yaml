@@ -347,10 +347,12 @@ on:
         default: false
         description: |
           Generate a throwaway Secure Boot and TPM PCR key set with
-          cmd/test-artifacts and sign trusted boot builds with it instead of
-          keys_dir. The set is uploaded as the <artifact name>.test-keys
-          artifact for one day, so a later job can sign an upgrade image the
-          installed test system accepts. For CI test builds only.
+          `auroraboot genkey` from the selected AuroraBoot image and sign
+          trusted boot builds with it instead of keys_dir. Works for callers
+          in any repository. The set is uploaded as the <artifact
+          name>.test-keys artifact for one day, so a later job can sign an
+          upgrade image the installed test system accepts. For CI test
+          builds only.
 
       generate_test_sysext:
         type: boolean
@@ -362,7 +364,9 @@ on:
           get a signed work extension (signed with the generated keys, so
           generate_test_keys must be true) plus the hello-broke extension
           the image policy rejects; other builds get a verity-only work
-          extension.
+          extension. cmd/test-artifacts is run from the caller's checkout,
+          so only a checkout of kairos-io/kairos can set this; any other
+          caller fails before the image is built.
 
       single_efi_cmdline:
         type: string
@@ -395,6 +399,19 @@ on:
         default: false
         description: "Remove preinstalled packages to free disk space on the runner"
 
+      runs_on:
+        type: string
+        required: false
+        default: ''
+        description: |
+          Runner every job of this workflow runs on, written as a JSON array
+          of runner labels, for example '["self-hosted", "linux", "x64"]'.
+          A runner must carry all the labels to pick up a job. Leave empty
+          to use the GitHub-hosted runners: ubuntu-24.04-arm for the build
+          job when arch is arm64, ubuntu-24.04 otherwise. The labels apply to
+          the build job and the sign job alike, so for an arm64 build they
+          must select an arm64 runner.
+
 # Every job declares the permissions it needs, so nothing is granted by
 # default.
 permissions: {}
@@ -420,7 +437,7 @@ jobs:
     name: "${{ inputs.custom_job_name_format != '' && inputs.custom_job_name_format || format('{0}-{1}-{2}-{3}{4}{5}',
       inputs.base_image, (inputs.kubernetes_distro != '' && 'standard' || 'core'), inputs.arch, inputs.model,
       (inputs.kubernetes_distro != '' && format('-{0}', inputs.kubernetes_distro) || ''), (inputs.trusted_boot && '-uki' || '')) }}"
-    runs-on: ${{ inputs.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    runs-on: ${{ inputs.runs_on != '' && fromJSON(inputs.runs_on) || (inputs.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04') }}
     outputs:
       image_repo: ${{ steps.setup.outputs.image_repo }}
       image_digest: ${{ steps.image-ref.outputs.digest }}
@@ -486,6 +503,17 @@ jobs:
           # major version.
           allow-unsafe-pr-checkout: ${{ inputs.caller-vetted-ref || inputs.ref != '' }}
           persist-credentials: false
+
+      - name: Check the test system extensions can be built
+        # The extensions are built by cmd/test-artifacts, which this job runs
+        # from the checkout of the calling repository. Fail here, before the
+        # image is built and pushed, when that checkout does not have it.
+        if: inputs.generate_test_sysext
+        run: |
+          if [[ ! -f cmd/test-artifacts/main.go ]]; then
+            echo "::error::generate_test_sysext needs cmd/test-artifacts from the kairos-io/kairos source, and the checkout of $GITHUB_REPOSITORY does not have it. Build the system extensions in your own workflow and pass their directory as sysext_dir."
+            exit 1
+          fi
 
       - name: Validate inputs and setup Dockerfile
         shell: bash
@@ -1377,63 +1405,62 @@ jobs:
             echo "image=quay.io/kairos/auroraboot:$AURORABOOT_VERSION" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Generate test keys
+        # The same command internal/testartifacts.GenerateKeySet runs, taken
+        # from the AuroraBoot image selected above, so it needs nothing from
+        # the caller's checkout and works for callers in any repository. The
+        # container runs as the runner user so the private keys it writes
+        # stay readable to the later steps and the upload.
+        id: test-keys
+        if: inputs.generate_test_keys
+        env:
+          AURORABOOT_IMAGE: ${{ steps.aurora.outputs.image }}
+        run: |
+          set -euo pipefail
+          keys="$RUNNER_TEMP/test-keys"
+          mkdir -p "$keys"
+          docker run --rm --user "$(id -u):$(id -g)" -v "$keys:/keys" "$AURORABOOT_IMAGE" genkey -e 30 -o /keys kairos-test
+          echo "keys_dir=$keys" >> "$GITHUB_OUTPUT"
+
       - name: Set up Go for test artifacts
-        if: inputs.generate_test_keys || inputs.generate_test_sysext
+        if: inputs.generate_test_sysext
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
           go-version-file: go.mod
           cache: false
 
-      - name: Build AuroraBoot for the test keys
-        # cmd/test-artifacts runs `auroraboot genkey`. It uses the binary built
-        # here, from the same commit, and the build links libpcsclite.
-        if: inputs.generate_test_keys
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libpcsclite-dev
-          (cd auroraboot && go build -o "$RUNNER_TEMP/auroraboot" .)
-          echo "KAIROS_TEST_AURORABOOT_BINARY=$RUNNER_TEMP/auroraboot" >> "$GITHUB_ENV"
-
-      - name: Generate test keys and system extensions
-        id: test-artifacts
-        if: inputs.generate_test_keys || inputs.generate_test_sysext
+      - name: Build test system extensions
+        id: test-sysext
+        if: inputs.generate_test_sysext
         env:
           GENERATE_KEYS: ${{ inputs.generate_test_keys }}
-          GENERATE_SYSEXT: ${{ inputs.generate_test_sysext }}
+          KEYS_DIR: ${{ steps.test-keys.outputs.keys_dir }}
           TRUSTED_BOOT: ${{ inputs.trusted_boot }}
           ARCH: ${{ inputs.arch }}
           # The system extensions are built with the AuroraBoot image of this commit.
           KAIROS_TEST_AURORABOOT_IMAGE: ${{ steps.aurora.outputs.image }}
         run: |
           set -euo pipefail
-          keys="$RUNNER_TEMP/test-keys"
           sysext="$RUNNER_TEMP/test-sysext"
-          if [[ "$GENERATE_KEYS" == "true" ]]; then
-            go run ./cmd/test-artifacts keys --out "$keys"
-            echo "keys_dir=$keys" >> "$GITHUB_OUTPUT"
-          fi
-          if [[ "$GENERATE_SYSEXT" == "true" ]]; then
-            if [[ "$TRUSTED_BOOT" == "true" ]]; then
-              if [[ "$GENERATE_KEYS" != "true" ]]; then
-                echo "::error::generate_test_sysext on a trusted boot build needs generate_test_keys"
-                exit 1
-              fi
-              go run ./cmd/test-artifacts sysext --out "$sysext" --name work --arch "$ARCH" --key "$keys/db.key" --cert "$keys/db.pem"
-              go run ./cmd/test-artifacts sysext-plain --out "$sysext" --name hello-broke
-            else
-              go run ./cmd/test-artifacts sysext --out "$sysext" --name work --arch "$ARCH"
+          if [[ "$TRUSTED_BOOT" == "true" ]]; then
+            if [[ "$GENERATE_KEYS" != "true" ]]; then
+              echo "::error::generate_test_sysext on a trusted boot build needs generate_test_keys"
+              exit 1
             fi
-            echo "sysext_dir=$sysext" >> "$GITHUB_OUTPUT"
+            go run ./cmd/test-artifacts sysext --out "$sysext" --name work --arch "$ARCH" --key "$KEYS_DIR/db.key" --cert "$KEYS_DIR/db.pem"
+            go run ./cmd/test-artifacts sysext-plain --out "$sysext" --name hello-broke
+          else
+            go run ./cmd/test-artifacts sysext --out "$sysext" --name work --arch "$ARCH"
           fi
+          echo "sysext_dir=$sysext" >> "$GITHUB_OUTPUT"
 
       - name: Generate ISO artifact
         if: inputs.iso && inputs.model == 'generic'
         id: generate-iso
         shell: bash
         env:
-          KEYS_DIR_INPUT: ${{ steps.test-artifacts.outputs.keys_dir || inputs.keys_dir }}
-          SYSEXT_DIR_INPUT: ${{ steps.test-artifacts.outputs.sysext_dir || inputs.sysext_dir }}
+          KEYS_DIR_INPUT: ${{ steps.test-keys.outputs.keys_dir || inputs.keys_dir }}
+          SYSEXT_DIR_INPUT: ${{ steps.test-sysext.outputs.sysext_dir || inputs.sysext_dir }}
           INPUTS_MODEL: ${{ inputs.model }}
           STEPS_SETUP_OUTPUTS_IMAGE_TAG: ${{ steps.setup.outputs.image_tag }}
           INPUTS_CLOUD_CONFIG: ${{ inputs.cloud_config }}
@@ -1959,7 +1986,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: ${{ steps.setup.outputs.artifact_name }}.test-keys
-          path: ${{ steps.test-artifacts.outputs.keys_dir }}
+          path: ${{ steps.test-keys.outputs.keys_dir }}
           retention-days: 1
           if-no-files-found: error
 
@@ -2020,7 +2047,7 @@ jobs:
       artifact-metadata: write  # storage record for push-to-registry
       packages: write  # push signature and attestation to the registry
       contents: write  # add the signatures to the GitHub Release
-    runs-on: ubuntu-24.04
+    runs-on: ${{ inputs.runs_on != '' && fromJSON(inputs.runs_on) || 'ubuntu-24.04' }}
     env:
       IMAGE_REPO: ${{ needs.build.outputs.image_repo }}
       IMAGE_DIGEST: ${{ needs.build.outputs.image_digest }}
