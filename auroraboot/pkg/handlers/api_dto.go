@@ -229,6 +229,12 @@ type APICreateArtifactRequest struct {
 	// resolve against; each one must be an http or https URL.
 	Extensions         []string `json:"extensions"`
 	ExtensionsCatalogs []string `json:"extensionsCatalogs"`
+	// Kernel and HadronVersion are the kernel release and the Hadron version
+	// of the base image, when the client knows them. The request is refused
+	// with 400 if a named extension does not fit that host. Optional: the
+	// build reads the real values from the image.
+	Kernel        string `json:"kernel,omitempty"`
+	HadronVersion string `json:"hadronVersion,omitempty"`
 }
 
 // APIArtifactOutputs toggles the build's output formats.

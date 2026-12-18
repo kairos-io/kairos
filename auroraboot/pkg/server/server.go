@@ -406,6 +406,11 @@ func New(cfg Config) *echo.Echo {
 	adminGroup.PUT("/artifacts/:id/bundle-extensions", artifactHandler.SetBundleExtensions)
 	adminGroup.POST("/artifacts/:id/bundle-resolve", artifactHandler.ResolveBundle)
 
+	// Which layers of an extension catalog fit the base image of a build. It
+	// reads a catalog and the base image, so it needs nothing wired.
+	extensionCatalogHandler := handlers.NewExtensionCatalogHandler()
+	adminGroup.GET("/extension-catalog/compat", extensionCatalogHandler.Compat)
+
 	// Extension routes are registered only when the extension builder is wired
 	// (the in-process builder is constructed in internal/cmd/web.go).
 	if extensionHandler != nil {
