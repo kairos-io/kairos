@@ -458,11 +458,12 @@ func (h *NodeHandler) Decommission(c echo.Context) error {
 			ID:      cmd.ID,
 			Command: cmd.Command,
 		}
-		// Errors from SendCommand are best-effort — the command is already
-		// persisted (and now Delivered), and the WS layer will surface it on
-		// the next reconnect if the agent happens to drop between IsOnline and
-		// the write. The UI has the ExpiresAt to decide when to give up.
-		_ = h.hub.SendCommand(nodeID, payload)
+		// If the agent dropped between IsOnline and the write, release the
+		// claim so the command is Pending again and the next poll or reconnect
+		// delivers it. The UI has the ExpiresAt to decide when to give up.
+		if err := h.hub.SendCommand(nodeID, payload); err != nil {
+			releaseClaim(ctx, h.commands, cmd.ID, err)
+		}
 	}
 
 	return c.JSON(http.StatusOK, decommissionResponse{CommandID: cmd.ID, NodeOnline: true})
