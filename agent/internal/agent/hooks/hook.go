@@ -23,6 +23,7 @@ var FinishInstall = []Interface{
 // FinishReset is a list of hooks that run when the reset process is finished completely.
 var FinishReset = []Interface{
 	&CopyLogs{},  // Try to copy the reset logs to the persistent partition
+	&ResetPair{}, // Waits for a replacement config when a pairing token was seeded, before the reboot below
 	&Lifecycle{}, // Handles poweroff/reboot by config options
 }
 

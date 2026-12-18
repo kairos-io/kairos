@@ -34,6 +34,16 @@ const (
 	EventAfterReset  pluggable.EventType = "agent.reset.after"
 	EventBeforeReset pluggable.EventType = "agent.reset.before"
 
+	// EventResetPair is emitted after a reset has pruned the node, when the
+	// reset was asked to wait for a replacement configuration. The payload
+	// carries the token seeded before the reset; a provider that recognises the
+	// token answers with the cloud-config to install, in the response data.
+	//
+	// It is deliberately not EventInstall: a provider can tell a re-provision
+	// from a first install, nothing about install changes by accident, and
+	// EventInstall's payload has no field for a seeded token.
+	EventResetPair pluggable.EventType = "agent.reset.pair"
+
 	// InitProviderInstall Kairos-init will emit this event to let providers know its time to install their stuff.
 	InitProviderInstall pluggable.EventType = "init.provider.install"
 	// InitProviderConfigure Kairos-init will emit this event to let providers know its time to configure their stuff. Not used for now.
@@ -70,6 +80,14 @@ type InstallPayload struct {
 	Config string `json:"config"`
 }
 
+// ResetPairPayload is sent with EventResetPair. Token is the value seeded
+// before the reset, which a provider has to recognise before it answers with a
+// configuration: after a prune the node has nothing else left to prove who it
+// is, so this is what stops any party that can reach it from claiming it.
+type ResetPairPayload struct {
+	Token string `json:"token"`
+}
+
 type YAMLPrompt struct {
 	YAMLSection string
 	Bool        bool
@@ -101,6 +119,7 @@ var AllEvents = []pluggable.EventType{
 	EventChallenge,
 	EventAfterReset,
 	EventBeforeReset,
+	EventResetPair,
 	EventBoot,
 	EventInstall,
 	EventRecovery,
