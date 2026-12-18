@@ -55,29 +55,32 @@ var _ = Describe("a WebSocket push that fails to write", func() {
 		registerDeadConn(hub, "node-1")
 	})
 
-	It("PushCommand leaves the command Delivered", func() {
+	It("PushCommand puts the command back to Pending for the next poll", func() {
 		cs.cmds = []*store.NodeCommand{
 			{ID: "cmd-1", ManagedNodeID: "node-1", Command: "upgrade", Phase: store.CommandPending},
 		}
 		handlers.NewCommandHandler(cs, ns, hub, nil, nil).PushCommand(context.Background(), cs.cmds[0])
 
-		Expect(cs.cmds[0].Phase).To(Equal(store.CommandDelivered))
+		Expect(cs.cmds[0].Phase).To(Equal(store.CommandPending))
+		Expect(cs.cmds[0].DeliveredAt).To(BeNil())
 		pending, err := cs.GetPending(context.Background(), "node-1")
 		Expect(err).NotTo(HaveOccurred())
-		Expect(pending).To(BeEmpty())
+		Expect(pending).To(HaveLen(1))
 	})
 
-	It("PushCommand re-anchors the reset budget of a reset the node never got", func() {
+	It("PushCommand does not re-anchor the reset budget of a reset the node never got", func() {
 		ns.nodes[0].ResetState = store.ResetStatePending
 		cs.cmds = []*store.NodeCommand{
 			{ID: "cmd-1", ManagedNodeID: "node-1", Command: store.CmdReset, Phase: store.CommandPending},
 		}
 		handlers.NewCommandHandler(cs, ns, hub, nil, nil).PushCommand(context.Background(), cs.cmds[0])
 
-		Expect(ns.stampResetProgressCalls).To(Equal(1))
+		Expect(ns.stampResetProgressCalls).To(BeZero())
+		Expect(ns.nodes[0].ResetProgressAt).To(BeNil())
+		Expect(cs.cmds[0].Phase).To(Equal(store.CommandPending))
 	})
 
-	It("Decommission leaves the unregister command Delivered", func() {
+	It("Decommission puts the unregister command back to Pending", func() {
 		e := echo.New()
 		h := handlers.NewNodeHandler(ns, cs, &fakeGroupStore{}, hub, "reg-token", "http://localhost:8080")
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/nodes/node-1/decommission", nil)
@@ -92,6 +95,6 @@ var _ = Describe("a WebSocket push that fails to write", func() {
 		Expect(json.Unmarshal(rec.Body.Bytes(), &resp)).To(Succeed())
 		Expect(cs.cmds).To(HaveLen(1))
 		Expect(resp["commandID"]).To(Equal(cs.cmds[0].ID))
-		Expect(cs.cmds[0].Phase).To(Equal(store.CommandDelivered))
+		Expect(cs.cmds[0].Phase).To(Equal(store.CommandPending))
 	})
 })

@@ -604,7 +604,7 @@ var _ = Describe("WebSocket Handler", func() {
 			}, 10*time.Second, 100*time.Millisecond).Should(Equal(store.CommandDelivered))
 		})
 
-		It("leaves a pending command Delivered when the connect-time write fails", func() {
+		It("puts a pending command back to Pending when the connect-time write fails", func() {
 			cmd := &store.NodeCommand{ManagedNodeID: nodeID, Command: "upgrade"}
 			Expect(commands.Create(bg, cmd)).To(Succeed())
 
@@ -628,7 +628,8 @@ var _ = Describe("WebSocket Handler", func() {
 
 			stored, err := commands.GetByID(bg, cmd.ID)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(stored.Phase).To(Equal(store.CommandDelivered))
+			Expect(stored.Phase).To(Equal(store.CommandPending))
+			Expect(stored.DeliveredAt).To(BeNil())
 		})
 	})
 
