@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
@@ -19,10 +18,8 @@ import (
 // transaction. Under SQLite WAL a transaction that read first fails its write
 // with "database is locked" (SQLITE_BUSY_SNAPSHOT) as soon as another
 // connection commits in between, and busy_timeout does not retry that case.
-// Heartbeats and phase updates commit all the time, so a node coming back from
-// an upgrade can fail to settle.
-//
-// This spec records the current, wrong behaviour: the error shows up.
+// Heartbeats and phase updates commit all the time, so the settle must take the
+// write lock before it reads.
 var _ = Describe("Gorm Store SettleAfterReboot racing other writers", func() {
 	var (
 		s   *gormstore.Store
@@ -39,7 +36,7 @@ var _ = Describe("Gorm Store SettleAfterReboot racing other writers", func() {
 		ctx = context.Background()
 	})
 
-	It("fails to settle an upgrade with 'database is locked' when a write commits between its read and its write", func() {
+	It("settles an upgrade as done while other writers commit", func() {
 		const (
 			iterations = 300
 			writers    = 4
@@ -103,13 +100,10 @@ var _ = Describe("Gorm Store SettleAfterReboot racing other writers", func() {
 			GinkgoWriter.Printf("first settle error: %v\n", settleErrs[0])
 		}
 
-		var locked []error
-		for _, err := range settleErrs {
-			if strings.Contains(strings.ToLower(err.Error()), "database is locked") {
-				locked = append(locked, err)
-			}
-		}
-		Expect(locked).NotTo(BeEmpty(),
-			"SettleAfterReboot is expected to fail with 'database is locked' while writers commit between its read and write")
+		Expect(settleErrs).To(BeEmpty())
+
+		got, err := s.NodeGetByID(ctx, node.ID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(got.UpgradeState).To(Equal(store.UpgradeStateDone))
 	})
 })
