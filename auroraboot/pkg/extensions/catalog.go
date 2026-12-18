@@ -205,7 +205,7 @@ func Materialize(ctx context.Context, catalogSources []string, requests []Reques
 
 		// Shadowed repositories are the later catalogs publishing the same
 		// name, which a build does not act on: the first one already won.
-		resolved, _, resolveErr := catalogs.Resolve(request.Name, request.Version, architecture)
+		resolved, _, resolveErr := catalogs.Resolve(request.Name, request.Version, architecture, sdkextensions.Host{})
 		if resolveErr != nil {
 			return nil, fmt.Errorf("resolve extension %q: %w", request.Name, resolveErr)
 		}
