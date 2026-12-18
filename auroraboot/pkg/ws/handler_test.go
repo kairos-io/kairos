@@ -603,6 +603,33 @@ var _ = Describe("WebSocket Handler", func() {
 				return c.Phase
 			}, 10*time.Second, 100*time.Millisecond).Should(Equal(store.CommandDelivered))
 		})
+
+		It("leaves a pending command Delivered when the connect-time write fails", func() {
+			cmd := &store.NodeCommand{ManagedNodeID: nodeID, Command: "upgrade"}
+			Expect(commands.Create(bg, cmd)).To(Succeed())
+
+			conns := make(chan *websocket.Conn, 1)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+				if err != nil {
+					return
+				}
+				conns <- conn
+			}))
+			defer srv.Close()
+			agent, _, err := dialWS(srv, "/")
+			Expect(err).NotTo(HaveOccurred())
+			defer agent.Close()
+			var dead *websocket.Conn
+			Eventually(conns, 5*time.Second).Should(Receive(&dead))
+			Expect(dead.Close()).To(Succeed())
+
+			ws.SendPendingCommands(&ws.AgentHandler{Hub: hub, Nodes: nodes, Commands: commands}, nodeID, dead)
+
+			stored, err := commands.GetByID(bg, cmd.ID)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(stored.Phase).To(Equal(store.CommandDelivered))
+		})
 	})
 
 	Describe("Message size limit", func() {
