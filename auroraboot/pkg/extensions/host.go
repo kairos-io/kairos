@@ -82,8 +82,9 @@ func ImageHost(ctx context.Context, image string) sdkextensions.Host {
 	if image = strings.TrimSpace(image); image == "" || strings.HasPrefix(image, "-") {
 		return sdkextensions.Host{}
 	}
+	// Only ls and cat run, and neither needs a network.
 	run := func(command string, args ...string) string {
-		out, err := dockerOutput(ctx, append([]string{"run", "--rm", "--entrypoint", command, image}, args...)...)
+		out, err := dockerOutput(ctx, append([]string{"run", "--rm", "--network", "none", "--entrypoint", command, image}, args...)...)
 		if err != nil {
 			return ""
 		}

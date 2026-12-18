@@ -51,11 +51,11 @@ func HostFromRelease(kernelRelease string, osRelease io.Reader) extensions.Host 
 }
 
 func isHadron(osRelease map[string]string) bool {
-	if osRelease["ID"] == "hadron" {
+	if strings.EqualFold(osRelease["ID"], "hadron") {
 		return true
 	}
 	for _, id := range strings.Fields(osRelease["ID_LIKE"]) {
-		if id == "hadron" {
+		if strings.EqualFold(id, "hadron") {
 			return true
 		}
 	}

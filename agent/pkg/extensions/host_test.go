@@ -29,6 +29,12 @@ func TestHostFromRelease(t *testing.T) {
 			want:      sdkextensions.Host{Kernel: "7.3.7", Hadron: "0.8.2"},
 		},
 		{
+			name:      "id in capitals",
+			kernel:    "7.3.7-hadron",
+			osRelease: "ID=Hadron\nVERSION_ID=v0.8.2\n",
+			want:      sdkextensions.Host{Kernel: "7.3.7-hadron", Hadron: "v0.8.2"},
+		},
+		{
 			name:      "hadron without a version",
 			kernel:    "7.3.7-hadron",
 			osRelease: "ID=hadron\n",

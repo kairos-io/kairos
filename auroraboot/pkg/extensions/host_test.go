@@ -140,11 +140,11 @@ func TestImageHost(t *testing.T) {
 
 	fake := func(files map[string]string) func(context.Context, ...string) ([]byte, error) {
 		return func(_ context.Context, args ...string) ([]byte, error) {
-			// docker run --rm --entrypoint <command> <image> <arguments...>
-			if len(args) < 5 || args[0] != "run" || args[2] != "--entrypoint" {
+			// docker run --rm --network none --entrypoint <command> <image> <arguments...>
+			if len(args) < 7 || args[0] != "run" || args[2] != "--network" || args[3] != "none" || args[4] != "--entrypoint" {
 				t.Fatalf("unexpected docker arguments %v", args)
 			}
-			command, rest := args[3], args[5:]
+			command, rest := args[5], args[7:]
 			output, found := files[command+" "+strings.Join(rest, " ")]
 			if !found {
 				return nil, errors.New("exit status 1")

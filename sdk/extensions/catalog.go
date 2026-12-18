@@ -310,7 +310,18 @@ func (tag Tag) fitsHadron(host Host) bool {
 		// range; treat it as unknown rather than refusing every layer.
 		return true
 	}
-	return constraint.Check(version)
+	// A release candidate or a build of a release works where the release
+	// does, but the semver library never matches a prerelease against a range
+	// that names none, so the range is tested on the release itself.
+	release, err := version.SetPrerelease("")
+	if err != nil {
+		return true
+	}
+	release, err = release.SetMetadata("")
+	if err != nil {
+		return true
+	}
+	return constraint.Check(&release)
 }
 
 // misfit explains why one named tag does not fit the host.

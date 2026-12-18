@@ -74,6 +74,8 @@ func TestResolveAgainstHost(t *testing.T) {
 		{name: "hadron range, newest release", layer: "ranged", host: Host{Hadron: "0.6.1"}, want: "2.0.0"},
 		{name: "hadron range, older release", layer: "ranged", host: Host{Hadron: "0.5.0"}, want: "1.0.0"},
 		{name: "hadron version with a v prefix", layer: "ranged", host: Host{Hadron: "v0.6.0"}, want: "2.0.0"},
+		{name: "hadron release candidate fits a plain range", layer: "ranged", host: Host{Hadron: "v0.6.1-rc1"}, want: "2.0.0"},
+		{name: "hadron build metadata is ignored", layer: "ranged", host: Host{Hadron: "0.5.0+build7"}, want: "1.0.0"},
 		{name: "empty Hadron version ignores the range", layer: "ranged", host: Host{Kernel: "7.3.7"}, want: "2.0.0"},
 	}
 	for _, tt := range tests {
