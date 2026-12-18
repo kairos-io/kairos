@@ -314,7 +314,7 @@ func ResolveURI(cfg *sdkConfig.Config, catalogs extensions.Catalogs, requested e
 		return requested.Name, nil
 	}
 
-	resolved, shadowed, err := catalogs.Resolve(requested.Name, requested.Version, cfg.Platform.GolangArch)
+	resolved, shadowed, err := catalogs.Resolve(requested.Name, requested.Version, cfg.Platform.GolangArch, extensions.Host{})
 	if err != nil {
 		return "", err
 	}

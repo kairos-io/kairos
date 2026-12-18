@@ -387,7 +387,7 @@ func InstallCatalogExtension(cfg *sdkConfig.Config, reader io.Reader, name, vers
 	if err != nil {
 		return extensions.Resolved{}, err
 	}
-	resolved, err := catalog.Resolve(name, version, architecture)
+	resolved, err := catalog.Resolve(name, version, architecture, extensions.Host{})
 	if err != nil {
 		return extensions.Resolved{}, err
 	}
