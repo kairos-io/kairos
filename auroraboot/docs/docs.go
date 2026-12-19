@@ -1387,7 +1387,7 @@ const docTemplate = `{
         },
         "/api/v1/nodes/register": {
             "post": {
-                "description": "Idempotent by machineID: if a node with the same machineID already exists, the existing record is returned so the agent can resume with its persisted API key. Authenticated by the registrationToken inside the request body. A node with a TPM sends attestation.init first and gets a challenge back (202), then sends the same request again with attestation.challengeID and attestation.proof. A node that passed the challenge once must pass it again to register again.",
+                "description": "Idempotent by machineID: if a node with the same machineID already exists, the existing record is returned so the agent can resume with its persisted API key. Authenticated by the registrationToken inside the request body. A node with a TPM sends attestation.init first and gets a challenge back (202), then sends the same request again with attestation.challengeID and attestation.proof. A node that passed the challenge once must pass it again to register again. A node registered without a TPM is bound to the first TPM it proves only when the server requires a TPM. The EK is not checked against a manufacturer certificate, so the challenge binds the node to a TPM key, not to TPM hardware.",
                 "consumes": [
                     "application/json"
                 ],

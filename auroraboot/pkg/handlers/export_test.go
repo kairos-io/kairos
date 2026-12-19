@@ -71,3 +71,6 @@ func SetDockerCleanupTimeout(d time.Duration) func() {
 func (h *NodeHandler) SetRegisterChallengeClockForTest(now func() time.Time) {
 	h.challenges.now = now
 }
+
+// MaxPendingRegisterChallengesForTest is the cap on pending TPM challenges.
+const MaxPendingRegisterChallengesForTest = maxPendingRegisterChallenges

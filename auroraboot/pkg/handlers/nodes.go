@@ -197,7 +197,7 @@ type registerRequest struct {
 // Register handles POST /api/v1/nodes/register.
 //
 //	@Summary		Register a node
-//	@Description	Idempotent by machineID: if a node with the same machineID already exists, the existing record is returned so the agent can resume with its persisted API key. Authenticated by the registrationToken inside the request body. A node with a TPM sends attestation.init first and gets a challenge back (202), then sends the same request again with attestation.challengeID and attestation.proof. A node that passed the challenge once must pass it again to register again.
+//	@Description	Idempotent by machineID: if a node with the same machineID already exists, the existing record is returned so the agent can resume with its persisted API key. Authenticated by the registrationToken inside the request body. A node with a TPM sends attestation.init first and gets a challenge back (202), then sends the same request again with attestation.challengeID and attestation.proof. A node that passed the challenge once must pass it again to register again. A node registered without a TPM is bound to the first TPM it proves only when the server requires a TPM. The EK is not checked against a manufacturer certificate, so the challenge binds the node to a TPM key, not to TPM hardware.
 //	@Tags			Agent bootstrap
 //	@Accept			json
 //	@Produce		json
@@ -297,16 +297,17 @@ func (h *NodeHandler) Register(c echo.Context) error {
 	})
 }
 
-// checkReregisterTPM keeps a node bound to the TPM it first proved: a node
-// with a TPM must prove the same one again before it gets its API key back. A
-// node that registered without a TPM is bound to the first one it proves.
-// done reports that a refusal was written.
+// checkReregisterTPM makes a TPM-bound node prove the same TPM again; done reports a written refusal.
 func (h *NodeHandler) checkReregisterTPM(c echo.Context, existing *store.ManagedNode, proven *store.NodeAttestation) (bool, error) {
 	if proven == nil {
 		if existing.TPMHash == "" {
 			return false, nil
 		}
 		return true, c.JSON(http.StatusUnauthorized, APIError{Error: errTPMAttestationRequired})
+	}
+	// An unbound node is only bound under requireTPM, so a stranger's TPM can't lock it out.
+	if existing.TPMHash == "" && !h.requireTPM {
+		return false, nil
 	}
 	recorded, err := h.nodes.RecordAttestation(c.Request().Context(), existing.ID, *proven)
 	if err != nil {

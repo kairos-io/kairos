@@ -155,13 +155,13 @@ var _ = Describe("NodeHandler Register with a TPM", func() {
 		Expect(ns.nodes[0].TPMHash).To(Equal(hash))
 	})
 
-	It("binds a node that registered without a TPM to the first TPM it proves", func() {
+	It("leaves a node that registered without a TPM unbound", func() {
 		ns.nodes = []*store.ManagedNode{{ID: "existing-id", MachineID: "machine-1", APIKey: "existing-key"}}
 
 		rec := registerWithTPM(e, handler, "machine-1", tpm)
 		Expect(rec.Code).To(Equal(http.StatusOK), rec.Body.String())
 		Expect(apiKeyOf(rec)).To(Equal("existing-key"))
-		Expect(ns.nodes[0].TPMHash).NotTo(BeEmpty())
+		Expect(ns.nodes[0].TPMHash).To(BeEmpty())
 	})
 
 	It("refuses a wrong proof", func() {
@@ -177,6 +177,63 @@ var _ = Describe("NodeHandler Register with a TPM", func() {
 		})
 		Expect(rec.Code).To(Equal(http.StatusUnauthorized))
 		Expect(ns.nodes).To(BeEmpty())
+	})
+
+	It("refuses a proof sent with another challenge's id", func() {
+		first := startChallenge(e, handler, "machine-1", tpm)
+		second := startChallenge(e, handler, "machine-1", tpm)
+		proof, err := tpm.HandleChallenge(&first.Challenge, testQuotePCRs)
+		Expect(err).NotTo(HaveOccurred())
+
+		rec := postRegister(e, handler, testRegisterBody{
+			RegistrationToken: testRegToken,
+			MachineID:         "machine-1",
+			Attestation:       &testRegisterAttestation{ChallengeID: second.ChallengeID, Proof: proof},
+		})
+		Expect(rec.Code).To(Equal(http.StatusUnauthorized))
+		Expect(ns.nodes).To(BeEmpty())
+	})
+
+	It("refuses a quote that leaves out a required PCR", func() {
+		ch := startChallenge(e, handler, "machine-1", tpm)
+		proof, err := tpm.HandleChallenge(&ch.Challenge, []int{0, 7})
+		Expect(err).NotTo(HaveOccurred())
+
+		rec := postRegister(e, handler, testRegisterBody{
+			RegistrationToken: testRegToken,
+			MachineID:         "machine-1",
+			Attestation:       &testRegisterAttestation{ChallengeID: ch.ChallengeID, Proof: proof},
+		})
+		Expect(rec.Code).To(Equal(http.StatusUnauthorized))
+		Expect(ns.nodes).To(BeEmpty())
+	})
+
+	It("refuses an init with a broken EK", func() {
+		init, err := tpm.CreateInit()
+		Expect(err).NotTo(HaveOccurred())
+		init.EKPublic = []byte("not a key")
+
+		rec := postRegister(e, handler, testRegisterBody{
+			RegistrationToken: testRegToken,
+			MachineID:         "machine-1",
+			Attestation:       &testRegisterAttestation{Init: init},
+		})
+		Expect(rec.Code).To(Equal(http.StatusBadRequest))
+	})
+
+	It("refuses a new challenge once too many are pending", func() {
+		init, err := tpm.CreateInit()
+		Expect(err).NotTo(HaveOccurred())
+		body := testRegisterBody{
+			RegistrationToken: testRegToken,
+			MachineID:         "machine-1",
+			Attestation:       &testRegisterAttestation{Init: init},
+		}
+		for range handlers.MaxPendingRegisterChallengesForTest {
+			Expect(postRegister(e, handler, body).Code).To(Equal(http.StatusAccepted))
+		}
+
+		Expect(postRegister(e, handler, body).Code).To(Equal(http.StatusTooManyRequests))
 	})
 
 	It("uses a challenge only once", func() {
@@ -228,6 +285,15 @@ var _ = Describe("NodeHandler Register with a TPM", func() {
 			rec := postRegister(e, handler, testRegisterBody{RegistrationToken: testRegToken, MachineID: "machine-1"})
 			Expect(rec.Code).To(Equal(http.StatusUnauthorized))
 			Expect(rec.Body.String()).NotTo(ContainSubstring("existing-key"))
+		})
+
+		It("binds a node that registered without a TPM to the first TPM it proves", func() {
+			ns.nodes = []*store.ManagedNode{{ID: "existing-id", MachineID: "machine-1", APIKey: "existing-key"}}
+
+			rec := registerWithTPM(e, handler, "machine-1", tpm)
+			Expect(rec.Code).To(Equal(http.StatusOK), rec.Body.String())
+			Expect(apiKeyOf(rec)).To(Equal("existing-key"))
+			Expect(ns.nodes[0].TPMHash).NotTo(BeEmpty())
 		})
 
 		It("registers a node that passes the challenge", func() {

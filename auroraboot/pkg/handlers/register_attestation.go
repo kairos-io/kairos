@@ -4,6 +4,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/http"
 	"sync"
 	"time"
@@ -24,6 +25,9 @@ const (
 	errTPMAttestationFailed   = "TPM attestation failed"
 	errTPMAttestationRequired = "TPM attestation required"
 )
+
+// registerRequiredPCRs are the PCRs a register quote must cover: firmware, Secure Boot and the UKI.
+var registerRequiredPCRs = []int{0, 7, 11}
 
 // registerAttestation is the optional TPM part of a register request. The
 // first request carries Init and gets a challenge back; the second carries
@@ -144,6 +148,9 @@ func verifyRegisterProof(ch pendingRegisterChallenge, proof *attestation.Proof) 
 	if err != nil {
 		return nil, err
 	}
+	if err := checkQuotedPCRs(result.PCRs); err != nil {
+		return nil, err
+	}
 	ek, _, err := server.ParseInit(ch.init)
 	if err != nil {
 		return nil, err
@@ -166,4 +173,14 @@ func verifyRegisterProof(ch pendingRegisterChallenge, proof *attestation.Proof) 
 		PCRValues:   pcrs,
 		AttestedAt:  time.Now(),
 	}, nil
+}
+
+// checkQuotedPCRs refuses a quote that leaves out one of registerRequiredPCRs.
+func checkQuotedPCRs(pcrs map[int][]byte) error {
+	for _, i := range registerRequiredPCRs {
+		if _, ok := pcrs[i]; !ok {
+			return fmt.Errorf("quote does not cover PCR %d", i)
+		}
+	}
+	return nil
 }
