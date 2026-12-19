@@ -229,8 +229,10 @@ func checkUpgrade(source string) error {
 	if err := validateSource(source); err != nil {
 		return err
 	}
-	if bootFromLiveMedia() {
-		return fmt.Errorf("cannot upgrade from live media/unknown boot state")
+	if r, err := state.NewRuntime(); err == nil {
+		if err := upgradeRefusal(r.BootState); err != nil {
+			return err
+		}
 	}
 
 	return checkRoot()
@@ -2204,18 +2206,18 @@ func validateSource(source string) error {
 	return nil
 }
 
-// Check
-func bootFromLiveMedia() bool {
-	// Check if the system is booted from a LIVE media by checking if the file /run/cos/livecd is present
-	r, err := state.NewRuntime()
-	if err != nil {
-		return false
+// upgradeRefusal returns the reason a system in this boot state cannot be
+// upgraded, or nil when it can. None of these has an installed system to
+// upgrade: live media and an unknown boot state never did, and a microvm
+// guest runs a read-only image that is replaced from outside, not from within.
+func upgradeRefusal(boot state.Boot) error {
+	switch boot {
+	case state.LiveCD, state.Unknown:
+		return fmt.Errorf("cannot upgrade from live media/unknown boot state")
+	case state.MicroVM:
+		return fmt.Errorf("cannot upgrade a microvm guest: its image is read-only and shared, replace the image the guest is started from")
 	}
-	if r.BootState == state.LiveCD || r.BootState == state.Unknown {
-		return true
-	}
-
-	return false
+	return nil
 }
 
 // releaseCollector gathers the releases every provider answers with.
