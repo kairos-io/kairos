@@ -273,15 +273,26 @@ func getNonUKIBootState(cmdline string) Boot {
 }
 
 // DetectMicroVM reports whether the kernel command line selects the microvm
-// boot mode. The word has to stand on its own: a longer word that merely
-// starts with it does not count.
+// boot mode. The key has to stand on its own: a longer word that merely
+// starts with it does not count. It may carry a value, as the other immucore
+// switches do: =0, =false and =no turn the mode off, anything else is on. The
+// last word wins, as it does for the kernel.
 func DetectMicroVM(cmdline string) bool {
+	on := false
 	for _, word := range strings.Fields(cmdline) {
-		if word == MicroVMCmdline {
-			return true
+		key, value, hasValue := strings.Cut(word, "=")
+		if key != MicroVMCmdline {
+			continue
+		}
+		on = true
+		if hasValue {
+			switch strings.ToLower(value) {
+			case "0", "false", "no":
+				on = false
+			}
 		}
 	}
-	return false
+	return on
 }
 
 // Detects if we are on uki mode.

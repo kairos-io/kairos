@@ -20,6 +20,10 @@ var _ = DescribeTable("getNonUKIBootState",
 	Entry("microvm", "root=/dev/vda ro rd.immucore.microvm ip=10.0.0.2::10.0.0.1:255.255.255.0::eth0:off", MicroVM),
 	Entry("microvm wins over a live word", "root=/dev/vda ro netboot rd.immucore.microvm", MicroVM),
 	Entry("a longer word that starts like the microvm word", "root=LABEL=COS_ACTIVE rd.immucore.microvmx", Active),
+	Entry("microvm with a value", "root=/dev/vda ro rd.immucore.microvm=1", MicroVM),
+	Entry("microvm turned off by its value", "root=LABEL=COS_ACTIVE rd.immucore.microvm=0", Active),
+	Entry("microvm=false and =no are off too", "root=LABEL=COS_PASSIVE rd.immucore.microvm=false rd.immucore.microvm=no", Passive),
+	Entry("the last microvm word wins", "root=/dev/vda rd.immucore.microvm=0 rd.immucore.microvm", MicroVM),
 	// A cmdline with no known marker must NOT be reported as a false "active".
 	Entry("no marker => Unknown", "root=/dev/vda1 ro quiet", Unknown),
 )

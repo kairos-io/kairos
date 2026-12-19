@@ -12,8 +12,10 @@ import (
 
 	cnst "github.com/kairos-io/kairos/v4/immucore/internal/constants"
 	internalUtils "github.com/kairos-io/kairos/v4/immucore/internal/utils"
+	sdkMicroVM "github.com/kairos-io/kairos/v4/sdk/microvm"
 	sdkState "github.com/kairos-io/kairos/v4/sdk/state"
 	"github.com/spectrocloud-labs/herd"
+	"golang.org/x/sys/unix"
 )
 
 // The microvm boot mode.
@@ -129,6 +131,45 @@ func microVMImageMountData(fstype string) string {
 	return strings.Join(data, ",")
 }
 
+// finitModule loads the kernel module in the open file. It is a variable so
+// that a spec can stand in for the kernel.
+var finitModule = func(f *os.File) error {
+	return unix.FinitModule(int(f.Fd()), "", 0)
+}
+
+// loadMicroVMModules loads every kernel module in dir, in the order of the
+// file names, and returns the names of the files it loaded. The initramfs
+// builder (sdk/microvm) writes them uncompressed and numbers them so that a
+// module comes after what it depends on. A missing directory is the initramfs
+// of a kernel with the drivers built in, and a module that is already there
+// is not an error.
+func loadMicroVMModules(dir string) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("listing the kernel modules of the initramfs: %w", err)
+	}
+	var loaded []string
+	for _, e := range entries { // os.ReadDir sorts by file name
+		if !e.Type().IsRegular() {
+			continue
+		}
+		f, err := os.Open(filepath.Join(dir, e.Name()))
+		if err != nil {
+			return loaded, fmt.Errorf("opening kernel module %s: %w", e.Name(), err)
+		}
+		err = finitModule(f)
+		_ = f.Close()
+		if err != nil && !errors.Is(err, unix.EEXIST) {
+			return loaded, fmt.Errorf("loading kernel module %s: %w", e.Name(), err)
+		}
+		loaded = append(loaded, e.Name())
+	}
+	return loaded, nil
+}
+
 // mountAt creates target and mounts on it.
 func mountAt(source, target, fstype string, flags uintptr, data string) error {
 	if err := os.MkdirAll(target, 0o755); err != nil {
@@ -180,6 +221,17 @@ func EnterMicroVMRoot() error {
 		if err := mountAt("sysfs", "/sys", "sysfs", syscall.MS_NOSUID|syscall.MS_NODEV|syscall.MS_NOEXEC|syscall.MS_RELATIME, ""); err != nil {
 			return err
 		}
+	}
+
+	// The drivers of the root drive, of the image and of the overlay, when
+	// the kernel has them as modules. They come first: without the block
+	// driver the device below never appears.
+	loaded, err := loadMicroVMModules(sdkMicroVM.ModulesDir)
+	if err != nil {
+		return err
+	}
+	if len(loaded) > 0 {
+		log.Info().Strs("modules", loaded).Dur("took", time.Since(start)).Msg("microvm: kernel modules loaded")
 	}
 
 	if err := waitForDevice(dev, microVMDeviceWait); err != nil {
@@ -288,12 +340,16 @@ func (s *State) MicroVMInitDagStep(g *herd.Graph) error {
 					break
 				}
 			}
-			var err error
+			// Exec only returns when it failed. Both reasons are kept: the
+			// second path usually does not exist, and its "no such file"
+			// would hide why the first one could not be started.
+			var errs []error
 			for _, init := range []string{"/sbin/init", "/bin/init"} {
-				err = syscall.Exec(init, []string{init}, env)
+				errs = append(errs, fmt.Errorf("%s: %w", init, syscall.Exec(init, []string{init}, env)))
 			}
+			err := errors.Join(errs...)
 			internalUtils.SetLogger()
-			internalUtils.DropToEmergencyShellWithError(fmt.Sprintf("failed to exec init (/sbin/init and /bin/init): %v", err))
+			internalUtils.DropToEmergencyShellWithError(fmt.Sprintf("failed to exec the init of the image: %s", strings.ReplaceAll(err.Error(), "\n", "; ")))
 			return err
 		}))
 }

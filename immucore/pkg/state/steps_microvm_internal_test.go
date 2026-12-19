@@ -7,6 +7,7 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"golang.org/x/sys/unix"
 )
 
 var _ = Describe("the microvm boot mode", func() {
@@ -86,6 +87,71 @@ var _ = Describe("the microvm boot mode", func() {
 		// 0x794c7630 is overlayfs: the root of a guest that already booted.
 		It("refuses when / is not an initramfs", func() {
 			Expect(checkMicroVMInit(1, 0x794c7630)).To(MatchError(ContainSubstring("not an initramfs")))
+		})
+	})
+
+	Describe("loadMicroVMModules", func() {
+		// standIn records what would have been handed to the kernel.
+		standIn := func(answer func(name string) error) *[]string {
+			var got []string
+			previous := finitModule
+			finitModule = func(f *os.File) error {
+				got = append(got, filepath.Base(f.Name()))
+				return answer(filepath.Base(f.Name()))
+			}
+			DeferCleanup(func() { finitModule = previous })
+			return &got
+		}
+		modulesDir := func(names ...string) string {
+			dir := GinkgoT().TempDir()
+			for _, n := range names {
+				Expect(os.WriteFile(filepath.Join(dir, n), []byte("module"), 0o644)).To(Succeed())
+			}
+			return dir
+		}
+
+		It("loads every module in the order of the file names", func() {
+			got := standIn(func(string) error { return nil })
+			dir := modulesDir("02-overlay.ko", "00-virtio_mmio.ko", "01-squashfs.ko")
+			Expect(os.Mkdir(filepath.Join(dir, "03-a-directory"), 0o755)).To(Succeed())
+			loaded, err := loadMicroVMModules(dir)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(*got).To(Equal([]string{"00-virtio_mmio.ko", "01-squashfs.ko", "02-overlay.ko"}))
+			Expect(loaded).To(Equal(*got))
+		})
+
+		// The initramfs of a kernel with the drivers built in has none.
+		It("does nothing when the initramfs has no module directory", func() {
+			got := standIn(func(string) error { return nil })
+			loaded, err := loadMicroVMModules(filepath.Join(GinkgoT().TempDir(), "absent"))
+			Expect(err).ToNot(HaveOccurred())
+			Expect(loaded).To(BeEmpty())
+			Expect(*got).To(BeEmpty())
+		})
+
+		It("carries on past a module the kernel already has", func() {
+			got := standIn(func(name string) error {
+				if name == "00-squashfs.ko" {
+					return unix.EEXIST
+				}
+				return nil
+			})
+			_, err := loadMicroVMModules(modulesDir("00-squashfs.ko", "01-overlay.ko"))
+			Expect(err).ToNot(HaveOccurred())
+			Expect(*got).To(HaveLen(2))
+		})
+
+		// A module built for another kernel: nothing after it can work.
+		It("stops at a module the kernel refuses, and names it", func() {
+			got := standIn(func(name string) error {
+				if name == "00-squashfs.ko" {
+					return unix.ENOEXEC
+				}
+				return nil
+			})
+			_, err := loadMicroVMModules(modulesDir("00-squashfs.ko", "01-overlay.ko"))
+			Expect(err).To(MatchError(ContainSubstring("00-squashfs.ko")))
+			Expect(*got).To(HaveLen(1))
 		})
 	})
 
