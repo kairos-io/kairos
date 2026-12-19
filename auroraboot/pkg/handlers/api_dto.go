@@ -89,6 +89,27 @@ type APIRegisterRequest struct {
 	// registration token chooses them for a new node. Ignored when the node
 	// registers again.
 	Labels map[string]string `json:"labels,omitempty"`
+	// Attestation is the optional TPM challenge exchange.
+	Attestation *APIRegisterAttestation `json:"attestation,omitempty"`
+}
+
+// APIRegisterAttestation is the TPM part of a register request: init in the
+// first request, challengeID and proof in the second.
+type APIRegisterAttestation struct {
+	// Init carries the EK public key and the attestation key parameters.
+	Init map[string]any `json:"init,omitempty" swaggertype:"object"`
+	// ChallengeID names the challenge the proof answers.
+	ChallengeID string `json:"challengeID,omitempty"`
+	// Proof carries the activated secret and the PCR quote.
+	Proof map[string]any `json:"proof,omitempty" swaggertype:"object"`
+}
+
+// APIRegisterChallengeResponse is returned with 202 when a register request
+// started a TPM challenge.
+type APIRegisterChallengeResponse struct {
+	ChallengeID string `json:"challengeID"`
+	// Challenge is the encrypted credential the node's TPM must activate.
+	Challenge map[string]any `json:"challenge" swaggertype:"object"`
 }
 
 // APIRegisterResponse is the JSON body returned by POST /api/v1/nodes/register.

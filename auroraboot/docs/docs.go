@@ -1188,6 +1188,12 @@ const docTemplate = `{
                             "$ref": "#/definitions/handlers.APIError"
                         }
                     },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.APIError"
+                        }
+                    },
                     "409": {
                         "description": "Conflict",
                         "schema": {
@@ -1381,7 +1387,7 @@ const docTemplate = `{
         },
         "/api/v1/nodes/register": {
             "post": {
-                "description": "Idempotent by machineID: if a node with the same machineID already exists, the existing record is returned so the agent can resume with its persisted API key. Authenticated by the registrationToken inside the request body.",
+                "description": "Idempotent by machineID: if a node with the same machineID already exists, the existing record is returned so the agent can resume with its persisted API key. Authenticated by the registrationToken inside the request body. A node with a TPM sends attestation.init first and gets a challenge back (202), then sends the same request again with attestation.challengeID and attestation.proof. A node that passed the challenge once must pass it again to register again. A node registered without a TPM is bound to the first TPM it proves only when the server requires a TPM. The EK is not checked against a manufacturer certificate, so the challenge binds the node to a TPM key, not to TPM hardware.",
                 "consumes": [
                     "application/json"
                 ],
@@ -1416,6 +1422,12 @@ const docTemplate = `{
                             "$ref": "#/definitions/handlers.APIRegisterResponse"
                         }
                     },
+                    "202": {
+                        "description": "TPM challenge to answer",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.APIRegisterChallengeResponse"
+                        }
+                    },
                     "400": {
                         "description": "Bad Request",
                         "schema": {
@@ -1428,8 +1440,20 @@ const docTemplate = `{
                             "$ref": "#/definitions/handlers.APIError"
                         }
                     },
+                    "409": {
+                        "description": "Node is bound to a different TPM",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.APIError"
+                        }
+                    },
                     "413": {
                         "description": "Request Entity Too Large",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.APIError"
+                        }
+                    },
+                    "429": {
+                        "description": "Too Many Requests",
                         "schema": {
                             "$ref": "#/definitions/handlers.APIError"
                         }
@@ -1547,6 +1571,12 @@ const docTemplate = `{
                         "description": "Created",
                         "schema": {
                             "$ref": "#/definitions/store.NodeCommand"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.APIError"
                         }
                     },
                     "409": {
@@ -1679,6 +1709,12 @@ const docTemplate = `{
                     "200": {
                         "description": "OK"
                     },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.APIError"
+                        }
+                    },
                     "413": {
                         "description": "Request Entity Too Large",
                         "schema": {
@@ -1772,6 +1808,12 @@ const docTemplate = `{
                 "responses": {
                     "200": {
                         "description": "OK"
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.APIError"
+                        }
                     },
                     "413": {
                         "description": "Request Entity Too Large",
@@ -2793,6 +2835,35 @@ const docTemplate = `{
                 }
             }
         },
+        "handlers.APIRegisterAttestation": {
+            "type": "object",
+            "properties": {
+                "challengeID": {
+                    "description": "ChallengeID names the challenge the proof answers.",
+                    "type": "string"
+                },
+                "init": {
+                    "description": "Init carries the EK public key and the attestation key parameters.",
+                    "type": "object"
+                },
+                "proof": {
+                    "description": "Proof carries the activated secret and the PCR quote.",
+                    "type": "object"
+                }
+            }
+        },
+        "handlers.APIRegisterChallengeResponse": {
+            "type": "object",
+            "properties": {
+                "challenge": {
+                    "description": "Challenge is the encrypted credential the node's TPM must activate.",
+                    "type": "object"
+                },
+                "challengeID": {
+                    "type": "string"
+                }
+            }
+        },
         "handlers.APIRegisterRequest": {
             "type": "object",
             "properties": {
@@ -2806,6 +2877,14 @@ const docTemplate = `{
                 "agentVersion": {
                     "type": "string",
                     "example": "v2.27.0"
+                },
+                "attestation": {
+                    "description": "Attestation is the optional TPM challenge exchange.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/handlers.APIRegisterAttestation"
+                        }
+                    ]
                 },
                 "bootState": {
                     "description": "BootState is the node's reported boot state (optional): one of\nactive | passive | recovery | autoreset (unknown values pass through).",
@@ -3533,6 +3612,10 @@ const docTemplate = `{
                 "agentVersion": {
                     "type": "string"
                 },
+                "attestedAt": {
+                    "description": "AttestedAt is when the node last passed the TPM challenge.",
+                    "type": "string"
+                },
                 "bootState": {
                     "description": "BootState is the node's reported boot state for day-2 lifecycle (e.g. a node\nthat booted the passive image signals a broken active image). Known values:\nactive | passive | recovery | autoreset — but unknown values are accepted\nand stored as-is so future boot states pass through without a server change.",
                     "type": "string"
@@ -3546,6 +3629,10 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "createdAt": {
+                    "type": "string"
+                },
+                "ekPublicKey": {
+                    "description": "EKPublicKey is the PEM of the node's EK public key.",
                     "type": "string"
                 },
                 "group": {
@@ -3587,6 +3674,13 @@ const docTemplate = `{
                         "type": "string"
                     }
                 },
+                "pcrValues": {
+                    "description": "PCRValues are the hex PCR values the node quoted when it last attested.",
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "string"
+                    }
+                },
                 "phase": {
                     "type": "string"
                 },
@@ -3604,6 +3698,10 @@ const docTemplate = `{
                 },
                 "resetState": {
                     "description": "ResetState tracks the day-2 automatic-reset lifecycle across the reboot a\nreset command triggers (kairos-io/kairos#4255). A reset can't complete\nsynchronously — the agent selects the statereset boot entry and reboots — so\nthe command acks immediately and the real outcome is resolved here when the\nnode re-registers and reports its post-reboot boot state. One of:\n\"\" (none) | pending | in-progress | done | failed.",
+                    "type": "string"
+                },
+                "tpmHash": {
+                    "description": "TPMHash is the SHA-256 of the EK public key the node proved it holds at\nregistration; empty when the node never attested. Once set, a re-register\nmust prove the same TPM to get the API key back.",
                     "type": "string"
                 },
                 "updatedAt": {

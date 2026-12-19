@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/kairos-io/kairos/v4/internal/version"
+	"github.com/kairos-io/kairos/v4/kcrypt/pkg/attestation"
 	"github.com/kairos-io/kairos/v4/sdk/retry"
 	sdkLogger "github.com/kairos-io/kairos/v4/sdk/types/logger"
 	"gopkg.in/yaml.v3"
@@ -50,6 +52,25 @@ func WithLogger(l sdkLogger.KairosLogger) ClientOption {
 	return func(c *Client) { c.logger = l }
 }
 
+// TPMAttestor answers the TPM challenge of a registration.
+type TPMAttestor interface {
+	CreateInit() (*attestation.Init, error)
+	HandleChallenge(challenge *attestation.Challenge, pcrs []int) (*attestation.Proof, error)
+	Close() error
+}
+
+// WithTPMOpener overrides how the client opens the node's TPM. An opener that
+// fails means the node has no usable TPM and registers without one.
+func WithTPMOpener(open func() (TPMAttestor, error)) ClientOption {
+	return func(c *Client) {
+		c.openTPM = open
+	}
+}
+
+func openNodeTPM() (TPMAttestor, error) {
+	return attestation.NewRemoteAttestationClient()
+}
+
 // Client manages the connection to a phone-home management server.
 type Client struct {
 	cfg         *Config
@@ -59,6 +80,7 @@ type Client struct {
 	machineIDFn func() string
 	cmdHandler  CommandHandler
 	logger      sdkLogger.KairosLogger
+	openTPM     func() (TPMAttestor, error)
 
 	mu   sync.Mutex
 	conn *websocket.Conn
@@ -122,7 +144,8 @@ func NewClient(cfg *Config, opts ...ClientOption) *Client {
 		},
 		// Default logger; callers should pass WithLogger(cfg.Logger) from
 		// the scanned sdkConfig.Config so the two output streams match.
-		logger: sdkLogger.NewKairosLogger("phonehome", "info", false),
+		logger:  sdkLogger.NewKairosLogger("phonehome", "info", false),
+		openTPM: openNodeTPM,
 	}
 	for _, opt := range opts {
 		opt(c)
@@ -150,44 +173,111 @@ func (c *Client) Register(ctx context.Context) error {
 		BootState:         detectBootState(c.logger.Logger),
 	}
 
-	body, err := json.Marshal(reqBody)
+	creds, err := c.registerWithTPM(ctx, &reqBody)
 	if err != nil {
-		return fmt.Errorf("marshal register request: %w", err)
+		return err
 	}
 
-	reqURL := strings.TrimRight(c.cfg.URL, "/") + "/api/v1/nodes/register"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("create register request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("register request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusUnauthorized {
-		return fmt.Errorf("registration failed: invalid registration token")
-	}
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		respBody, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("registration failed: %d %s", resp.StatusCode, string(respBody))
-	}
-
-	var creds Credentials
-	if err := json.NewDecoder(resp.Body).Decode(&creds); err != nil {
-		return fmt.Errorf("decode register response: %w", err)
-	}
-
-	c.credentials = &creds
-	if err := c.saveCredentials(&creds); err != nil {
+	c.credentials = creds
+	if err := c.saveCredentials(creds); err != nil {
 		c.logger.Warnf("could not save credentials: %v", err)
 	}
 
 	c.logger.Infof("registered as node %s", creds.NodeID)
 	return nil
+}
+
+// registerQuotePCRs are the PCRs the node quotes when it registers, the same
+// ones kcrypt quotes for a disk passphrase.
+var registerQuotePCRs = []int{0, 7, 11}
+
+// registerWithTPM registers the node, answering a TPM challenge when the node
+// has a TPM. A node without a usable TPM registers without one, and the server
+// decides whether that is allowed.
+func (c *Client) registerWithTPM(ctx context.Context, reqBody *RegisterRequest) (*Credentials, error) {
+	tpm, err := c.openTPM()
+	if err != nil {
+		c.logger.Debugf("registering without a TPM: %v", err)
+		return c.postRegister(ctx, reqBody)
+	}
+	defer tpm.Close()
+
+	init, err := tpm.CreateInit()
+	if err != nil {
+		c.logger.Warnf("registering without a TPM, reading it failed: %v", err)
+		return c.postRegister(ctx, reqBody)
+	}
+	reqBody.Attestation = &RegisterAttestation{Init: init}
+	creds, err := c.postRegister(ctx, reqBody)
+	var challenge *challengeError
+	if !errors.As(err, &challenge) {
+		// A server that does not know the TPM challenge registers the node at once.
+		return creds, err
+	}
+
+	proof, err := tpm.HandleChallenge(&challenge.resp.Challenge, registerQuotePCRs)
+	if err != nil {
+		return nil, fmt.Errorf("answering the TPM challenge: %w", err)
+	}
+	reqBody.Attestation = &RegisterAttestation{ChallengeID: challenge.resp.ChallengeID, Proof: proof}
+	creds, err = c.postRegister(ctx, reqBody)
+	if errors.As(err, &challenge) {
+		return nil, fmt.Errorf("registration failed: server sent a second TPM challenge")
+	}
+	return creds, err
+}
+
+// challengeError is returned by postRegister when the server answered with a
+// TPM challenge rather than credentials.
+type challengeError struct {
+	resp RegisterChallengeResponse
+}
+
+func (e *challengeError) Error() string {
+	return "server sent a TPM challenge"
+}
+
+func (c *Client) postRegister(ctx context.Context, reqBody *RegisterRequest) (*Credentials, error) {
+	body, err := json.Marshal(reqBody)
+	if err != nil {
+		return nil, fmt.Errorf("marshal register request: %w", err)
+	}
+
+	reqURL := strings.TrimRight(c.cfg.URL, "/") + "/api/v1/nodes/register"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("create register request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("register request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	switch resp.StatusCode {
+	case http.StatusOK, http.StatusCreated:
+	case http.StatusAccepted:
+		var ch RegisterChallengeResponse
+		if err := json.NewDecoder(resp.Body).Decode(&ch); err != nil {
+			return nil, fmt.Errorf("decode TPM challenge: %w", err)
+		}
+		return nil, &challengeError{resp: ch}
+	case http.StatusUnauthorized:
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, handshakeBodyLimit))
+		return nil, fmt.Errorf("registration failed: invalid registration token or TPM attestation refused: %s",
+			strings.TrimSpace(string(respBody)))
+	default:
+		respBody, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("registration failed: %d %s", resp.StatusCode, string(respBody))
+	}
+
+	var creds Credentials
+	if err := json.NewDecoder(resp.Body).Decode(&creds); err != nil {
+		return nil, fmt.Errorf("decode register response: %w", err)
+	}
+	return &creds, nil
 }
 
 // handshakeBodyLimit bounds how much of a refused upgrade's body reaches the

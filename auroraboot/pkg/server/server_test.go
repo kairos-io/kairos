@@ -102,6 +102,9 @@ func (f *fakeNodeStore) AdvanceReset(_ context.Context, _ string, _ []string, _ 
 func (f *fakeNodeStore) StampResetProgress(_ context.Context, _ string) (bool, error) {
 	return false, nil
 }
+func (f *fakeNodeStore) RecordAttestation(_ context.Context, _ string, _ store.NodeAttestation) (bool, error) {
+	return false, nil
+}
 func (f *fakeNodeStore) FailResetBefore(_ context.Context, _ string, _ time.Time) (bool, error) {
 	return false, nil
 }

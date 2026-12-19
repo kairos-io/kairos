@@ -374,6 +374,20 @@ func (s *Store) updateNodeColumns(ctx context.Context, id string, n *store.Manag
 	return nil
 }
 
+// RecordAttestation implements store.NodeStore.
+func (s *Store) RecordAttestation(ctx context.Context, nodeID string, att store.NodeAttestation) (bool, error) {
+	n := &store.ManagedNode{}
+	att.ApplyTo(n)
+	res := s.db.WithContext(ctx).Model(&store.ManagedNode{}).
+		Where("id = ? AND (tpm_hash = '' OR tpm_hash IS NULL OR tpm_hash = ?)", nodeID, att.TPMHash).
+		Select("tpm_hash", "ek_public_key", "pcr_values", "attested_at").
+		Updates(n)
+	if res.Error != nil {
+		return false, res.Error
+	}
+	return res.RowsAffected == 1, nil
+}
+
 func (s *Store) UpdatePhase(ctx context.Context, id string, phase string) error {
 	return s.db.WithContext(ctx).Model(&store.ManagedNode{}).Where("id = ?", id).Update("phase", phase).Error
 }

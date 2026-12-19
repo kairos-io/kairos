@@ -80,6 +80,7 @@ RUN retry go build -o /usr/local/bin/swag github.com/swaggo/swag/cmd/swag
 COPY --from=kairos sdk /sdk
 COPY --from=kairos agent /agent
 COPY --from=kairos internal/version /internal/version
+COPY --from=kairos kcrypt/pkg/attestation /kcrypt/pkg/attestation
 COPY . .
 RUN swag init -g internal/cmd/web.go --output docs --parseDependency --parseInternal --parseDepth 2
 
@@ -103,6 +104,7 @@ RUN retry go mod download
 COPY --from=kairos sdk /sdk
 COPY --from=kairos agent /agent
 COPY --from=kairos internal/version /internal/version
+COPY --from=kairos kcrypt/pkg/attestation /kcrypt/pkg/attestation
 COPY . .
 COPY --from=js /work/internal/ui/dist ./internal/ui/dist
 COPY --from=swagger /app/docs ./docs
