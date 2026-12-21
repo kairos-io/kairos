@@ -72,10 +72,11 @@ const (
 	DracutImmucoreServicePath     = "/usr/lib/dracut/modules.d/28immucore/immucore.service"
 )
 
-// ImmucoreConfigDracut /etc/dracut.conf.d/10-immucore.conf is the dracut config file that is used to build the initramfs
+// ImmucoreConfigDracut /etc/dracut.conf.d/99-immucore.conf is the dracut config file that is used to build the initramfs.
+// Its one parameter is the compressor of the initramfs, see stages.InitrdCompression.
 const ImmucoreConfigDracut = `hostonly_cmdline="no"
 hostonly="no"
-compress="xz"
+compress="%s"
 i18n_install_all="yes"
 show_modules="yes"
 install_items+=" /etc/hosts "
