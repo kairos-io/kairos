@@ -133,6 +133,58 @@ var _ = Describe("ArtifactHandler", func() {
 			Expect(fb.builds).To(BeEmpty())
 		})
 
+		Describe("extensions that do not fit the base image", func() {
+			var catalog *httptest.Server
+
+			BeforeEach(func() {
+				catalog = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					_, _ = w.Write([]byte(kernelCatalog))
+				}))
+				DeferCleanup(catalog.Close)
+			})
+
+			post := func(extension, host string) *httptest.ResponseRecorder {
+				body := `{"baseImage":"ghcr.io/kairos-io/hadron:v0.7.0","arch":"amd64","outputs":{"iso":true},` +
+					`"extensions":["` + extension + `"],"extensionsCatalogs":["` + catalog.URL + `"]` + host + `}`
+				req := httptest.NewRequest(http.MethodPost, "/api/v1/artifacts", strings.NewReader(body))
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				Expect(handler.Create(e.NewContext(req, rec))).To(Succeed())
+				return rec
+			}
+
+			It("returns 400, naming the layer and the kernel, for a pinned version built for another kernel", func() {
+				rec := post("drbd@9.3.5-k7.3.7", `,"kernel":"7.3.5-hadron","hadronVersion":"v0.7.0"`)
+				Expect(rec.Code).To(Equal(http.StatusBadRequest))
+				var resp map[string]string
+				Expect(json.Unmarshal(rec.Body.Bytes(), &resp)).To(Succeed())
+				Expect(resp["error"]).To(And(ContainSubstring("drbd"), ContainSubstring("9.3.5-k7.3.7"), ContainSubstring("7.3.5")))
+				Expect(fb.builds).To(BeEmpty())
+			})
+
+			It("queues a bare name, which the build resolves for the base", func() {
+				rec := post("drbd", `,"kernel":"7.3.5-hadron","hadronVersion":"v0.7.0"`)
+				Expect(rec.Code).To(Equal(http.StatusCreated))
+				Expect(fb.lastOpts.Extensions).To(Equal([]string{"drbd"}))
+			})
+
+			It("queues a pinned version that fits", func() {
+				rec := post("drbd@9.3.5-k7.3.5", `,"kernel":"7.3.5-hadron"`)
+				Expect(rec.Code).To(Equal(http.StatusCreated))
+			})
+
+			It("checks nothing when the request does not say what the base is", func() {
+				rec := post("drbd@9.3.5-k7.3.7", ``)
+				Expect(rec.Code).To(Equal(http.StatusCreated))
+			})
+
+			It("leaves a catalog it cannot read to the build", func() {
+				catalog.Close()
+				rec := post("drbd@9.3.5-k7.3.7", `,"kernel":"7.3.5-hadron"`)
+				Expect(rec.Code).To(Equal(http.StatusCreated))
+			})
+		})
+
 		It("returns 400 for an extension that names a file on this server", func() {
 			// file:// is the CLI's way of baking an image the operator already
 			// has. Accepting it here would read any file this process can

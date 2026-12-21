@@ -39,7 +39,7 @@ func TestPublishedCatalogResolvesToADigestPinnedArtifact(t *testing.T) {
 
 	// A bare name has to reach an artifact through the layer's own `latest`,
 	// which is what `kairos-agent sysext install fwupd` does.
-	got, err := catalog.Resolve("fwupd", "", "amd64")
+	got, err := catalog.Resolve("fwupd", "", "amd64", Host{})
 	if err != nil {
 		t.Fatalf("Resolve(fwupd, latest, amd64): %v", err)
 	}
@@ -54,7 +54,7 @@ func TestPublishedCatalogResolvesToADigestPinnedArtifact(t *testing.T) {
 		t.Fatalf("Resolve() = %#v, want %#v", got, want)
 	}
 
-	if _, err := catalog.Resolve("fwupd", "", "arm64"); err != nil {
+	if _, err := catalog.Resolve("fwupd", "", "arm64", Host{}); err != nil {
 		t.Errorf("Resolve(fwupd, latest, arm64): %v", err)
 	}
 }
@@ -66,7 +66,7 @@ func TestPublishedCatalogRejectsLayersWithNoArtifacts(t *testing.T) {
 	// so the index carries entries with an empty `sysext` object. Asking for
 	// one has to fail, and say that the layer publishes no image rather than
 	// name the architecture: no architecture would work.
-	_, err := catalog.Resolve("git", "", "amd64")
+	_, err := catalog.Resolve("git", "", "amd64", Host{})
 	if err == nil {
 		t.Fatal("Resolve(git) succeeded, want an error: the layer publishes no sysext artifact")
 	}
@@ -75,7 +75,7 @@ func TestPublishedCatalogRejectsLayersWithNoArtifacts(t *testing.T) {
 	}
 
 	// Same for an older version of a layer whose newest version does publish.
-	if _, err := catalog.Resolve("fwupd", "2.1.6", "amd64"); err == nil {
+	if _, err := catalog.Resolve("fwupd", "2.1.6", "amd64", Host{}); err == nil {
 		t.Fatal("Resolve(fwupd, 2.1.6) succeeded, want an error: that version publishes no sysext artifact")
 	}
 }

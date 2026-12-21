@@ -29,10 +29,13 @@ import {
   LATEST_VERSION,
   catalogExtensionsForArch,
   fetchCatalogExtensions,
+  incompatibleSelections,
+  indexExtensionCompat,
   parseExtensionSelection,
   serializeExtensionSelection,
   type CatalogExtensionItem,
 } from "@/lib/catalogExtensions";
+import { getExtensionCatalogCompat, type ExtensionCatalogCompat } from "@/api/extensionCatalog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -702,6 +705,12 @@ export function ArtifactBuilder() {
   // catalog on, they describe the old one, so they are stale and no effect
   // is needed to clear them.
   const [loadedCatalogURL, setLoadedCatalogURL] = useState("");
+  // What the server says about which layers fit the base image, and the
+  // request it answered, so an answer for another base or catalog is ignored.
+  const [extensionsCompat, setExtensionsCompat] = useState<{
+    key: string;
+    report: ExtensionCatalogCompat;
+  } | null>(null);
   // name -> version, where LATEST_VERSION means "whatever the catalog calls
   // latest at build time".
   const [selectedExtensions, setSelectedExtensions] = useState<Record<string, string>>({});
@@ -832,6 +841,53 @@ export function ArtifactBuilder() {
   // previous flavor, so they are not offered and the step counts as unread.
   const catalogEntriesAreCurrent = loadedCatalogURL === extensionsCatalog.trim();
   const extensionsCatalogState = catalogEntriesAreCurrent ? extensionsCatalogLoadState : "idle";
+
+  // Which layers work with the kernel and Hadron version of the base image.
+  // It is asked of the server, which resolves with the same rules a build
+  // does, and only for a Hadron base: the layers are built for Hadron, and
+  // reading another image's kernel would mean pulling it for nothing. An
+  // answer is used only while it still matches the catalog, architecture and
+  // base the form shows.
+  const compatBase = form.baseImage.trim();
+  const compatKey = `${extensionsCatalog.trim()}|${form.arch}|${compatBase}`;
+  const compatWanted =
+    hadronBuild && buildMode === "image" && compatBase !== "" && extensionsCatalogState === "ready";
+  useEffect(() => {
+    if (!compatWanted) return;
+    let cancelled = false;
+    getExtensionCatalogCompat({
+      catalog: extensionsCatalog.trim(),
+      arch: form.arch,
+      baseImage: compatBase,
+    })
+      .then((report) => {
+        if (!cancelled) setExtensionsCompat({ key: compatKey, report });
+      })
+      .catch(() => {
+        // Not being able to tell is not a reason to stop the build: the
+        // picker shows no badges and the server still checks at build time.
+        if (!cancelled) setExtensionsCompat(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+    // compatKey already covers the catalog, architecture and base.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [compatWanted, compatKey]);
+  const extensionCompat = useMemo(
+    () =>
+      compatWanted && extensionsCompat?.key === compatKey
+        ? indexExtensionCompat(extensionsCompat.report)
+        : null,
+    [compatWanted, compatKey, extensionsCompat],
+  );
+  const incompatibleExtensions = incompatibleSelections(selectedExtensions, extensionCompat);
+  const compatHostLabel = [
+    extensionCompat?.host.kernel ? `kernel ${extensionCompat.host.kernel}` : "",
+    extensionCompat?.host.hadron ? `Hadron ${extensionCompat.host.hadron}` : "",
+  ]
+    .filter(Boolean)
+    .join(", ");
 
   // The catalog entries that publish an artifact for the architecture being
   // built, and the request list derived from the operator's picks.
@@ -1515,6 +1571,16 @@ export function ArtifactBuilder() {
         !catalogMissing &&
         (!hadronBuild || extensionsCatalog.trim() !== DEFAULT_EXTENSIONS_CATALOG)
           ? [extensionsCatalog.trim()]
+          : undefined,
+      // What the server read from the base image, so a pick that does not
+      // fit it is refused with the reason instead of failing the build.
+      kernel:
+        selectedExtensionNames.length > 0 && !catalogMissing
+          ? extensionCompat?.host.kernel
+          : undefined,
+      hadronVersion:
+        selectedExtensionNames.length > 0 && !catalogMissing
+          ? extensionCompat?.host.hadron
           : undefined,
       overlayId: form.overlayId || undefined,
       kairosInitImage: form.kairosInitImage || undefined,
@@ -2625,9 +2691,9 @@ export function ArtifactBuilder() {
                   {!hadronBuild && configuredCatalogs.length === 0 && catalogMissing && (
                     <div className="rounded-md border border-dashed p-3 grid gap-3">
                       <p className="text-sm text-muted-foreground">
-                        The default catalog publishes extensions built for Hadron,
-                        so this flavor has no catalog yet. Use one of the catalogs
-                        below, type the URL of your own, or save catalogs in{" "}
+                        The default catalog publishes extensions built for Hadron
+                        only, so this flavor has no catalog yet. Type the URL of
+                        your own, or save catalogs in{" "}
                         <Link to="/settings" className="underline text-foreground">
                           Settings
                         </Link>{" "}
@@ -2635,7 +2701,9 @@ export function ArtifactBuilder() {
                         with <code className="font-mono text-xs">--extensions-catalog</code>.
                       </p>
                       <div className="grid gap-2">
-                        {SUGGESTED_EXTENSION_CATALOGS.map((suggestion) => (
+                        {SUGGESTED_EXTENSION_CATALOGS.filter(
+                          (suggestion) => suggestion.url !== DEFAULT_EXTENSIONS_CATALOG,
+                        ).map((suggestion) => (
                           <div
                             key={suggestion.url}
                             className="rounded-md border p-2 flex items-start gap-2"
@@ -2740,6 +2808,7 @@ export function ArtifactBuilder() {
                     <div className="grid gap-2 md:grid-cols-2">
                       {availableExtensions.map((item) => {
                         const selected = selectedExtensions[item.name] !== undefined;
+                        const layerCompat = extensionCompat?.layers[item.name];
                         return (
                           <div
                             key={item.name}
@@ -2763,12 +2832,31 @@ export function ArtifactBuilder() {
                               }
                             />
                             <div className="grid gap-1 min-w-0 flex-1">
-                              <Label
-                                htmlFor={`extension-${item.name}`}
-                                className="text-xs font-mono"
-                              >
-                                {item.name}
-                              </Label>
+                              <div className="flex items-center gap-2">
+                                <Label
+                                  htmlFor={`extension-${item.name}`}
+                                  className="text-xs font-mono"
+                                >
+                                  {item.name}
+                                </Label>
+                                {layerCompat && (
+                                  <span
+                                    role="img"
+                                    aria-label={layerCompat.compatible ? "Compatible" : "Not compatible"}
+                                    title={
+                                      layerCompat.compatible
+                                        ? "Fits this base image"
+                                        : (layerCompat.reason ?? "Does not fit this base image")
+                                    }
+                                  >
+                                    {layerCompat.compatible ? (
+                                      <Check className="h-3.5 w-3.5 text-green-600" aria-hidden />
+                                    ) : (
+                                      <X className="h-3.5 w-3.5 text-red-600" aria-hidden />
+                                    )}
+                                  </span>
+                                )}
+                              </div>
                               {item.description && (
                                 <p className="text-xs text-muted-foreground truncate">
                                   {item.description}
@@ -2792,13 +2880,36 @@ export function ArtifactBuilder() {
                                   </SelectTrigger>
                                   <SelectContent>
                                     <SelectItem value={LATEST_VERSION}>
-                                      Latest{item.latest ? ` (${item.latest})` : ""}
+                                      {layerCompat
+                                        ? layerCompat.resolves
+                                          ? `Latest that fits (${layerCompat.resolves})`
+                                          : "Latest (none fits this base)"
+                                        : `Latest${item.latest ? ` (${item.latest})` : ""}`}
                                     </SelectItem>
-                                    {item.versions.map((v) => (
-                                      <SelectItem key={v.version} value={v.version}>
-                                        {v.version}
-                                      </SelectItem>
-                                    ))}
+                                    {item.versions.map((v) => {
+                                      const tagCompat = layerCompat?.tags.find(
+                                        (t) => t.tag === v.version,
+                                      );
+                                      return (
+                                        <SelectItem key={v.version} value={v.version}>
+                                          <span className="inline-flex items-center gap-1.5">
+                                            {v.version}
+                                            {tagCompat &&
+                                              (tagCompat.compatible ? (
+                                                <>
+                                                  <Check className="h-3.5 w-3.5 text-green-600" aria-hidden />
+                                                  <span className="sr-only">(compatible)</span>
+                                                </>
+                                              ) : (
+                                                <>
+                                                  <X className="h-3.5 w-3.5 text-red-600" aria-hidden />
+                                                  <span className="sr-only">(not compatible)</span>
+                                                </>
+                                              ))}
+                                          </span>
+                                        </SelectItem>
+                                      );
+                                    })}
                                   </SelectContent>
                                 </Select>
                               )}
@@ -2828,6 +2939,27 @@ export function ArtifactBuilder() {
                         {unavailableExtensions.join(", ")}. The build will fail
                         unless you deselect them or pick another architecture.
                       </p>
+                    </div>
+                  )}
+
+                  {incompatibleExtensions.length > 0 && (
+                    <div className="rounded-md bg-amber-500/10 border border-amber-500/25 p-3 flex gap-2">
+                      <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
+                      <div className="text-sm text-amber-700 grid gap-1">
+                        <p>
+                          {incompatibleExtensions.length === 1 ? "This extension does" : "These extensions do"}{" "}
+                          not fit the base image{compatHostLabel ? ` (${compatHostLabel})` : ""}. The
+                          build is refused unless you deselect them, pick a version that fits, or
+                          change the base.
+                        </p>
+                        <ul className="list-disc pl-5">
+                          {incompatibleExtensions.map((e) => (
+                            <li key={e.name}>
+                              <span className="font-mono">{e.name}</span> ({e.version}): {e.reason}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
                     </div>
                   )}
 

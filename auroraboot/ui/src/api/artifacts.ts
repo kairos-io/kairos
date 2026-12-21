@@ -121,6 +121,10 @@ export interface CreateArtifactInput {
   // out means the server resolves them against its default catalog.
   extensions?: string[];
   extensionsCatalogs?: string[];
+  // Kernel release and Hadron version of the base image, when known. The
+  // server refuses the build up front if a named extension does not fit.
+  kernel?: string;
+  hadronVersion?: string;
   // ID returned by uploadOverlayFiles; the server copies that overlay on top
   // of the built rootfs.
   overlayId?: string;

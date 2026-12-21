@@ -13,6 +13,49 @@ definitions:
       rawFile:
         type: string
     type: object
+  extensions.LayerCompat:
+    properties:
+      compatible:
+        description: |-
+          Compatible is true when at least one tag fits the host, so a bare name
+          resolves to something that loads.
+        type: boolean
+      name:
+        type: string
+      reason:
+        description: Reason says why no tag fits. Empty when one does.
+        type: string
+      resolves:
+        description: Resolves is the tag a bare name picks for the host, empty when
+          none fits.
+        type: string
+      tags:
+        items:
+          $ref: '#/definitions/extensions.TagCompat'
+        type: array
+    type: object
+  extensions.TagCompat:
+    properties:
+      compatible:
+        description: |-
+          Compatible is true when the tag fits the host. It is also true when the
+          host is unknown, since nothing can be ruled out then.
+        type: boolean
+      hadronCompat:
+        type: string
+      kernel:
+        description: Kernel is the kernel a kernel module tag was built for.
+        type: string
+      kernelCompat:
+        description: KernelCompat and HadronCompat are the ranges the catalog claims.
+        type: string
+      reason:
+        description: Reason says why the tag does not fit. Empty when it does.
+        type: string
+      tag:
+        description: Tag is the published version.
+        type: string
+    type: object
   handlers.APIArtifactOutputs:
     properties:
       cloudImage:
@@ -171,10 +214,19 @@ definitions:
         items:
           type: string
         type: array
+      hadronVersion:
+        type: string
       kairosInitImage:
         type: string
       kairosVersion:
         example: v1.0
+        type: string
+      kernel:
+        description: |-
+          Kernel and HadronVersion are the kernel release and the Hadron version
+          of the base image, when the client knows them. The request is refused
+          with 400 if a named extension does not fit that host. Optional: the
+          build reads the real values from the image.
         type: string
       kubernetesDistro:
         enum:
@@ -461,6 +513,34 @@ definitions:
       expiresAt:
         type: string
       path:
+        type: string
+    type: object
+  handlers.ExtensionCatalogCompatResponse:
+    properties:
+      catalog:
+        description: Catalog is the catalog that was read.
+        type: string
+      host:
+        allOf:
+        - $ref: '#/definitions/handlers.ExtensionHost'
+        description: Host is what the layers were checked against.
+      hostKnown:
+        description: |-
+          HostKnown is false when neither the kernel nor the Hadron version could
+          be told. Every layer is then reported compatible, because nothing was
+          checked, and a client should not present that as a finding.
+        type: boolean
+      layers:
+        description: Layers lists every layer of the catalog, compatible or not.
+        items:
+          $ref: '#/definitions/extensions.LayerCompat'
+        type: array
+    type: object
+  handlers.ExtensionHost:
+    properties:
+      hadron:
+        type: string
+      kernel:
         type: string
     type: object
   handlers.LoginRequest:
@@ -1570,6 +1650,58 @@ paths:
       summary: Stop a running batch
       tags:
       - Batches
+  /api/v1/extension-catalog/compat:
+    get:
+      description: 'Reads an extension catalog and says, for every layer and every
+        tag, whether it works with the kernel and the Hadron version of a base image,
+        using the same rules a build resolves with. Nothing is hidden: a layer that
+        does not fit is listed with the reason. The host is the baseImage, read through
+        the server''s container runtime, or an explicit kernel and hadron, which win.
+        When the host cannot be told, hostKnown is false and every layer is reported
+        compatible.'
+      parameters:
+      - description: Catalog URL (http or https)
+        in: query
+        name: catalog
+        required: true
+        type: string
+      - description: 'Architecture of the build: amd64, arm64 or riscv64'
+        in: query
+        name: arch
+        required: true
+        type: string
+      - description: Base image of the build
+        in: query
+        name: baseImage
+        type: string
+      - description: Kernel release of the base, such as 7.3.7
+        in: query
+        name: kernel
+        type: string
+      - description: Hadron version of the base, such as v0.7.0
+        in: query
+        name: hadron
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/handlers.ExtensionCatalogCompatResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/handlers.APIError'
+        "502":
+          description: Bad Gateway
+          schema:
+            $ref: '#/definitions/handlers.APIError'
+      security:
+      - AdminBearer: []
+      summary: Check which extension layers fit a base image
+      tags:
+      - Extensions
   /api/v1/extensions:
     post:
       consumes:
@@ -1828,6 +1960,10 @@ paths:
           description: Bad Request
           schema:
             $ref: '#/definitions/handlers.APIError'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/handlers.APIError'
         "409":
           description: Conflict
           schema:
@@ -1980,6 +2116,10 @@ paths:
           description: Created
           schema:
             $ref: '#/definitions/store.NodeCommand'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/handlers.APIError'
         "409":
           description: The node is in a running batch
           schema:
@@ -2066,6 +2206,10 @@ paths:
       responses:
         "200":
           description: OK
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/handlers.APIError'
         "413":
           description: Request Entity Too Large
           schema:
@@ -2126,6 +2270,10 @@ paths:
       responses:
         "200":
           description: OK
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/handlers.APIError'
         "413":
           description: Request Entity Too Large
           schema:
