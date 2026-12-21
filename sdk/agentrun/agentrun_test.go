@@ -57,6 +57,11 @@ var _ = Describe("agentrun", func() {
 			Expect(cmd.Env).To(ContainElement("KAIROS_AGENT_PROGRESS=1"))
 		})
 
+		It("tells the agent the install was started from the installer", func() {
+			cmd := agentrun.Command("/usr/bin/kairos-agent", "/tmp/cc.yaml", "", "")
+			Expect(cmd.Env).To(ContainElement("KAIROS_AGENT_INSTALL_TYPE=interactive"))
+		})
+
 		It("omits the finish flag when action is nothing", func() {
 			cmd := agentrun.Command("/usr/bin/kairos-agent", "/tmp/cc.yaml", "", "nothing")
 			Expect(cmd.Args).To(Equal([]string{

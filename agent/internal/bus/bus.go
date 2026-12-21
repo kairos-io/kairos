@@ -1,9 +1,11 @@
 package bus
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"slices"
+	"sync"
 
 	"github.com/kairos-io/kairos/v4/sdk/bus"
 	"github.com/mudler/go-pluggable"
@@ -32,6 +34,11 @@ type Bus struct {
 	// providers from, so that a later Initialize can tell whether it is asking
 	// for something different.
 	loadedPaths []string
+
+	// collecting holds, for each event being published through
+	// PublishCollectingErrors, the errors its providers answered with so far.
+	collecting   map[pluggable.EventType][]error
+	collectingMu sync.Mutex
 }
 
 // LoadProviders autoloads the agent providers from the given paths. When no
@@ -90,6 +97,9 @@ func (b *Bus) Initialize(paths ...string) {
 			}
 			if r.Errored() {
 				err := fmt.Sprintf("Provider %s at %s had an error: %s", p.Name, p.Executable, r.Error)
+				if b.collectError(e, errors.New(err)) {
+					return
+				}
 				fmt.Println(err)
 				os.Exit(1)
 			}
@@ -100,4 +110,40 @@ func (b *Bus) Initialize(paths ...string) {
 		})
 	}
 	b.registered = true
+}
+
+// PublishCollectingErrors publishes event like Publish does, except that a
+// provider answering with an error does not end the process. The errors of
+// every provider that failed are returned together once all of them have
+// answered. Any other publish of any event keeps ending the process on a
+// provider error.
+func (b *Bus) PublishCollectingErrors(event pluggable.EventType, obj any) error {
+	b.collectingMu.Lock()
+	if b.collecting == nil {
+		b.collecting = map[pluggable.EventType][]error{}
+	}
+	b.collecting[event] = []error{}
+	b.collectingMu.Unlock()
+
+	_, err := b.Publish(event, obj)
+
+	b.collectingMu.Lock()
+	errs := b.collecting[event]
+	delete(b.collecting, event)
+	b.collectingMu.Unlock()
+
+	return errors.Join(append([]error{err}, errs...)...)
+}
+
+// collectError records err for event when the event is being published
+// through PublishCollectingErrors, and reports whether it did.
+func (b *Bus) collectError(event pluggable.EventType, err error) bool {
+	b.collectingMu.Lock()
+	defer b.collectingMu.Unlock()
+	errs, ok := b.collecting[event]
+	if !ok {
+		return false
+	}
+	b.collecting[event] = append(errs, err)
+	return true
 }
