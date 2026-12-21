@@ -221,6 +221,33 @@ func getUKIBootState(logger zerolog.Logger) Boot {
 	}
 }
 
+// bootAssessmentSuffix is what systemd-boot appends to an entry file name to
+// count the boot attempts left and made, as in active+2-1.conf.
+var bootAssessmentSuffix = regexp.MustCompile(`\+[0-9]+(-[0-9]+)?$`)
+
+// UKIEntryName returns the name of a boot entry from the raw content of the
+// LoaderEntrySelected variable: the file name without its .conf extension and
+// without a boot assessment counter. It returns an empty string when the value
+// does not name a loader entry file.
+func UKIEntryName(raw []byte) string {
+	name := regexp.MustCompile("[[:cntrl:]]").ReplaceAllString(string(raw), "")
+	if !strings.HasSuffix(name, ".conf") {
+		return ""
+	}
+	return bootAssessmentSuffix.ReplaceAllString(strings.TrimSuffix(name, ".conf"), "")
+}
+
+// SelectedUKIEntry returns the name of the boot entry the machine started
+// from, such as "active" or the name of an entry added with --boot-entry.
+func SelectedUKIEntry(logger zerolog.Logger) (string, error) {
+	raw, err := os.ReadFile(UEFICurrentEntryFile)
+	if err != nil {
+		logger.Debug().Err(err).Msg("Error reading " + UEFICurrentEntryFile)
+		return "", err
+	}
+	return UKIEntryName(raw), nil
+}
+
 func getNonUKIBootState(cmdline string) Boot {
 	switch {
 	// The automatic state-reset boot (the statereset GRUB entry) boots the
