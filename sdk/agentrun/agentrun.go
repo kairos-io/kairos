@@ -22,6 +22,7 @@ import (
 	"os/exec"
 	"sync"
 
+	"github.com/kairos-io/kairos/v4/sdk/bus"
 	"github.com/kairos-io/kairos/v4/sdk/constants"
 )
 
@@ -111,7 +112,7 @@ func Command(agentBin, cfgPath, source, finishAction string) *exec.Cmd {
 	args = append(args, cfgPath)
 
 	cmd := exec.Command(agentBin, args...)
-	cmd.Env = append(os.Environ(), EnvProgress+"=1")
+	cmd.Env = append(os.Environ(), EnvProgress+"=1", bus.EnvInstallType+"="+bus.InstallTypeInteractive)
 	return cmd
 }
 

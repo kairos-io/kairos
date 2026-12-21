@@ -103,7 +103,7 @@ func ManualInstall(c, sourceImgURL, device string, reboot, poweroff, strictValid
 		return err
 	}
 
-	cc, err = announceInstall(cc, func() ([]collector.Option, error) {
+	cc, err = announceInstall(cc, manualInstallType(), func() ([]collector.Option, error) {
 		configSource, err := prepareConfiguration(c)
 		if err != nil {
 			return nil, err
@@ -123,6 +123,16 @@ func ManualInstall(c, sourceImgURL, device string, reboot, poweroff, strictValid
 	}
 
 	return runInstallFn(cc)
+}
+
+// manualInstallType is the type agent.install carries for manual-install: the
+// installer frontends say they started it through the environment, anything
+// else is a person or a script running the command.
+func manualInstallType() string {
+	if os.Getenv(events.EnvInstallType) == events.InstallTypeInteractive {
+		return events.InstallTypeInteractive
+	}
+	return events.InstallTypeManual
 }
 
 // autoInstallRequested reports whether the config asks to be installed without
@@ -182,19 +192,19 @@ func withEventConfig(cc *sdkConfig.Config, cloudConfig string, opts ...collector
 	return newcc
 }
 
-// announceInstall publishes agent.install for an install that is about to
-// run and returns the config to install, with the cloud config of any
+// announceInstall publishes agent.install, tagged with how the install was
+// started, for an install that is about to run and returns the config to install, with the cloud config of any
 // provider that answered with one laid over it. scanOpts gives the options
 // the config was scanned with; it is a function because a reader can only be
 // read once. A provider that fails the event does not stop the install: the
 // error is reported and the answers that did come back are still applied.
-func announceInstall(cc *sdkConfig.Config, scanOpts func() ([]collector.Option, error)) (*sdkConfig.Config, error) {
+func announceInstall(cc *sdkConfig.Config, installType string, scanOpts func() ([]collector.Option, error)) (*sdkConfig.Config, error) {
 	configStr, err := cc.Collector.String()
 	if err != nil {
 		return cc, err
 	}
 
-	answers, err := publishInstall(events.InstallPayload{Config: configStr})
+	answers, err := publishInstall(events.InstallPayload{Config: configStr, Type: installType})
 	if err != nil {
 		fmt.Printf("WARNING: ignoring the error from the install event: %s\n", err)
 	}
@@ -294,7 +304,7 @@ func AutoInstall(sourceImgURL string, allowInsecureRegistries bool, dir ...strin
 	// TUI is drawing on.
 	exitOnInstallSignal()
 
-	cc, err = announceInstall(cc, func() ([]collector.Option, error) {
+	cc, err = announceInstall(cc, events.InstallTypeAuto, func() ([]collector.Option, error) {
 		return []collector.Option{
 			collector.Directories(dir...),
 			collector.Readers(strings.NewReader(generateInstallConfForCLIArgs(sourceImgURL, allowInsecureRegistries))),

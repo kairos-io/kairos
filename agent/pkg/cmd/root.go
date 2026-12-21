@@ -28,6 +28,7 @@ import (
 	"github.com/kairos-io/kairos/v4/sdk/bundles"
 	events "github.com/kairos-io/kairos/v4/sdk/bus"
 	"github.com/kairos-io/kairos/v4/sdk/collector"
+	sdkextensions "github.com/kairos-io/kairos/v4/sdk/extensions"
 	"github.com/kairos-io/kairos/v4/sdk/kcrypt"
 	"github.com/kairos-io/kairos/v4/sdk/machine"
 	"github.com/kairos-io/kairos/v4/sdk/schema"
@@ -1911,7 +1912,7 @@ func installCatalogOrURIExtension(cfg *sdkConfig.Config, catalogURLs []string, r
 	// and the catalogs are not fetched: an install from a local file or a
 	// registry has to work without access to any index.
 	if extension.IsReference() {
-		uri, err := installer.ResolveURI(cfg, nil, extension)
+		uri, err := installer.ResolveURI(cfg, nil, extension, sdkextensions.Host{})
 		if err != nil {
 			return err
 		}
@@ -1928,7 +1929,7 @@ func installCatalogExtension(cfg *sdkConfig.Config, catalogURLs []string, name, 
 	if err != nil {
 		return err
 	}
-	uri, err := installer.ResolveURI(cfg, catalogs, extensiontypes.Extension{Name: name, Version: version})
+	uri, err := installer.ResolveURI(cfg, catalogs, extensiontypes.Extension{Name: name, Version: version}, installer.DetectHost(cfg))
 	if err != nil {
 		return err
 	}

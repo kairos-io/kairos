@@ -66,6 +66,10 @@ var _ = Describe("Uki upgrade action", func() {
 		extractor = v1mock.NewFakeImageExtractor(logger)
 		cloudInit = &v1mock.FakeCloudInitRunner{}
 
+		oldLockPath := upgradeLockPath
+		upgradeLockPath = filepath.Join(GinkgoT().TempDir(), "upgrade.lock")
+		DeferCleanup(func() { upgradeLockPath = oldLockPath })
+
 		var err error
 		fs, cleanup, err = vfst.NewTestFS(map[string]interface{}{})
 		Expect(err).ToNot(HaveOccurred())
@@ -112,6 +116,17 @@ var _ = Describe("Uki upgrade action", func() {
 		cleanup()
 	})
 
+	It("refuses to run while another upgrade holds the lock", func() {
+		release, err := lockUpgrade(upgradeLockPath)
+		Expect(err).ToNot(HaveOccurred())
+		defer release()
+
+		err = upgrader.Run()
+
+		Expect(err).To(MatchError(ContainSubstring("another upgrade is running")))
+		Expect(extractor.ClientCalls).To(BeEmpty())
+	})
+
 	It("fails when the EFI partition can not be remounted RW", func() {
 		mounter.ErrorOnMount = true
 		err := upgrader.Run()
@@ -131,6 +146,62 @@ var _ = Describe("Uki upgrade action", func() {
 		err := upgrader.Run()
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("does not exist"))
+	})
+
+	Describe("a refused active upgrade", func() {
+		BeforeEach(func() {
+			spec.Active.Source = sdkImages.NewDockerSrc("example.com/untrusted:latest")
+			// The image carries its own boot loader and an artifact that has
+			// no valid signature.
+			extractor.SideEffect = func(_, destination, _ string) error {
+				// The real extractor does not create the directory it extracts into.
+				if _, err := fs.Stat(destination); err != nil {
+					return err
+				}
+				if err := fsutils.MkdirAll(fs, filepath.Join(destination, "EFI", "BOOT"), constants.DirPerm); err != nil {
+					return err
+				}
+				if err := fsutils.MkdirAll(fs, filepath.Join(destination, "EFI", "Kairos"), constants.DirPerm); err != nil {
+					return err
+				}
+				if err := fs.WriteFile(filepath.Join(destination, "EFI", "BOOT", "BOOTX64.EFI"), []byte("loader from the refused image"), os.ModePerm); err != nil {
+					return err
+				}
+				return fs.WriteFile(filepath.Join(destination, "EFI", "Kairos", UnassignedArtifactRole+".efi"), []byte("not a signed efi"), os.ModePerm)
+			}
+			Expect(fsutils.MkdirAll(fs, "/efi/EFI/BOOT", constants.DirPerm)).To(Succeed())
+			Expect(fs.WriteFile("/efi/EFI/BOOT/BOOTX64.EFI", []byte("installed loader"), os.ModePerm)).To(Succeed())
+			Expect(fs.WriteFile("/efi/EFI/Kairos/active.efi", []byte("installed active"), os.ModePerm)).To(Succeed())
+		})
+
+		It("leaves the boot loader and the installed entries as they were", func() {
+			err := upgrader.Run()
+			Expect(err).To(HaveOccurred())
+
+			loader, err := fs.ReadFile("/efi/EFI/BOOT/BOOTX64.EFI")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(string(loader)).To(Equal("installed loader"))
+
+			active, err := fs.ReadFile("/efi/EFI/Kairos/active.efi")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(string(active)).To(Equal("installed active"))
+		})
+
+		It("leaves nothing of the refused image on the EFI partition", func() {
+			Expect(upgrader.Run()).ToNot(Succeed())
+
+			var leftovers []string
+			Expect(fsutils.WalkDirFs(fs, "/efi", func(path string, info os.DirEntry, err error) error {
+				if err != nil {
+					return err
+				}
+				if !info.IsDir() {
+					leftovers = append(leftovers, path)
+				}
+				return nil
+			})).To(Succeed())
+			Expect(leftovers).To(ConsistOf("/efi/EFI/BOOT/BOOTX64.EFI", "/efi/EFI/Kairos/active.efi"))
+		})
 	})
 
 	It("fails when the source can not be dumped", func() {
@@ -208,13 +279,15 @@ var _ = Describe("Uki upgrade action", func() {
 	})
 
 	Describe("with a validly signed artifact in place", func() {
+		var signed []byte
+
 		BeforeEach(func() {
 			// redirect the efivars lookup to the test fs and install a db that
 			// contains the certificate which signed the test artifact
 			Expect(fsutils.MkdirAll(fs, "/sys/firmware/efi/efivars", constants.DirPerm)).To(Succeed())
 			signer, err := testartifacts.NewKeyPair("uki upgrade test signer")
 			Expect(err).ToNot(HaveOccurred())
-			signed, err := testartifacts.SignPE(testartifacts.MinimalPE(testartifacts.PEOptions{}), signer)
+			signed, err = testartifacts.SignPE(testartifacts.MinimalPE(testartifacts.PEOptions{}), signer)
 			Expect(err).ToNot(HaveOccurred())
 			db, err := testartifacts.CertDBVar(signer.Cert)
 			Expect(err).ToNot(HaveOccurred())
@@ -227,8 +300,18 @@ var _ = Describe("Uki upgrade action", func() {
 				attributes.Efivars = oldEfivars
 			})
 
-			// the signed artifact is already in place as the unassigned role
-			Expect(fs.WriteFile("/efi/EFI/Kairos/"+UnassignedArtifactRole+".efi", signed, os.ModePerm)).To(Succeed())
+			// the source carries the signed artifact as the unassigned role
+			spec.Active.Source = sdkImages.NewDockerSrc("example.com/signed:latest")
+			extractor.SideEffect = func(_, destination, _ string) error {
+				// The real extractor does not create the directory it extracts into.
+				if _, err := fs.Stat(destination); err != nil {
+					return err
+				}
+				if err := fsutils.MkdirAll(fs, filepath.Join(destination, "EFI", "Kairos"), constants.DirPerm); err != nil {
+					return err
+				}
+				return fs.WriteFile(filepath.Join(destination, "EFI", "Kairos", UnassignedArtifactRole+".efi"), signed, os.ModePerm)
+			}
 
 			// Skip the signer-match check for these rotation-edge tests;
 			// they intentionally corrupt / overwrite active.efi to trigger
@@ -261,6 +344,54 @@ var _ = Describe("Uki upgrade action", func() {
 				return found, nil
 			}
 			DeferCleanup(func() { extractFromInitrd = origExtract })
+		})
+
+		Describe("that comes with a boot loader", func() {
+			// artifactWithLoader makes the source carry the signed artifact and
+			// the given boot loader.
+			artifactWithLoader := func(loader []byte) {
+				extractor.SideEffect = func(_, destination, _ string) error {
+					for _, dir := range []string{"EFI/Kairos", "EFI/BOOT"} {
+						if err := fsutils.MkdirAll(fs, filepath.Join(destination, dir), constants.DirPerm); err != nil {
+							return err
+						}
+					}
+					if err := fs.WriteFile(filepath.Join(destination, "EFI", "BOOT", "BOOTX64.EFI"), loader, os.ModePerm); err != nil {
+						return err
+					}
+					return fs.WriteFile(filepath.Join(destination, "EFI", "Kairos", UnassignedArtifactRole+".efi"), signed, os.ModePerm)
+				}
+			}
+
+			BeforeEach(func() {
+				Expect(fsutils.MkdirAll(fs, "/efi/EFI/BOOT", constants.DirPerm)).To(Succeed())
+				Expect(fs.WriteFile("/efi/EFI/BOOT/BOOTX64.EFI", []byte("installed loader"), os.ModePerm)).To(Succeed())
+			})
+
+			It("refuses a boot loader that is not signed by a key in the db and replaces nothing", func() {
+				artifactWithLoader([]byte("a loader nobody signed"))
+
+				err := upgrader.Run()
+
+				Expect(err).To(HaveOccurred())
+				loader, err := fs.ReadFile("/efi/EFI/BOOT/BOOTX64.EFI")
+				Expect(err).ToNot(HaveOccurred())
+				Expect(string(loader)).To(Equal("installed loader"))
+				exists, err := fsutils.Exists(fs, "/efi/EFI/Kairos/"+UnassignedArtifactRole+".efi")
+				Expect(err).ToNot(HaveOccurred())
+				Expect(exists).To(BeFalse())
+			})
+
+			It("replaces the boot loader when it is signed by a key in the db", func() {
+				artifactWithLoader(signed)
+
+				// the run fails later, removing the unassigned set through real OS paths
+				_ = upgrader.Run()
+
+				loader, err := fs.ReadFile("/efi/EFI/BOOT/BOOTX64.EFI")
+				Expect(err).ToNot(HaveOccurred())
+				Expect(loader).To(Equal(signed))
+			})
 		})
 
 		It("installs the new artifact as active and fails removing the unassigned set", func() {
@@ -360,6 +491,28 @@ var _ = Describe("Uki upgrade action", func() {
 		err := upgrader.Run()
 		Expect(err).To(HaveOccurred())
 	})
+
+	// The early size check counts the files of an interrupted upgrade as free
+	// space, so every flavor has to remove them before it uses the partition.
+	DescribeTable("removes the staging directory an interrupted upgrade left",
+		func(entry string) {
+			spec.Entry = entry
+			stale := "/efi/" + constants.UkiUpgradeStagingDir + "/EFI/Kairos"
+			Expect(fsutils.MkdirAll(fs, stale, constants.DirPerm)).To(Succeed())
+			Expect(fs.WriteFile(stale+"/norole.efi", []byte("left behind"), os.ModePerm)).To(Succeed())
+
+			// the entry is not installed, so the upgrade fails after it has
+			// made room
+			Expect(upgrader.Run()).ToNot(Succeed())
+
+			exists, err := fsutils.Exists(fs, "/efi/"+constants.UkiUpgradeStagingDir)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(exists).To(BeFalse())
+		},
+		Entry("a recovery upgrade", constants.BootEntryRecovery),
+		Entry("a single entry upgrade", "kairos-uki-test-nonexistent-entry"),
+		Entry("an active upgrade", ""),
+	)
 
 	It("fails a recovery upgrade when the recovery entry is not installed", func() {
 		spec.Entry = constants.BootEntryRecovery
