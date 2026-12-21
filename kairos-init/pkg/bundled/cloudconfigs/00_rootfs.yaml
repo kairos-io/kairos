@@ -78,13 +78,6 @@ stages:
       environment:
         RW_PATHS: "/var /etc /srv /home"
         OVERLAY: "tmpfs:25%"
-    - name: "Mask the commit service to avoid systemd messing with machine-id"
-      only_service_manager: "systemd"
-      # Mask the commit service to avoid systemd messing with machine-id.
-      # https://www.freedesktop.org/software/systemd/man/latest/systemd-machine-id-commit.service.html
-      systemctl:
-        mask:
-          - systemd-machine-id-commit.service
   rootfs.after:
     - if: '[ -r /run/cos/custom-layout.env ] && [ ! -f "/run/cos/recovery_mode" ] && [ ! -f /run/cos/live_mode ] && [ ! -f /run/cos/microvm_mode ]'
       name: "add custom bind and ephemeral mounts to /run/cos/cos-layout.env"
@@ -135,6 +128,20 @@ stages:
         # /var/log/journal/<machine-id> itself.
         - path: /var/log/journal
           permissions: 0755
+    # Mask the commit service to avoid systemd messing with machine-id.
+    # https://www.freedesktop.org/software/systemd/man/latest/systemd-machine-id-commit.service.html
+    #
+    # This has to be in the initramfs stage, which runs inside the root the
+    # system is going to boot. The rootfs stage runs in the root of the
+    # initramfs: a mask written there is thrown away when the boot switches
+    # root, so the unit was never masked in the booted system, and the
+    # systemctl call made the init of the initramfs reload its units for
+    # nothing. Inside the new root systemctl only writes the link.
+    - name: "Mask the commit service to avoid systemd messing with machine-id"
+      only_service_manager: "systemd"
+      systemctl:
+        mask:
+          - systemd-machine-id-commit.service
     - if: '[ ! -f "/run/cos/recovery_mode" ] && [ -s /usr/local/etc/machine-id ]'
       name: "Restore /etc/machine-id for systemd systems"
       commands:
