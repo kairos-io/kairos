@@ -71,6 +71,11 @@ func (i *UpgradeAction) Run() (err error) {
 		return err
 	}
 
+	if toFail, err := elementalUtils.CheckFailedUpgrade(constants.FailUpgradeFileSentinel); toFail {
+		i.cfg.Logger.Errorf("aborting upgrade: %s", err)
+		return err
+	}
+
 	if err = i.writeArtifacts(e, cleanup); err != nil {
 		return err
 	}
