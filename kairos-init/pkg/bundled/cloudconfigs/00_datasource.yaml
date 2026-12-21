@@ -29,7 +29,17 @@ stages:
   initramfs.before:
     - <<: *moveOldUserdata
     - <<: *removeOldUserdata
+    # Only the providers that do not use the network: seed disks and VMware
+    # guestinfo. rootfs.before asked the network providers a moment ago, in
+    # the same initramfs and with the same network. When the network is up and
+    # there is no metadata service they do not fail, they wait out their
+    # timeout (2 seconds), so asking them again here made every such boot
+    # 2 seconds longer for nothing. A seed disk can still show up between the
+    # two stages, and the network stage asks every provider again.
     - <<: *datasource
+      datasource:
+        providers: ["cdrom", "config-drive", "vmware"]
+        path: "/oem/95_userdata"
     - if: '[ ! -e /oem/95_userdata ]'
       files:
       - path: /run/.userdata_load
