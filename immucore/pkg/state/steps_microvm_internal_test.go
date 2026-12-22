@@ -174,6 +174,27 @@ var _ = Describe("the microvm boot mode", func() {
 		})
 	})
 
+	Describe("isMountPoint", func() {
+		// Asked before /dev and /sys are mounted, in an initramfs that has
+		// no findmnt, so it must not need any program.
+		It("sees the mount on /", func() {
+			Expect(isMountPoint("/")).To(BeTrue())
+		})
+
+		It("does not count a plain directory", func() {
+			Expect(isMountPoint(GinkgoT().TempDir())).To(BeFalse())
+		})
+
+		It("does not count a path that does not exist", func() {
+			Expect(isMountPoint(filepath.Join(GinkgoT().TempDir(), "missing"))).To(BeFalse())
+		})
+
+		It("works with no findmnt on the PATH", func() {
+			GinkgoT().Setenv("PATH", GinkgoT().TempDir())
+			Expect(isMountPoint("/")).To(BeTrue())
+		})
+	})
+
 	Describe("MicroVMPivoted", func() {
 		It("is false in the initramfs and true once the image's immucore runs", func() {
 			GinkgoT().Setenv("IMMUCORE_MICROVM_PIVOTED", "")

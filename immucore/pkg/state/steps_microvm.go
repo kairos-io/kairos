@@ -14,6 +14,7 @@ import (
 	internalUtils "github.com/kairos-io/kairos/v4/immucore/internal/utils"
 	sdkMicroVM "github.com/kairos-io/kairos/v4/sdk/microvm"
 	sdkState "github.com/kairos-io/kairos/v4/sdk/state"
+	"github.com/moby/sys/mountinfo"
 	"github.com/spectrocloud-labs/herd"
 	"golang.org/x/sys/unix"
 )
@@ -181,6 +182,15 @@ func mountAt(source, target, fstype string, flags uintptr, data string) error {
 	return nil
 }
 
+// isMountPoint reports whether a filesystem is mounted on path. It asks the
+// kernel with system calls only: internalUtils.IsMounted runs findmnt, which
+// the initramfs of this mode does not have, so there it always said no.
+// An error, such as a path that does not exist yet, counts as not mounted.
+func isMountPoint(path string) bool {
+	mounted, err := mountinfo.Mounted(path)
+	return err == nil && mounted
+}
+
 // EnterMicroVMRoot is the first half of a microvm boot. It runs in the
 // initramfs, as pid 1, and does not return when it succeeds: it ends by
 // replacing itself with the immucore of the image.
@@ -212,12 +222,12 @@ func EnterMicroVMRoot() error {
 	}
 
 	// The kernel does not mount devtmpfs for an initramfs.
-	if !internalUtils.IsMounted("/dev") {
+	if !isMountPoint("/dev") {
 		if err := mountAt("devtmpfs", "/dev", "devtmpfs", syscall.MS_NOSUID, "mode=755"); err != nil {
 			return err
 		}
 	}
-	if !internalUtils.IsMounted("/sys") {
+	if !isMountPoint("/sys") {
 		if err := mountAt("sysfs", "/sys", "sysfs", syscall.MS_NOSUID|syscall.MS_NODEV|syscall.MS_NOEXEC|syscall.MS_RELATIME, ""); err != nil {
 			return err
 		}
