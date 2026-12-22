@@ -787,6 +787,40 @@ func canValidateExtensionPolicy() bool {
 	return strings.Contains(output, "--validate")
 }
 
+// maxExtensionLinkDepth bounds how many links resolveInRoot follows, the same
+// way the kernel stops a loop.
+const maxExtensionLinkDepth = 40
+
+// resolveInRoot follows a chain of symlinks starting at p, a path that already
+// carries the root prefix, and returns the file it ends at. An absolute link
+// target is taken relative to the root rather than to the root of the process,
+// because that is where it points once the switch root has happened. A target
+// that leaves the root through ".." is refused. A target that does not exist
+// is returned as is, so the caller's check reports the missing file.
+func (s *State) resolveInRoot(p string) (string, error) {
+	root := filepath.Clean(s.Rootdir)
+	cur := filepath.Clean(p)
+	for i := 0; i < maxExtensionLinkDepth; i++ {
+		info, err := os.Lstat(cur)
+		if err != nil || info.Mode()&os.ModeSymlink == 0 {
+			return cur, nil
+		}
+		target, err := os.Readlink(cur)
+		if err != nil {
+			return "", err
+		}
+		if filepath.IsAbs(target) {
+			cur = s.path(target)
+		} else {
+			cur = filepath.Join(filepath.Dir(cur), target)
+		}
+		if root != "/" && cur != root && !strings.HasPrefix(cur, root+string(filepath.Separator)) {
+			return "", fmt.Errorf("link target %q leaves the root %q", target, root)
+		}
+	}
+	return "", fmt.Errorf("too many levels of symbolic links at %q", p)
+}
+
 // enableExtensionsFrom links every extension image in sourceDir into destDir.
 //
 // sourceDir is a path inside the sysroot: it is read through s.path, but the
@@ -811,9 +845,21 @@ func enableExtensionsFrom(s *State, sourceDir, destDir, extType string, passes f
 		}
 
 		src := filepath.Join(sourceDir, entry.Name())
-		if passes != nil && !passes(s.path(src)) {
-			internalUtils.KLog.Logger.Warn().Str("src", s.path(src)).Msgf("%s does not pass validation", extType)
-			continue
+		if passes != nil {
+			// The entry is usually a link into the persistent state, and a
+			// link written with an absolute target (older agents, other
+			// tools) names a path of the final root. Followed as is from the
+			// initramfs it ends up outside /sysroot and fails with ENOENT, so
+			// the image is validated at the place it really is.
+			image, err := s.resolveInRoot(s.path(src))
+			if err != nil {
+				internalUtils.KLog.Logger.Warn().Err(err).Str("src", s.path(src)).Msgf("%s link cannot be resolved inside the root, skipping", extType)
+				continue
+			}
+			if !passes(image) {
+				internalUtils.KLog.Logger.Warn().Str("src", image).Msgf("%s does not pass validation", extType)
+				continue
+			}
 		}
 
 		// Check if it already exists with the same name
