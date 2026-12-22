@@ -6,12 +6,16 @@ import (
 	hook "github.com/kairos-io/kairos/v4/agent/internal/agent/hooks"
 	"github.com/kairos-io/kairos/v4/agent/pkg/config"
 	cnst "github.com/kairos-io/kairos/v4/agent/pkg/constants"
+	implSpec "github.com/kairos-io/kairos/v4/agent/pkg/implementations/spec"
+	"github.com/kairos-io/kairos/v4/agent/pkg/state"
 	v1mock "github.com/kairos-io/kairos/v4/agent/tests/mocks"
 	"github.com/kairos-io/kairos/v4/sdk/collector"
 	ghwMock "github.com/kairos-io/kairos/v4/sdk/ghw/mocks"
 	sdkConfig "github.com/kairos-io/kairos/v4/sdk/types/config"
+	sdkImages "github.com/kairos-io/kairos/v4/sdk/types/images"
 	sdkLogger "github.com/kairos-io/kairos/v4/sdk/types/logger"
 	sdkPartitions "github.com/kairos-io/kairos/v4/sdk/types/partitions"
+	sdkSpec "github.com/kairos-io/kairos/v4/sdk/types/spec"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -44,12 +48,22 @@ var _ = Describe("CopyLogs", func() {
 	}
 
 	// withPersistent installs a ghw view of the disk and runs the hook.
-	run := func(parts ...*sdkPartitions.Partition) error {
+	runWithSpec := func(spec sdkSpec.Spec, parts ...*sdkPartitions.Partition) error {
 		ghwTest = ghwMock.GhwMock{}
 		ghwTest.AddDisk(sdkPartitions.Disk{Name: "vda", Partitions: parts})
 		ghwTest.CreateDevices()
 		DeferCleanup(ghwTest.Clean)
-		return hook.CopyLogs{}.Run(*cfg, nil)
+		return hook.CopyLogs{}.Run(*cfg, spec)
+	}
+	run := func(parts ...*sdkPartitions.Partition) error {
+		return runWithSpec(nil, parts...)
+	}
+
+	encryptedPersistent := &sdkPartitions.Partition{
+		Name:            "vda5",
+		PartitionLabel:  "persistent",
+		FilesystemLabel: cnst.PersistentLabel,
+		FS:              "crypto_LUKS",
 	}
 
 	BeforeEach(func() {
@@ -157,5 +171,39 @@ var _ = Describe("CopyLogs", func() {
 
 		Expect(mountedFrom(byLabelPersistent)).To(BeFalse())
 		Expect(memLog.String()).To(ContainSubstring("could not mount persistent"))
+	})
+
+	Describe("the state file", func() {
+		It("records a UKI install on the persistent partition", func() {
+			spec := &implSpec.InstallUkiSpec{
+				Active: sdkImages.Image{Source: sdkImages.NewDockerSrc("quay.io/kairos/test:v1")},
+			}
+			Expect(runWithSpec(spec, encryptedPersistent)).Should(Succeed())
+
+			s, err := state.Load(fs, state.Path(cnst.PersistentDir))
+			Expect(err).ToNot(HaveOccurred(), "got: %s", memLog.String())
+			Expect(s.FirstInstall).ToNot(Equal(state.NeverValue))
+			Expect(s.FirstInstallSource).To(Equal(spec.Active.Source.String()))
+		})
+
+		It("leaves the state file to the caller for any other spec", func() {
+			Expect(runWithSpec(&implSpec.InstallSpec{}, encryptedPersistent)).Should(Succeed())
+
+			_, err := fs.Stat(state.Path(cnst.PersistentDir))
+			Expect(err).To(HaveOccurred())
+		})
+
+		It("does not record a UKI install when persistent is not mounted", func() {
+			spec := &implSpec.InstallUkiSpec{}
+			Expect(runWithSpec(spec, &sdkPartitions.Partition{
+				Name:            "vda1",
+				Path:            "/dev/vda1",
+				FilesystemLabel: cnst.OEMLabel,
+				FS:              "ext4",
+			})).Should(Succeed())
+
+			_, err := fs.Stat(state.Path(cnst.PersistentDir))
+			Expect(err).To(HaveOccurred())
+		})
 	})
 })
