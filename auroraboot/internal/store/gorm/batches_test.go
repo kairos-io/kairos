@@ -115,6 +115,52 @@ var _ = Describe("Gorm batch store", func() {
 		Expect(busy).To(ConsistOf("n1", "n2"))
 	})
 
+	It("reports nodes with an upgrade, reset or reboot in flight as rebooting", func() {
+		now := time.Now()
+		ids := map[string]string{}
+		for _, name := range []string{
+			"upgrade-pending", "reset-delivered", "reboot-running", "reboot-completed",
+			"exec-pending", "reset-expired", "upgrade-settled", "reset-in-progress", "idle",
+		} {
+			n := &store.ManagedNode{MachineID: name, Hostname: name}
+			Expect(s.Register(ctx, n)).To(Succeed())
+			ids[name] = n.ID
+		}
+		past := now.Add(-time.Minute)
+		future := now.Add(time.Hour)
+		cmds := []*store.NodeCommand{
+			{ManagedNodeID: ids["upgrade-pending"], Command: store.CmdUpgrade},
+			{ManagedNodeID: ids["reset-delivered"], Command: store.CmdReset, Phase: store.CommandDelivered, ExpiresAt: &future},
+			{ManagedNodeID: ids["reboot-running"], Command: store.CmdReboot, Phase: store.CommandRunning},
+			{ManagedNodeID: ids["reboot-completed"], Command: store.CmdReboot, Phase: store.CommandCompleted},
+			{ManagedNodeID: ids["exec-pending"], Command: store.CmdExec},
+			{ManagedNodeID: ids["reset-expired"], Command: store.CmdReset, ExpiresAt: &past},
+		}
+		Expect(s.CreateBatch(ctx, cmds)).To(Succeed())
+		for name, cols := range map[string]map[string]any{
+			"reset-expired":     {"reset_state": store.ResetStateFailed},
+			"upgrade-settled":   {"upgrade_state": store.UpgradeStateDone, "reset_state": store.ResetStateFailed},
+			"reset-in-progress": {"reset_state": store.ResetStateInProgress},
+		} {
+			Expect(s.UnsafeDB().Model(&store.ManagedNode{}).Where("id = ?", ids[name]).Updates(cols).Error).To(Succeed())
+		}
+
+		order := []string{
+			ids["idle"], ids["reset-in-progress"], ids["upgrade-settled"], ids["reset-expired"],
+			ids["exec-pending"], ids["reboot-completed"], ids["reboot-running"], ids["reset-delivered"],
+			ids["upgrade-pending"], "missing",
+		}
+		rebooting, err := s.BatchRebootingNodes(ctx, order, now)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(rebooting).To(Equal([]string{
+			ids["reset-in-progress"], ids["reboot-running"], ids["reset-delivered"], ids["upgrade-pending"],
+		}))
+
+		none, err := s.BatchRebootingNodes(ctx, nil, now)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(none).To(BeEmpty())
+	})
+
 	It("classifies final states and reboot commands", func() {
 		Expect(store.IsFinalBatchNodeState(store.BatchNodeDone)).To(BeTrue())
 		Expect(store.IsFinalBatchNodeState(store.BatchNodeRebooting)).To(BeFalse())
