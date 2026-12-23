@@ -406,6 +406,12 @@ type CommandStore interface {
 	// or two concurrent polls) wins. A command that is missing or no longer
 	// Pending yields (false, nil).
 	ClaimForDelivery(ctx context.Context, id string) (bool, error)
+	// ReleaseClaim undoes a ClaimForDelivery whose command never reached the
+	// node: it moves the command from Delivered back to Pending and clears
+	// DeliveredAt, so the next poll or reconnect delivers it. It returns true
+	// only if this call performed the transition. A command the node has
+	// already reported on, or one that is missing, yields (false, nil).
+	ReleaseClaim(ctx context.Context, id string) (bool, error)
 	// UpdateStatus records a command's phase and result. A Failed reset or
 	// upgrade also marks its node's pending lifecycle state failed in the same
 	// write, unless another command of the same kind still owns that state: a

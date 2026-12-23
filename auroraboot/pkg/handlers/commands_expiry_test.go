@@ -86,9 +86,8 @@ var _ = Describe("Command expiry", func() {
 	})
 
 	It("expires an overdue Delivered command, the phase a WS push leaves behind", func() {
-		// Decommission claims Pending->Delivered before writing to the socket,
-		// so a node that drops in that window strands the command in Delivered,
-		// not Pending.
+		// A pushed command the node took but never reported on sits in
+		// Delivered, not Pending.
 		cs.cmds = []*store.NodeCommand{
 			{ID: "cmd-1", ManagedNodeID: "node-1", Command: "unregister", Phase: store.CommandDelivered, ExpiresAt: past()},
 		}

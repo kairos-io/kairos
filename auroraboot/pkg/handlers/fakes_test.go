@@ -491,6 +491,19 @@ func (f *fakeCommandStore) ClaimForDelivery(_ context.Context, id string) (bool,
 	return false, nil
 }
 
+func (f *fakeCommandStore) ReleaseClaim(_ context.Context, id string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, cmd := range f.cmds {
+		if cmd.ID == id && cmd.Phase == store.CommandDelivered {
+			cmd.Phase = store.CommandPending
+			cmd.DeliveredAt = nil
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (f *fakeCommandStore) UpdateStatus(_ context.Context, id string, phase string, result string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()

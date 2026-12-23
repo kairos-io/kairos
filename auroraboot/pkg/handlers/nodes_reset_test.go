@@ -1,11 +1,14 @@
 package handlers_test
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"time"
+
+	"github.com/gorilla/websocket"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -473,6 +476,32 @@ var _ = Describe("Reset lifecycle", func() {
 			// either: the budget restarts when the agent actually polls.
 			Expect(ns.stampResetProgressCalls).To(BeZero())
 			Expect(cs.cmds[0].Phase).To(Equal(store.CommandPending))
+		})
+
+		It("re-anchors once a WebSocket push reaches an online node", func() {
+			ns.nodes = []*store.ManagedNode{{ID: "node-1", ResetState: store.ResetStatePending}}
+			hub := ws.NewHub()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+				if err != nil {
+					return
+				}
+				hub.Register("node-1", conn)
+			}))
+			defer srv.Close()
+			agent, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+			Expect(err).NotTo(HaveOccurred())
+			defer agent.Close()
+			Eventually(func() bool { return hub.IsOnline("node-1") }, 5*time.Second, 50*time.Millisecond).Should(BeTrue())
+
+			cs := &fakeCommandStore{cmds: []*store.NodeCommand{
+				{ID: "cmd-1", ManagedNodeID: "node-1", Command: store.CmdReset, Phase: store.CommandPending},
+			}}
+			handlers.NewCommandHandler(cs, ns, hub, nil, nil).PushCommand(context.Background(), cs.cmds[0])
+
+			Expect(cs.cmds[0].Phase).To(Equal(store.CommandDelivered))
+			Expect(ns.stampResetProgressCalls).To(Equal(1))
+			Expect(ns.nodes[0].ResetProgressAt).NotTo(BeNil())
 		})
 	})
 })
