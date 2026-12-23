@@ -43,7 +43,7 @@ jobs:
       # https://github.com/google-github-actions/auth/blob/main/docs/EXAMPLES.md#service-account-key-json
       - id: "auth"
         name: "Authenticate to GCP"
-        uses: 'google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093'  # v3
+        uses: 'google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093'  # v3.0.0
         with:
           create_credentials_file: true
           workload_identity_provider: 'projects/908384205599/locations/global/workloadIdentityPools/github/providers/kairos'
@@ -175,7 +175,7 @@ jobs:
           git fetch --prune --unshallow
       - id: "auth"
         name: "Authenticate to GCP"
-        uses: 'google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093'  # v3
+        uses: 'google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093'  # v3.0.0
         with:
           create_credentials_file: true
           workload_identity_provider: 'projects/908384205599/locations/global/workloadIdentityPools/github/providers/kairos'
@@ -355,7 +355,7 @@ jobs:
     steps:
       # https://github.com/Azure/login?tab=readme-ov-file#azure-login-action
       - name: Azure login
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906  # v3
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906  # v3.1.0
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -464,7 +464,7 @@ jobs:
           git fetch --prune --unshallow
       # https://github.com/Azure/login?tab=readme-ov-file#azure-login-action
       - name: Azure login
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906  # v3
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906  # v3.1.0
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
