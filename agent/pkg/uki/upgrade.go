@@ -5,14 +5,18 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/kairos-io/kairos/v4/agent/pkg/action"
 	"github.com/kairos-io/kairos/v4/agent/pkg/constants"
 	"github.com/kairos-io/kairos/v4/agent/pkg/elemental"
 	v1 "github.com/kairos-io/kairos/v4/agent/pkg/implementations/spec"
+	agentState "github.com/kairos-io/kairos/v4/agent/pkg/state"
 	elementalUtils "github.com/kairos-io/kairos/v4/agent/pkg/utils"
 	fsutils "github.com/kairos-io/kairos/v4/agent/pkg/utils/fs"
+	"github.com/kairos-io/kairos/v4/agent/pkg/utils/partitions"
 	events "github.com/kairos-io/kairos/v4/sdk/bus"
+	sdkConstants "github.com/kairos-io/kairos/v4/sdk/constants"
 	"github.com/kairos-io/kairos/v4/sdk/signatures"
 	"github.com/kairos-io/kairos/v4/sdk/state"
 	sdkConfig "github.com/kairos-io/kairos/v4/sdk/types/config"
@@ -85,6 +89,8 @@ func (i *UpgradeAction) Run() (err error) {
 		return err
 	}
 
+	i.recordState()
+
 	// Only for the flavors that are not the active upgrade. An active upgrade
 	// ends inside writeArtifacts in runFinalizeStep, and the target agent's
 	// RunFinalize runs this stage and this hook script itself, so running them
@@ -102,6 +108,44 @@ func (i *UpgradeAction) Run() (err error) {
 	}
 
 	return nil
+}
+
+// persistentMountPointFn returns where the persistent partition is mounted on
+// the running system, or an empty string when it is not mounted.
+var persistentMountPointFn = func(cfg *sdkConfig.Config) string {
+	parts, _ := partitions.GetAllPartitions(&cfg.Logger)
+	persistent := v1.NewElementalPartitionsFromList(parts).Persistent
+	if persistent == nil {
+		persistent = partitions.GetPartitionViaDM(cfg.Fs, sdkConstants.PersistentLabel)
+	}
+	if persistent == nil {
+		return ""
+	}
+	return persistent.MountPoint
+}
+
+// recordState records an active or a recovery upgrade in the state file on
+// the persistent partition. A single entry upgrade replaces neither, so it is
+// not recorded. A failure is only logged: the upgrade itself is done.
+func (i *UpgradeAction) recordState() {
+	if i.spec.Entry != "" && !i.spec.RecoveryUpgrade() {
+		return
+	}
+	mount := persistentMountPointFn(i.cfg)
+	if mount == "" {
+		i.cfg.Logger.Debug("persistent partition not available, skipping kairos state file update")
+		return
+	}
+	source := i.spec.Active.Source.String()
+	var err error
+	if i.spec.RecoveryUpgrade() {
+		err = agentState.RecordRecoveryUpgrade(i.cfg.Fs, mount, source, time.Now)
+	} else {
+		err = agentState.RecordActiveUpgrade(i.cfg.Fs, mount, source, time.Now)
+	}
+	if err != nil {
+		i.cfg.Logger.Warnf("failed to update kairos state file: %s", err)
+	}
 }
 
 // writeArtifacts puts the new artifact set on the already RW mounted ESP. It
