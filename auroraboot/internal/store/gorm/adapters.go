@@ -58,6 +58,9 @@ func (a *NodeStoreAdapter) AdvanceReset(ctx context.Context, nodeID string, from
 func (a *NodeStoreAdapter) StampResetProgress(ctx context.Context, nodeID string) (bool, error) {
 	return a.S.StampResetProgress(ctx, nodeID)
 }
+func (a *NodeStoreAdapter) RecordAttestation(ctx context.Context, nodeID string, att store.NodeAttestation) (bool, error) {
+	return a.S.RecordAttestation(ctx, nodeID, att)
+}
 func (a *NodeStoreAdapter) FailResetBefore(ctx context.Context, nodeID string, deadline time.Time) (bool, error) {
 	return a.S.FailResetBefore(ctx, nodeID, deadline)
 }
