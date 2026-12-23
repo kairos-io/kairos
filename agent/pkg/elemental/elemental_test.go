@@ -618,6 +618,72 @@ var _ = Describe("Elemental", Label("elemental"), func() {
 				Expect(el.PartitionAndFormatDevice(install)).To(Succeed())
 			})
 		})
+		Describe("device-mapper target", func() {
+			var restoreLabel func()
+			var restoreDM func()
+
+			BeforeEach(func() {
+				restoreDM = func() {}
+				restoreLabel = elemental.SetPartLabelDevice(func(name string) (string, error) {
+					return "/dev/" + name, nil
+				})
+				install.PartTable = sdkConstants.GPT
+				install.Firmware = sdkConstants.BIOS
+				Expect(install.Partitions.SetFirmwarePartitions(sdkConstants.BIOS, sdkConstants.GPT)).To(BeNil())
+			})
+
+			AfterEach(func() {
+				restoreDM()
+				restoreLabel()
+			})
+
+			It("creates the partition devices with kpartx after udev settles", func() {
+				restoreDM = elemental.SetIsDeviceMapper(func(string) bool { return true })
+				Expect(el.PartitionAndFormatDevice(install)).To(Succeed())
+				Expect(runner.Cmds()).To(ContainElements(
+					[]string{"udevadm", "settle"},
+					[]string{"kpartx", "-a", install.Target},
+				))
+				cmds := runner.Cmds()
+				kpartx := -1
+				for idx, cmd := range cmds {
+					if len(cmd) > 0 && cmd[0] == "kpartx" {
+						kpartx = idx
+					}
+				}
+				Expect(kpartx).To(BeNumerically(">", 0))
+				Expect(kpartx).To(BeNumerically("<", len(cmds)-1))
+				Expect(cmds[kpartx-1]).To(Equal([]string{"udevadm", "settle"}))
+				Expect(cmds[kpartx+1]).To(Equal([]string{"udevadm", "settle"}))
+				for _, cmd := range cmds[:kpartx] {
+					Expect(cmd[0]).ToNot(HavePrefix("mkfs"))
+				}
+			})
+
+			It("fails when kpartx fails", func() {
+				restoreDM = elemental.SetIsDeviceMapper(func(string) bool { return true })
+				runner.SideEffect = func(cmd string, args ...string) ([]byte, error) {
+					if cmd == "kpartx" {
+						return []byte("device busy"), errors.New("exit status 1")
+					}
+					return []byte{}, nil
+				}
+				err := el.PartitionAndFormatDevice(install)
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring("device-mapper disk " + install.Target))
+				for _, cmd := range runner.Cmds() {
+					Expect(cmd[0]).ToNot(HavePrefix("mkfs"))
+				}
+			})
+
+			It("does not run kpartx on another disk", func() {
+				restoreDM = elemental.SetIsDeviceMapper(func(string) bool { return false })
+				Expect(el.PartitionAndFormatDevice(install)).To(Succeed())
+				for _, cmd := range runner.Cmds() {
+					Expect(cmd[0]).ToNot(Equal("kpartx"))
+				}
+			})
+		})
 		It("Preserves PARTLABEL on an extra partition when persistent has a fixed size (kairos-io/kairos#4257)", func() {
 			// Re-create a bigger backing file: the default 2GiB one is not
 			// large enough to hold the state/recovery defaults plus a fixed
