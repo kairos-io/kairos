@@ -1,10 +1,12 @@
 package state
 
 import (
+	"compress/gzip"
 	"encoding/binary"
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	internalUtils "github.com/kairos-io/kairos/v4/immucore/internal/utils"
 )
@@ -26,6 +28,12 @@ var gptSectorSizes = []int64{512, 4096}
 // that, so anything past this is a corrupt header rather than a real table.
 const maxGPTEntries = 1024
 
+// requireSignaturesParam is the sysfs node dm-verity registers when it loads.
+const requireSignaturesParam = "/sys/module/dm_verity/parameters/require_signatures"
+
+// kernelConfigGz is where a kernel built with IKCONFIG_PROC publishes its config.
+const kernelConfigGz = "/proc/config.gz"
+
 // veritySignatureTypes holds the GPT partition type GUIDs systemd gives a
 // verity signature partition, for the architectures Kairos builds. The values
 // come from SD_GPT_{ROOT,USR}_{X86_64,ARM64,RISCV64}_VERITY_SIG in systemd's
@@ -43,13 +51,17 @@ var veritySignatureTypes = map[string]bool{
 }
 
 // hasUnverifiableSignature reports whether path carries a verity signature
-// that this boot has no certificate to check.
+// that this boot cannot check, and the kernel requires signatures.
 //
 // The certificates live in /run/verity.d, and they are written by ExtractCerts
 // (immucore/pkg/state/steps_uki.go) out of the Secure Boot EFI variables.
 // Only the UKI boot graph registers that step (immucore/pkg/dag/dag_uki_boot.go),
-// so on a GRUB boot the directory is never populated and the kernel has nothing
-// to check a signature against. dm-verity then refuses the activation:
+// so on a GRUB boot the directory is never populated.
+//
+// A signed image on GRUB activates without the signature when the kernel
+// allows unsigned verity and the policy allows verity, as root=verity+absent
+// does. It fails only when the kernel requires signatures for dm-verity
+// devices, because dm-verity then refuses the activation:
 //
 //	device-mapper: table: 252:0: verity: Root hash verification failed (-ENOKEY)
 //
@@ -73,7 +85,80 @@ func hasUnverifiableSignature(isUKI bool, path string) bool {
 			Msg("Could not read the partition table of an extension, leaving it enabled")
 		return false
 	}
-	return signed
+	if !signed {
+		return false
+	}
+	return doesKernelRequireVeritySignatures()
+}
+
+// doesKernelRequireVeritySignatures is a package variable so tests can
+// simulate a kernel that enforces signatures.
+var doesKernelRequireVeritySignatures = kernelRequiresVeritySignatures
+
+// kernelRequiresVeritySignatures reports whether this kernel refuses dm-verity
+// devices without a root hash signature.
+//
+// dm-verity is usually a module that is not loaded this early, so its
+// effective parameter is not in sysfs yet. Loading it here is harmless: it
+// registers the target and creates no device. dracut pulls dm-verity into the
+// initramfs through its systemd-sysext and systemd-veritysetup modules.
+//
+// If the module cannot be loaded, fall back to the kernel command line and
+// then the kernel config, and finally to the Linux default (off).
+func kernelRequiresVeritySignatures() bool {
+	if _, err := internalUtils.CommandWithPath("modprobe dm-verity"); err != nil {
+		internalUtils.KLog.Logger.Debug().Err(err).Msg("Could not load dm-verity to read require_signatures")
+	}
+
+	if value, err := os.ReadFile(requireSignaturesParam); err == nil {
+		return paramValueIsTrue(string(value))
+	}
+
+	if cmdline, err := os.ReadFile(internalUtils.GetHostProcCmdline()); err == nil {
+		for _, arg := range strings.Fields(string(cmdline)) {
+			if value, ok := strings.CutPrefix(arg, "dm_verity.require_signatures="); ok && paramValueIsTrue(value) {
+				return true
+			}
+		}
+	}
+
+	return kernelConfigForcesVeritySignatures()
+}
+
+func paramValueIsTrue(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "1", "y", "yes", "true", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+// kernelConfigForcesVeritySignatures is best effort: /proc/config.gz exists
+// only when the kernel was built with IKCONFIG_PROC.
+func kernelConfigForcesVeritySignatures() bool {
+	f, err := os.Open(kernelConfigGz)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+
+	zr, err := gzip.NewReader(f)
+	if err != nil {
+		return false
+	}
+	defer zr.Close()
+
+	b, err := io.ReadAll(zr)
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if strings.TrimSpace(line) == "CONFIG_DM_VERITY_VERIFY_ROOTHASH_SIG_FORCE=y" {
+			return true
+		}
+	}
+	return false
 }
 
 // carriesVeritySignature reports whether the disk image at path has a verity
