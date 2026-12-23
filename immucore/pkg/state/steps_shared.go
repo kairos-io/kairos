@@ -734,11 +734,11 @@ func extensionPolicyChecker(isUKI bool) func(path string) bool {
 // actually set up.
 //
 // Satisfying the image policy is necessary but not sufficient. The policy is
-// an overlap test, so an image that is verity and signed satisfies the verity
-// policy a GRUB boot enforces, and then fails to activate for want of a
-// certificate. Both questions have to be asked, because systemd-sysext
-// refreshes all or nothing and one image it cannot set up stops every other
-// extension from merging. kairos-io/kairos#5004.
+// an overlap test, so a signed verity image satisfies the verity policy a
+// GRUB boot enforces. It fails only when the kernel requires signatures for
+// dm-verity devices (dm_verity.require_signatures), which costs the node
+// every extension because a systemd-sysext refresh is all or nothing.
+// kairos-io/kairos#5004.
 func activatableExtensionCheck(isUKI bool, satisfiesPolicy func(isUKI bool, path string) bool) func(path string) bool {
 	return func(path string) bool {
 		if !satisfiesPolicy(isUKI, path) {
@@ -746,7 +746,7 @@ func activatableExtensionCheck(isUKI bool, satisfiesPolicy func(isUKI bool, path
 		}
 		if hasUnverifiableSignature(isUKI, path) {
 			internalUtils.KLog.Logger.Warn().Str("src", path).
-				Msg("Extension carries a verity signature this boot has no certificate to check, skipping")
+				Msg("Extension carries a verity signature and this kernel requires signatures, skipping")
 			return false
 		}
 		return true
