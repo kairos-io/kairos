@@ -1148,9 +1148,23 @@ func (e Elemental) FindKernelInitrd(rootDir string) (kernel string, initrd strin
 	return kernel, initrd, nil
 }
 
-// DeactivateDevice deactivates unmounted the block devices present within the system.
+// DeactivateDevices deactivates unmounted the block devices present within the system.
 // Useful to deactivate LVM volumes, if any, related to the target device.
-func (e Elemental) DeactivateDevices() error {
+//
+// A device-mapper target (a multipath map, for example) is the one device that
+// must stay: blkdeactivate removes every map it can, the target included, and
+// the install would then stop at a disk that no longer exists. For such a target
+// only the partition maps of an earlier install are removed.
+func (e Elemental) DeactivateDevices(target string) error {
+	if target != "" && isDeviceMapper(target) {
+		e.config.Logger.Infof("%s is a device-mapper disk, not running blkdeactivate as it would remove it", target)
+		out, err := e.config.Runner.Run("kpartx", "-d", target)
+		if err != nil {
+			// Nothing to remove on a blank disk; a busy partition shows up when partitioning.
+			e.config.Logger.Debugf("kpartx -d %s: %s: %s", target, err, string(out))
+		}
+		return nil
+	}
 	out, err := e.config.Runner.Run(
 		"blkdeactivate", "--lvmoptions", "retry,wholevg",
 		"--dmoptions", "force,retry", "--errors",

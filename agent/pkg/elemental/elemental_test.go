@@ -1933,12 +1933,27 @@ var _ = Describe("Elemental", Label("elemental"), func() {
 	Describe("DeactivateDevices", Label("blkdeactivate"), func() {
 		It("calls blkdeactivat", func() {
 			el := elemental.NewElemental(config)
-			err := el.DeactivateDevices()
+			err := el.DeactivateDevices("/dev/sda")
 			Expect(err).ShouldNot(HaveOccurred())
 			Expect(runner.CmdsMatch([][]string{{
 				"blkdeactivate", "--lvmoptions", "retry,wholevg",
 				"--dmoptions", "force,retry", "--errors",
 			}})).To(BeNil())
+		})
+		It("keeps a device-mapper target alive instead of calling blkdeactivate", func() {
+			defer elemental.SetIsDeviceMapper(func(string) bool { return true })()
+			el := elemental.NewElemental(config)
+			Expect(el.DeactivateDevices("/dev/mapper/mpatha")).To(Succeed())
+			Expect(runner.CmdsMatch([][]string{{"kpartx", "-d", "/dev/mapper/mpatha"}})).To(BeNil())
+		})
+		It("does not fail on a device-mapper target when kpartx -d fails", func() {
+			defer elemental.SetIsDeviceMapper(func(string) bool { return true })()
+			runner.ReturnError = errors.New("kpartx failure")
+			el := elemental.NewElemental(config)
+			Expect(el.DeactivateDevices("/dev/mapper/mpatha")).To(Succeed())
+			for _, cmd := range runner.Cmds() {
+				Expect(cmd[0]).ToNot(Equal("blkdeactivate"))
+			}
 		})
 	})
 })
