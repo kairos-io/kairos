@@ -173,6 +173,45 @@ func (s *Store) BatchBusyNodes(ctx context.Context, nodeIDs []string) ([]string,
 	return busy, err
 }
 
+// BatchRebootingNodes returns the IDs among nodeIDs, in their order, that have
+// an upgrade, reset or reboot command Pending, Delivered or Running and not
+// expired at now, or an upgrade pending or a reset pending or in-progress.
+func (s *Store) BatchRebootingNodes(ctx context.Context, nodeIDs []string, now time.Time) ([]string, error) {
+	if len(nodeIDs) == 0 {
+		return nil, nil
+	}
+	db := s.db.WithContext(ctx)
+	var byCommand []string
+	if err := db.Model(&store.NodeCommand{}).
+		Where("managed_node_id IN ?", nodeIDs).
+		Where("command IN ?", []string{store.CmdUpgrade, store.CmdReset, store.CmdReboot}).
+		Where("phase IN ?", []string{store.CommandPending, store.CommandDelivered, store.CommandRunning}).
+		Where("(expires_at IS NULL OR expires_at > ?)", now).
+		Distinct().Pluck("managed_node_id", &byCommand).Error; err != nil {
+		return nil, err
+	}
+	var byState []string
+	if err := db.Model(&store.ManagedNode{}).
+		Where("id IN ?", nodeIDs).
+		Where("(upgrade_state = ? OR reset_state IN ?)", store.UpgradeStatePending,
+			[]string{store.ResetStatePending, store.ResetStateInProgress}).
+		Pluck("id", &byState).Error; err != nil {
+		return nil, err
+	}
+	found := make(map[string]bool, len(byCommand)+len(byState))
+	for _, id := range append(byCommand, byState...) {
+		found[id] = true
+	}
+	var out []string
+	for _, id := range nodeIDs {
+		if found[id] {
+			out = append(out, id)
+			delete(found, id)
+		}
+	}
+	return out, nil
+}
+
 // BatchAdvance brings one batch up to date at now, in one transaction: it
 // settles node rows from their nodes and commands, times out rebooting nodes
 // past their deadline, stops the batch on a failure when it asks for that,

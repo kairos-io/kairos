@@ -133,6 +133,9 @@ func (a *BatchStoreAdapter) List(ctx context.Context, f store.BatchFilter) ([]*s
 func (a *BatchStoreAdapter) BusyNodes(ctx context.Context, nodeIDs []string) ([]string, error) {
 	return a.S.BatchBusyNodes(ctx, nodeIDs)
 }
+func (a *BatchStoreAdapter) RebootingNodes(ctx context.Context, nodeIDs []string, now time.Time) ([]string, error) {
+	return a.S.BatchRebootingNodes(ctx, nodeIDs, now)
+}
 func (a *BatchStoreAdapter) Advance(ctx context.Context, batchID string, now time.Time) ([]*store.NodeCommand, error) {
 	return a.S.BatchAdvance(ctx, batchID, now)
 }
