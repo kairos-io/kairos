@@ -59,6 +59,16 @@ func run(dryRun bool) (err error) {
 
 	cmdline, _ := os.ReadFile(utils.GetHostProcCmdline())
 	utils.KLog.Logger.Debug().Str("content", string(cmdline)).Msg("cmdline")
+
+	// On a microvm boot immucore is the init of the initramfs. The first
+	// thing it does is assemble the root and start again from inside it, so
+	// that everything below runs in the real root. It only returns here on a
+	// failure.
+	microVMBoot := utils.IsMicroVM()
+	if microVMBoot && !dryRun && !state.MicroVMPivoted() {
+		utils.KLog.Logger.Info().Msg("Booting as a microvm guest: assembling the root.")
+		return state.EnterMicroVMRoot()
+	}
 	g := herd.DAG(herd.EnableInit)
 
 	// Get targets and state
@@ -93,6 +103,12 @@ func run(dryRun bool) (err error) {
 	// kernel with nothing on screen. That path takes the console below.
 	var normalBoot, ukiBoot bool
 	switch {
+	case microVMBoot:
+		// Wins over everything else: the word is only ever set by whoever
+		// composes the command line for a kernel that the virtual machine
+		// monitor loads itself.
+		utils.KLog.Logger.Info().Msg("Booting as a microvm guest.")
+		err = dag.RegisterMicroVM(st, g)
 	case st.InRAM && utils.IsUKI():
 		// Trusted boot in-RAM: the UKI is already the whole system in
 		// RAM, so the regular UKI DAG applies — RegisterUKI keys off
