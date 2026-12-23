@@ -79,6 +79,7 @@ const (
 	RunningStateDir              = "/run/initramfs/cos-state" // TODO: converge this constant with StateDir/RecoveryDir in dracut module from cos-toolkit
 	RunningRecoveryStateDir      = "/run/initramfs/isoscan"   // TODO: converge this constant with StateDir/RecoveryDir in dracut module from cos-toolkit
 	FailInstallationFileSentinel = "/run/cos/fail_installation"
+	FailUpgradeFileSentinel      = "/run/cos/fail_upgrade"
 	ActiveImgName                = "active"
 	PassiveImgName               = "passive"
 	RecoveryImgName              = "recovery"

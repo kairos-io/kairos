@@ -65,3 +65,12 @@ func SetDockerCleanupTimeout(d time.Duration) func() {
 	dockerCleanupTimeout = d
 	return func() { dockerCleanupTimeout = prev }
 }
+
+// SetRegisterChallengeClockForTest replaces the clock of the register TPM
+// challenges, so a test can expire one.
+func (h *NodeHandler) SetRegisterChallengeClockForTest(now func() time.Time) {
+	h.challenges.now = now
+}
+
+// MaxPendingRegisterChallengesForTest is the cap on pending TPM challenges.
+const MaxPendingRegisterChallengesForTest = maxPendingRegisterChallenges

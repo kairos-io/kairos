@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/kairos-io/kairos/v4/kcrypt/pkg/attestation"
 	sdkConfig "github.com/kairos-io/kairos/v4/sdk/types/config"
 	"gopkg.in/yaml.v3"
 )
@@ -141,6 +142,23 @@ type RegisterRequest struct {
 	OSRelease         map[string]string `json:"osRelease,omitempty"`
 	Addresses         []NodeAddress     `json:"addresses,omitempty"`
 	BootState         string            `json:"bootState,omitempty"`
+	// Attestation is the TPM challenge exchange, sent only by a node with a TPM.
+	Attestation *RegisterAttestation `json:"attestation,omitempty"`
+}
+
+// RegisterAttestation is the TPM part of a register request: Init in the first
+// request, ChallengeID and Proof in the second.
+type RegisterAttestation struct {
+	Init        *attestation.Init  `json:"init,omitempty"`
+	ChallengeID string             `json:"challengeID,omitempty"`
+	Proof       *attestation.Proof `json:"proof,omitempty"`
+}
+
+// RegisterChallengeResponse is the server's 202 answer to a register request
+// that carried an attestation init.
+type RegisterChallengeResponse struct {
+	ChallengeID string `json:"challengeID"`
+	attestation.Challenge
 }
 
 // WSMessage is the envelope for all WebSocket messages.

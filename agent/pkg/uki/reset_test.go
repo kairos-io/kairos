@@ -26,6 +26,7 @@ import (
 	agentConfig "github.com/kairos-io/kairos/v4/agent/pkg/config"
 	"github.com/kairos-io/kairos/v4/agent/pkg/constants"
 	v1 "github.com/kairos-io/kairos/v4/agent/pkg/implementations/spec"
+	"github.com/kairos-io/kairos/v4/agent/pkg/state"
 	fsutils "github.com/kairos-io/kairos/v4/agent/pkg/utils/fs"
 	v1mock "github.com/kairos-io/kairos/v4/agent/tests/mocks"
 	"github.com/kairos-io/kairos/v4/sdk/collector"
@@ -348,7 +349,9 @@ var _ = Describe("Uki reset action", func() {
 		Expect(cloudInit.ExecStages).ToNot(ContainElement(constants.BeforeResetHook))
 	})
 
-	It("resets successfully selecting the active boot entry", func() {
+	// prepareSuccessfulReset lays out an EFI partition the reset can rotate
+	// and select a boot entry on, so Run gets to the end.
+	prepareSuccessfulReset := func() {
 		// uki mode so the boot entry selection goes through systemd-boot
 		Expect(fsutils.MkdirAll(fs, "/proc", constants.DirPerm)).To(Succeed())
 		Expect(fs.WriteFile("/proc/cmdline", []byte("rd.immucore.uki"), os.ModePerm)).To(Succeed())
@@ -389,6 +392,10 @@ var _ = Describe("Uki reset action", func() {
 
 		// recovery artifact to rotate to active in the default UKI dir
 		Expect(fs.WriteFile("/efi/EFI/kairos/recovery.efi", []byte("recovery"), os.ModePerm)).To(Succeed())
+	}
+
+	It("resets successfully selecting the active boot entry", func() {
+		prepareSuccessfulReset()
 
 		spec.FormatPersistent = true
 		spec.FormatOEM = true
@@ -421,5 +428,58 @@ var _ = Describe("Uki reset action", func() {
 		Expect(exists).To(BeTrue())
 		exists, _ = fsutils.Exists(fs, "/efi/EFI/kairos/recovery.efi")
 		Expect(exists).To(BeTrue())
+	})
+
+	Describe("the state file", func() {
+		BeforeEach(func() {
+			prepareSuccessfulReset()
+		})
+
+		It("records the reset on the persistent partition", func() {
+			spec.FormatPersistent = false
+			spec.FormatOEM = false
+			Expect(reset.Run()).To(Succeed())
+			Expect(memLog.String()).ToNot(ContainSubstring("failed to update kairos state file"))
+
+			s, err := state.Load(fs, state.Path(spec.Partitions.Persistent.MountPoint))
+			Expect(err).ToNot(HaveOccurred())
+			Expect(s.LastReset).ToNot(Equal(state.NeverValue))
+			Expect(s.LastResetSource).To(Equal("file:///efi/EFI/Kairos/recovery.efi"))
+		})
+
+		It("keeps first-install across a formatting reset", func() {
+			spec.FormatPersistent = true
+			spec.FormatOEM = false
+			persistentDir := spec.Partitions.Persistent.MountPoint
+			Expect(fsutils.MkdirAll(fs, persistentDir, constants.DirPerm)).To(Succeed())
+			installed := &state.KairosState{
+				FirstInstall:        "2024-01-02T03:04:05Z",
+				FirstInstallSource:  "oci:quay.io/kairos/test:v1",
+				LastActiveUpgrade:   state.NeverValue,
+				LastRecoveryUpgrade: state.NeverValue,
+				LastReset:           state.NeverValue,
+			}
+			Expect(installed.Save(fs, state.Path(persistentDir))).To(Succeed())
+
+			// mkfs wipes whatever was on the partition.
+			sideEffect := runner.SideEffect
+			runner.SideEffect = func(cmd string, args ...string) ([]byte, error) {
+				if cmd == "mkfs.ext4" && slices.Contains(args, spec.Partitions.Persistent.Path) {
+					Expect(fs.RemoveAll(persistentDir)).To(Succeed())
+				}
+				if sideEffect != nil {
+					return sideEffect(cmd, args...)
+				}
+				return nil, nil
+			}
+
+			Expect(reset.Run()).To(Succeed())
+
+			s, err := state.Load(fs, state.Path(persistentDir))
+			Expect(err).ToNot(HaveOccurred())
+			Expect(s.FirstInstall).To(Equal(installed.FirstInstall))
+			Expect(s.FirstInstallSource).To(Equal(installed.FirstInstallSource))
+			Expect(s.LastReset).ToNot(Equal(state.NeverValue))
+		})
 	})
 })

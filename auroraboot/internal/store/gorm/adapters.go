@@ -58,6 +58,9 @@ func (a *NodeStoreAdapter) AdvanceReset(ctx context.Context, nodeID string, from
 func (a *NodeStoreAdapter) StampResetProgress(ctx context.Context, nodeID string) (bool, error) {
 	return a.S.StampResetProgress(ctx, nodeID)
 }
+func (a *NodeStoreAdapter) RecordAttestation(ctx context.Context, nodeID string, att store.NodeAttestation) (bool, error) {
+	return a.S.RecordAttestation(ctx, nodeID, att)
+}
 func (a *NodeStoreAdapter) FailResetBefore(ctx context.Context, nodeID string, deadline time.Time) (bool, error) {
 	return a.S.FailResetBefore(ctx, nodeID, deadline)
 }
@@ -91,6 +94,9 @@ func (a *CommandStoreAdapter) MarkDelivered(ctx context.Context, ids []string) e
 }
 func (a *CommandStoreAdapter) ClaimForDelivery(ctx context.Context, id string) (bool, error) {
 	return a.S.ClaimForDelivery(ctx, id)
+}
+func (a *CommandStoreAdapter) ReleaseClaim(ctx context.Context, id string) (bool, error) {
+	return a.S.ReleaseClaim(ctx, id)
 }
 func (a *CommandStoreAdapter) UpdateStatus(ctx context.Context, id string, phase string, result string) error {
 	return a.S.UpdateStatus(ctx, id, phase, result)

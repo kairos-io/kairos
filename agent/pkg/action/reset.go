@@ -312,11 +312,15 @@ func (r *ResetAction) preservePersistent(persistent *sdkPartitions.Partition) fu
 }
 
 func (r *ResetAction) recordState() {
-	source := r.spec.Active.Source.String()
-	persistent := r.spec.Partitions.Persistent
+	RecordResetState(r.cfg, r.spec.Partitions.Persistent, r.spec.Active.Source.String())
+}
+
+// RecordResetState records a reset from source in the state file on the
+// persistent partition. A failure is only logged: by now the reset is done.
+func RecordResetState(cfg *sdkConfig.Config, persistent *sdkPartitions.Partition, source string) {
 	if persistent == nil {
-		if err := state.RecordReset(r.cfg.Fs, cnst.PersistentDir, source, time.Now); err != nil {
-			r.cfg.Logger.Warnf("failed to update kairos state file: %s", err)
+		if err := state.RecordReset(cfg.Fs, cnst.PersistentDir, source, time.Now); err != nil {
+			cfg.Logger.Warnf("failed to update kairos state file: %s", err)
 		}
 		return
 	}
@@ -324,10 +328,10 @@ func (r *ResetAction) recordState() {
 	// Recovery boots without persistent mounted and usually without a mount
 	// point for it, so mount it for the write. Otherwise the state file lands
 	// on the recovery rootfs, which is discarded on reboot.
-	err := withPersistentMounted(r.cfg, persistent, func(root string) error {
-		return state.RecordReset(r.cfg.Fs, root, source, time.Now)
+	err := withPersistentMounted(cfg, persistent, func(root string) error {
+		return state.RecordReset(cfg.Fs, root, source, time.Now)
 	})
 	if err != nil {
-		r.cfg.Logger.Warnf("failed to update kairos state file: %s", err)
+		cfg.Logger.Warnf("failed to update kairos state file: %s", err)
 	}
 }
