@@ -3,6 +3,7 @@ package phonehome
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -488,12 +489,12 @@ var _ = Describe("handleUpgrade, extensions bundle", func() {
 	allowExtension := func(string) bool { return true }
 
 	upgrade := func(cmd CommandData) (string, error) {
-		return handleUpgrade(context.Background(), cmd, "", "", nil, 0, 0, allowExtension)
+		return handleUpgrade(context.Background(), cmd, http.DefaultClient, "", "", nil, 0, 0, allowExtension)
 	}
 
 	// upgradeWithPolicy runs the same handler under an arbitrary policy.
 	upgradeWithPolicy := func(cmd CommandData, isAllowed func(string) bool) (string, error) {
-		return handleUpgrade(context.Background(), cmd, "", "", nil, 0, 0, isAllowed)
+		return handleUpgrade(context.Background(), cmd, http.DefaultClient, "", "", nil, 0, 0, isAllowed)
 	}
 
 	BeforeEach(func() {

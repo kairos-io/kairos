@@ -35,6 +35,7 @@ var _ = Describe("LoadFromCollector", func() {
 			"allowed_commands":                 []interface{}{"exec", "reboot"},
 			"artifact_download_retries":        7,
 			"artifact_download_retry_interval": "2s",
+			"ca_cert":                          "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
 		})
 
 		cfg, ok, err := phonehome.LoadFromCollector(c)
@@ -48,6 +49,7 @@ var _ = Describe("LoadFromCollector", func() {
 		Expect(cfg.AllowedCommands).To(ConsistOf("exec", "reboot"))
 		Expect(cfg.ArtifactDownloadRetries).To(Equal(7))
 		Expect(cfg.ArtifactDownloadRetryInterval).To(Equal(2 * time.Second))
+		Expect(cfg.CACert).To(Equal("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"))
 	})
 
 	It("withholds the extension command from the default policy", func() {
