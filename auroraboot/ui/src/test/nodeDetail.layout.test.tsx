@@ -278,4 +278,45 @@ describe("NodeDetail layout", () => {
     expect(within(timeline).getAllByRole("listitem")).toHaveLength(1);
     expect(within(timeline).getByText("upgrade")).toBeInTheDocument();
   });
+
+  it("keeps long command rows inside the Commands card", async () => {
+    // jsdom has no layout, so this checks the classes that stop a long
+    // unbreakable args string or error line from widening the list.
+    const commands = [
+      {
+        id: "c1",
+        managedNodeID: NODE_ID,
+        command: "exec",
+        args: { command: "echo " + "a".repeat(300) },
+        phase: "Completed",
+        result: "ok",
+        expiresAt: null,
+        deliveredAt: null,
+        completedAt: null,
+        createdAt: "2026-08-28T09:00:00Z",
+      },
+      {
+        id: "c2",
+        managedNodeID: NODE_ID,
+        command: "exec",
+        args: { command: "kairos-agent-phonehome --version" },
+        phase: "Failed",
+        result: "exit status 127",
+        expiresAt: null,
+        deliveredAt: null,
+        completedAt: null,
+        createdAt: "2026-08-28T08:00:00Z",
+      },
+    ];
+    vi.stubGlobal("fetch", mockFetch({ commands }).fn);
+    renderPage();
+    await screen.findByRole("heading", { name: "edge-01" });
+
+    const timeline = await screen.findByRole("list", { name: "Commands" });
+    expect(timeline).toHaveClass("min-w-0");
+    for (const item of within(timeline).getAllByRole("listitem")) {
+      expect(item).toHaveClass("min-w-0");
+    }
+    expect(within(timeline).getByText("exit status 127")).toHaveClass("break-words");
+  });
 });
