@@ -3,6 +3,7 @@ package phonehome
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -76,6 +77,11 @@ type Client struct {
 	cfg         *Config
 	credentials *Credentials
 	httpClient  *http.Client
+	// tlsCfg is what every connection to the server uses; nil means the
+	// system's authorities. tlsErr is set instead when phonehome.ca_cert is
+	// unusable, and stops the client from connecting at all.
+	tlsCfg      *tls.Config
+	tlsErr      error
 	credPath    string
 	machineIDFn func() string
 	cmdHandler  CommandHandler
@@ -131,9 +137,12 @@ func NewClient(cfg *Config, opts ...ClientOption) *Client {
 		cfg.ReconnectBackoff = DefaultReconnectBackoff
 	}
 
+	tlsCfg, tlsErr := cfg.tlsConfig()
 	c := &Client{
 		cfg:        cfg,
-		httpClient: &http.Client{Timeout: 30 * time.Second},
+		httpClient: newHTTPClient(tlsCfg, 30*time.Second),
+		tlsCfg:     tlsCfg,
+		tlsErr:     tlsErr,
 		credPath:   DefaultCredentialsPath,
 		machineIDFn: func() string {
 			data, err := os.ReadFile("/etc/machine-id")
@@ -156,6 +165,9 @@ func NewClient(cfg *Config, opts ...ClientOption) *Client {
 // Register contacts the server to register this node. Stores credentials locally.
 // If credentials already exist on disk, they are loaded and registration is skipped.
 func (c *Client) Register(ctx context.Context) error {
+	if c.tlsErr != nil {
+		return c.tlsErr
+	}
 	// Try loading existing credentials
 	if creds, err := c.loadCredentials(); err == nil {
 		c.credentials = creds
@@ -325,6 +337,9 @@ func (c *Client) Connect(ctx context.Context) error {
 // could not reach from a session the server ended, which are the same error
 // to everyone else.
 func (c *Client) connect(ctx context.Context) (bool, error) {
+	if c.tlsErr != nil {
+		return false, c.tlsErr
+	}
 	if c.credentials == nil {
 		return false, fmt.Errorf("not registered")
 	}
@@ -334,7 +349,9 @@ func (c *Client) connect(ctx context.Context) (bool, error) {
 		return false, err
 	}
 
-	conn, resp, err := websocket.DefaultDialer.DialContext(ctx, wsURL.String(), nil)
+	dialer := *websocket.DefaultDialer
+	dialer.TLSClientConfig = c.tlsCfg
+	conn, resp, err := dialer.DialContext(ctx, wsURL.String(), nil)
 	if err != nil {
 		return false, fmt.Errorf("websocket dial: %w%s", err, handshakeDetail(resp))
 	}
@@ -423,6 +440,11 @@ func (c *Client) Run(ctx context.Context) error {
 	c.mu.Lock()
 	c.stopCancel = cancel
 	c.mu.Unlock()
+
+	// A configuration the client can't use won't get better by retrying.
+	if c.tlsErr != nil {
+		return c.tlsErr
+	}
 
 	// Retry registration with backoff until successful or context cancelled
 	regBackoff := c.cfg.ReconnectBackoff
