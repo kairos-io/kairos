@@ -1663,7 +1663,9 @@ jobs:
             # tries to write. Reclaim ownership before the loop.
             sudo chown -R "$(id -u):$(id -g)" artifacts
             for f in "${files[@]}"; do
-              sha256sum "$f" | tee "${f}.sha256"
+              # Run from inside artifacts/ so the file records the bare
+              # name and `sha256sum --check` works next to the download.
+              (cd artifacts && sha256sum "$(basename "$f")") | tee "${f}.sha256"
             done
           else
             echo "ℹ️  No artifact files found to checksum"
@@ -2133,7 +2135,7 @@ jobs:
           SUBJECTS: ${{ runner.temp }}/artifact-subjects.txt
         run: |
           set -euo pipefail
-          cat checksums/*.sha256 | sed 's#  artifacts/#  #' > "$SUBJECTS"
+          cat checksums/*.sha256 > "$SUBJECTS"
           cat "$SUBJECTS"
           first="$(basename "$(ls checksums/*.sha256 | head -n1)" .sha256)"
           echo "checksums=$SUBJECTS" >> "$GITHUB_OUTPUT"
