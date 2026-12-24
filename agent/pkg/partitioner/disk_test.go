@@ -152,7 +152,7 @@ var _ = ginkgo.Describe("Disk", ginkgo.Label("disk"), func() {
 			img := createDiskImage(100)
 			roDisk, err := diskfs.Open(img, diskfs.WithOpenMode(diskfs.ReadOnly))
 			Expect(err).ToNot(HaveOccurred())
-			d := &Disk{roDisk, log}
+			d := &Disk{Disk: roDisk, logger: log}
 
 			parts := partitions.PartitionList{
 				{Name: "oem", FilesystemLabel: sdkConstants.OEMLabel, Size: 10, FS: "ext4"},
