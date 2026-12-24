@@ -33,7 +33,7 @@
 
 # ---------------------------------------------------------------------------
 # no-fix-available -- no fixed version published upstream.
-# All reached transitively through provider-kairos except x/crypto.
+# All reached transitively through provider-kairos.
 # ---------------------------------------------------------------------------
 
 [[IgnoredVulns]]
@@ -46,47 +46,3 @@ id = "GHSA-q7pp-wcgr-pffx"
 ignoreUntil = 2027-02-08
 reason = "no-fix-available: CVE-2023-36308, github.com/disintegration/imaging. No fixed version published; upstream is effectively unmaintained."
 
-[[IgnoredVulns]]
-id = "GO-2026-5298"
-ignoreUntil = 2027-02-08
-reason = "no-fix-available: CVE-2026-12681, github.com/google/go-attestation. No fixed version published."
-
-[[IgnoredVulns]]
-id = "GO-2026-4736"
-ignoreUntil = 2027-02-08
-reason = "no-fix-available: CVE-2026-30405, github.com/osrg/gobgp (v4 4.9.0 in the bundle). No fixed version published, latest is v4.11.0. Re-checked 2026-11-10."
-
-[[IgnoredVulns]]
-id = "GO-2026-5932"
-ignoreUntil = 2026-11-24
-reason = "prerelease-only-fix: golang.org/x/crypto/openpgp. Fixed only in the untagged x/crypto commit 2f1f834330b2 (0.58.1-0.20261009181718); no tagged release after v0.58.0 yet. Bump x/crypto once a release is tagged."
-
-
-# ---------------------------------------------------------------------------
-# major-upgrade-required -- fixed only in a new major version.
-# ---------------------------------------------------------------------------
-
-# provider-kairos links labstack/echo/v4 v4.16.1. Both advisories are fixed
-# only in echo v5 (no v4 release carries the fix), so clearing them means
-# moving provider-kairos to echo/v5. Same advisories as AuroraBoot, tracked
-# in https://github.com/kairos-io/kairos/issues/5763.
-[[IgnoredVulns]]
-id = "GHSA-246p-cpwv-v3jq"
-ignoreUntil = 2026-12-03
-reason = "major-upgrade-required: labstack/echo/v4 RealIP() trusts client X-Forwarded-For/X-Real-IP when no IPExtractor is set; fixed only in echo v5.1.0. In the bundle via provider-kairos (echo/v4 v4.16.1). Tracking: kairos-io/kairos#5763. AuroraBoot (auroraboot/) is not affected: pkg/server sets Echo#IPExtractor to the TCP peer, or to X-Forwarded-For from --trusted-proxy ranges only."
-
-[[IgnoredVulns]]
-id = "GHSA-99jh-6h7p-pp36"
-ignoreUntil = 2026-12-03
-reason = "major-upgrade-required: labstack/echo/v4 middleware.Proxy issue, fixed only in echo v5.4.0. In the bundle via provider-kairos (echo/v4 v4.16.1). Tracking: kairos-io/kairos#5763. AuroraBoot (auroraboot/) does not use middleware.Proxy or ProxyWithConfig, so it does not reach the vulnerable code."
-
-# minimatch globparts amplification DoS in auroraboot/ui. Every release below
-# 11.0.1 is affected, but eslint, @eslint/config-array and @typescript-eslint
-# pin it to ^10, so no update they accept clears it. It is a dev dependency of
-# the UI lint toolchain only (auroraboot/ui/package-lock.json, "dev": true):
-# the globs come from our own eslint config, not from users, and it is not in
-# the built UI. Drop this once eslint accepts minimatch 11.
-[[IgnoredVulns]]
-id = "GHSA-g3hv-75wg-m249"
-ignoreUntil = 2026-11-30
-reason = "major-upgrade-required: minimatch below 11.0.1 globparts DoS; eslint and typescript-eslint pin ^10, so no compatible fix. Dev-only lint dependency of auroraboot/ui with repo-controlled globs, not shipped. Re-evaluate before expiry."

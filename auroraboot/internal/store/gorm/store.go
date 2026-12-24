@@ -374,6 +374,20 @@ func (s *Store) updateNodeColumns(ctx context.Context, id string, n *store.Manag
 	return nil
 }
 
+// RecordAttestation implements store.NodeStore.
+func (s *Store) RecordAttestation(ctx context.Context, nodeID string, att store.NodeAttestation) (bool, error) {
+	n := &store.ManagedNode{}
+	att.ApplyTo(n)
+	res := s.db.WithContext(ctx).Model(&store.ManagedNode{}).
+		Where("id = ? AND (tpm_hash = '' OR tpm_hash IS NULL OR tpm_hash = ?)", nodeID, att.TPMHash).
+		Select("tpm_hash", "ek_public_key", "pcr_values", "attested_at").
+		Updates(n)
+	if res.Error != nil {
+		return false, res.Error
+	}
+	return res.RowsAffected == 1, nil
+}
+
 func (s *Store) UpdatePhase(ctx context.Context, id string, phase string) error {
 	return s.db.WithContext(ctx).Model(&store.ManagedNode{}).Where("id = ?", id).Update("phase", phase).Error
 }
@@ -637,7 +651,7 @@ func (s *Store) AdvanceUpgrade(ctx context.Context, nodeID string, fromStates []
 // no reboot in the first place.
 func (s *Store) SettleAfterReboot(ctx context.Context, nodeID, bootState string, bootedAt time.Time) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := lockNodes(tx, []string{nodeID}); err != nil {
+		if err := lockNode(tx, nodeID); err != nil {
 			return err
 		}
 		var n store.ManagedNode
@@ -847,6 +861,23 @@ func (s *Store) ClaimForDelivery(ctx context.Context, id string) (bool, error) {
 	return res.RowsAffected == 1, nil
 }
 
+// ReleaseClaim moves a Delivered command back to Pending and clears
+// delivered_at, for a claim whose push never reached the node. The phase
+// predicate makes it a compare-and-set like ClaimForDelivery: a command the
+// node has already reported Running, Completed or Failed is left alone.
+func (s *Store) ReleaseClaim(ctx context.Context, id string) (bool, error) {
+	res := s.db.WithContext(ctx).Model(&store.NodeCommand{}).
+		Where("id = ? AND phase = ?", id, store.CommandDelivered).
+		Updates(map[string]any{
+			"phase":        store.CommandPending,
+			"delivered_at": nil,
+		})
+	if res.Error != nil {
+		return false, res.Error
+	}
+	return res.RowsAffected == 1, nil
+}
+
 // UpdateStatus records a command's phase and result. A command that does not
 // exist surfaces as store.ErrCommandNotFound, one that already ended in
 // another terminal phase as store.ErrCommandTerminal.
@@ -960,6 +991,19 @@ func (s *Store) ListByNode(ctx context.Context, nodeID string) ([]*store.NodeCom
 		return nil, err
 	}
 	return cmds, nil
+}
+
+// lockNode locks one node row for a transaction that reads it before it
+// writes. On PostgreSQL that is lockNodes. On SQLite its first statement is a
+// no-op UPDATE of the row, which takes the database write lock before the
+// transaction reads anything: under WAL a transaction that read first fails
+// its write with "database is locked" (SQLITE_BUSY_SNAPSHOT) when another
+// connection committed in between, and busy_timeout does not retry it.
+func lockNode(tx *gorm.DB, id string) error {
+	if tx.Dialector.Name() == "sqlite" {
+		return tx.Exec("UPDATE managed_nodes SET id = id WHERE id = ?", id).Error
+	}
+	return lockNodes(tx, []string{id})
 }
 
 // lockNodes takes the row locks of the given nodes, in id order, before a

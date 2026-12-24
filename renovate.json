@@ -124,6 +124,13 @@
       "enabled": false
     },
     {
+      "description": "Files that updatecli bumps together with their checksums (see .updatecli/). Renovate would open a competing pull request that moves only the version, and the checksum check would then fail.",
+      "matchFileNames": [
+        "kairos-init/EDGEVPN_VERSION"
+      ],
+      "enabled": false
+    },
+    {
       "groupName": "repositories",
       "matchPackageNames": [
         "/^quay.io/kairos/packages*/"
@@ -181,6 +188,19 @@
       ],
       "datasourceTemplate": "github-releases",
       "depNameTemplate": "kube-vip/kube-vip",
+      "versioningTemplate": "semver"
+    },
+    {
+      "description": "updatecli-action only moves with its own pin, and the updatecli release it installs is the version: input below it. The updatecli workflow cannot bump that line itself, because GitHub refuses a push from its app token that edits a workflow file.",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/updatecli\\.yaml$/"
+      ],
+      "matchStrings": [
+        "uses: updatecli/updatecli-action@[^\\n]*\\n\\s+with:\\n\\s+version: (?<currentValue>v[0-9]+\\.[0-9]+\\.[0-9]+)"
+      ],
+      "datasourceTemplate": "github-releases",
+      "depNameTemplate": "updatecli/updatecli",
       "versioningTemplate": "semver"
     },
     {

@@ -139,6 +139,10 @@ var BuildUKICmd = cli.Command{
 			Name:  "extension",
 			Usage: "Add an extension by name or name@version, or file://<path> to bake in a .raw image this host already has (repeatable)",
 		},
+		&cli.StringFlag{
+			Name:  "standard-iso",
+			Usage: "Path to a standard installer ISO, built with build-iso from the same OS without Trusted Boot. The ISO output then also carries that installer: legacy BIOS boots it, and on UEFI it has its own boot menu entry and starts on its own when Secure Boot is off. The ISO uses --cloud-config for both installers. Only with --output-type iso",
+		},
 		&cli.StringSliceFlag{
 			Name:  "extensions-catalog",
 			Usage: "Path or URL of an extension catalog, repeatable. Searched in order, the first catalog publishing the name wins. Defaults to the hadron-layers catalog",
@@ -232,6 +236,7 @@ func buildUKIOptions(ctx *cli.Context) (uki.Options, error) {
 		Extensions:              extensionRequests,
 		ExtensionsCatalogs:      ctx.StringSlice("extensions-catalog"),
 		CloudConfig:             cloudConfig,
+		StandardISO:             ctx.String("standard-iso"),
 		Logger:                  &log,
 	}, nil
 }

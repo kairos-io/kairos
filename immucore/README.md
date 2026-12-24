@@ -89,12 +89,41 @@ The immutable rootfs can be configured with the following kernel parameters:
   completely breaks the concept of an immutable root. This is helpful for
   debugging or testing purposes, so changes persist across reboots.
 
+* `image-checksum.verify=none|warn|fail`: Checks the OS image (`active.img`,
+  `passive.img` or `recovery.img`) against the sha256 kairos-agent wrote next to it
+  (`<image>.sha256`), before the image is mounted. `none` (the default) checks nothing
+  and reads nothing. `warn` logs every problem and boots anyway. `fail` stops the boot
+  with a failure screen that names the image, the stored sha256 and the one computed
+  from the image. This is the cmdline spelling of the cloud config key
+  `image-checksum.verify`, like every config key. The agent also copies it to
+  `image-checksum.conf` next to the images, because the cloud config is on the
+  OEM partition, which is mounted after the root image. The cmdline wins over that file.
+  An image without a checksum file (written by an older agent, or with
+  `image-checksum.create` off) is skipped, and so is one whose size or mtime changed
+  since the checksum was written (an older agent replaced it): both are only logged,
+  unless `image-checksum.require=true` is set. With `rd.immucore.debugrw` the
+  checksum file is removed and the check skipped, as the image can change.
+
+* `image-checksum.require=true|false`: With `image-checksum.verify=warn|fail`, an image
+  with no usable checksum (missing or stale) counts as a problem instead of being skipped.
+
+* `image-checksum.verify-timeout=<seconds>`: Time budget for hashing the image at boot
+  (default 60, `0` for no limit). Hashing a big image on a slow disk can take longer
+  than dracut waits for the root device (`rd.retry`, 180 s by default), after which the
+  node reboots, in a loop with `rd.emergency=reboot`. So when the budget runs out immucore
+  stops hashing, logs a warning (image, bytes hashed, time spent) and boots without the
+  check, in `warn` and in `fail` mode. The one exception is `fail` together with
+  `image-checksum.require=true`, where an unchecked image is a failure by definition.
+  Keep it well under `rd.retry` (or raise `rd.retry` if you use `0` or a larger value).
+  Same precedence as the other keys: cmdline, then `image-checksum.conf`, then the default.
+
 * `rd.cos.disable`/`rd.immucore.disable`: This is a boolean option, true if present, false if not.
   It disables the execution of any immutable rootfs module logic at boot.
 
 * `rd.immucore.debug`: Enables debug logging
 
 * `rd.immucore.uki`: Enables UKI booting
+* `rd.immucore.microvm`: Enables the microvm boot mode, for a virtual machine monitor that loads the kernel itself (no firmware, no bootloader). immucore is the init of the initramfs. It mounts the read-only system image named by `root=` (a device path such as `/dev/vda`; `rootfstype=` defaults to `squashfs`) with an overlay on tmpfs, moves into it, runs the `rootfs` and `initramfs` stages there, and starts the init of the image. The initramfs is built from the image by `WriteInitramfs` of `sdk/microvm`: it holds immucore as `/init`, the `/dev/console` and `/dev/null` nodes, and under `/usr/lib/immucore/microvm-modules` the block, image filesystem and overlayfs drivers that the kernel of the image does not have built in, which immucore loads first. The kernel itself needs devtmpfs, tmpfs, sysfs and proc, and the image has to carry an immucore that knows this mode, since the second half of the boot runs it. The sentinel is `/run/cos/microvm_mode`. Nothing persists: there is no OEM or persistent partition in this mode. With `console=ttyS0` as the last console and nothing answering on the serial port, systemd waits about 1 s for replies to its terminal queries: add `systemd.tty.term.console=vt220 systemd.tty.rows.console=24 systemd.tty.columns.console=80`, or leave the console out.
 
 * `rd.immucore.break=<step>`: Stops the boot right before `<step>` and hands the
   console to an interactive shell, like dracut's `rd.break`. The boot resumes

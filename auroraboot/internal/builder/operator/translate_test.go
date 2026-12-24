@@ -308,6 +308,14 @@ var _ = Describe("translateBuildOptions", func() {
 			wantErr: builder.ErrInvalidBuildOptions,
 		},
 		{
+			name: "standard installer rejected",
+			opts: builder.BuildOptions{
+				BaseImage: "quay.io/kairos/ubuntu:v3.6.0",
+				Outputs:   builder.OutputOptions{ISO: true, TrustedBoot: true, StandardInstaller: true},
+			},
+			wantErr: builder.ErrInvalidBuildOptions,
+		},
+		{
 			name: "extensions rejected",
 			opts: builder.BuildOptions{
 				BaseImage:          "quay.io/kairos/ubuntu:v3.6.0",

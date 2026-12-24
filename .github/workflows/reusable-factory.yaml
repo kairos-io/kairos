@@ -347,10 +347,12 @@ on:
         default: false
         description: |
           Generate a throwaway Secure Boot and TPM PCR key set with
-          cmd/test-artifacts and sign trusted boot builds with it instead of
-          keys_dir. The set is uploaded as the <artifact name>.test-keys
-          artifact for one day, so a later job can sign an upgrade image the
-          installed test system accepts. For CI test builds only.
+          `auroraboot genkey` from the selected AuroraBoot image and sign
+          trusted boot builds with it instead of keys_dir. Works for callers
+          in any repository. The set is uploaded as the <artifact
+          name>.test-keys artifact for one day, so a later job can sign an
+          upgrade image the installed test system accepts. For CI test
+          builds only.
 
       generate_test_sysext:
         type: boolean
@@ -362,7 +364,9 @@ on:
           get a signed work extension (signed with the generated keys, so
           generate_test_keys must be true) plus the hello-broke extension
           the image policy rejects; other builds get a verity-only work
-          extension.
+          extension. cmd/test-artifacts is run from the caller's checkout,
+          so only a checkout of kairos-io/kairos can set this; any other
+          caller fails before the image is built.
 
       single_efi_cmdline:
         type: string
@@ -395,14 +399,29 @@ on:
         default: false
         description: "Remove preinstalled packages to free disk space on the runner"
 
+      runs_on:
+        type: string
+        required: false
+        default: ''
+        description: |
+          Runner every job of this workflow runs on, written as a JSON array
+          of runner labels, for example '["self-hosted", "linux", "x64"]'.
+          A runner must carry all the labels to pick up a job. Leave empty
+          to use the GitHub-hosted runners: ubuntu-24.04-arm for the build
+          job when arch is arm64, ubuntu-24.04 otherwise. The labels apply to
+          the build job and the sign job alike, so for an arm64 build they
+          must select an arm64 runner.
+
 # Every job declares the permissions it needs, so nothing is granted by
 # default.
 permissions: {}
 
 jobs:
   build:
+    # No id-token: this job runs the build steps, so it must not hold the
+    # OIDC token Sigstore signs provenance with. The sign job below holds it
+    # and only handles digests and checksums.
     permissions:
-      id-token: write  # OIDC support
       contents: write
       actions: read
       security-events: write
@@ -418,7 +437,13 @@ jobs:
     name: "${{ inputs.custom_job_name_format != '' && inputs.custom_job_name_format || format('{0}-{1}-{2}-{3}{4}{5}',
       inputs.base_image, (inputs.kubernetes_distro != '' && 'standard' || 'core'), inputs.arch, inputs.model,
       (inputs.kubernetes_distro != '' && format('-{0}', inputs.kubernetes_distro) || ''), (inputs.trusted_boot && '-uki' || '')) }}"
-    runs-on: ${{ inputs.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    runs-on: ${{ inputs.runs_on != '' && fromJSON(inputs.runs_on) || (inputs.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04') }}
+    outputs:
+      image_repo: ${{ steps.setup.outputs.image_repo }}
+      image_digest: ${{ steps.image-ref.outputs.digest }}
+      raw_oci_digest: ${{ steps.raw-oci.outputs.digest }}
+      artifact_name: ${{ steps.setup.outputs.artifact_name }}
+      has_checksums: ${{ steps.upload-checksums.outputs.uploaded }}
     steps:
       - name: Release space from worker
         if: inputs.cleanup
@@ -478,6 +503,17 @@ jobs:
           # major version.
           allow-unsafe-pr-checkout: ${{ inputs.caller-vetted-ref || inputs.ref != '' }}
           persist-credentials: false
+
+      - name: Check the test system extensions can be built
+        # The extensions are built by cmd/test-artifacts, which this job runs
+        # from the checkout of the calling repository. Fail here, before the
+        # image is built and pushed, when that checkout does not have it.
+        if: inputs.generate_test_sysext
+        run: |
+          if [[ ! -f cmd/test-artifacts/main.go ]]; then
+            echo "::error::generate_test_sysext needs cmd/test-artifacts from the kairos-io/kairos source, and the checkout of $GITHUB_REPOSITORY does not have it. Build the system extensions in your own workflow and pass their directory as sysext_dir."
+            exit 1
+          fi
 
       - name: Validate inputs and setup Dockerfile
         shell: bash
@@ -772,6 +808,9 @@ jobs:
           if [[ -n "$NAMESPACE" ]]; then
             IMAGE_TAG="$IMAGE_TAG$NAMESPACE/"
           fi
+          # The repository is the image name without its tag. The pushed
+          # image is addressed by digest within it.
+          IMAGE_REPO="${IMAGE_TAG}${REPOSITORY}"
           if [[ -n "$REPOSITORY" ]]; then
             IMAGE_TAG="$IMAGE_TAG$REPOSITORY:"
           fi
@@ -825,6 +864,7 @@ jobs:
           echo "flavor=$FLAVOR" >> $GITHUB_OUTPUT
           echo "flavor_release=$FLAVOR_RELEASE" >> $GITHUB_OUTPUT
           echo "image_tag=$IMAGE_TAG" >> $GITHUB_OUTPUT
+          echo "image_repo=$IMAGE_REPO" >> $GITHUB_OUTPUT
           echo "tag=$TAG" >> $GITHUB_OUTPUT
           echo "artifact_name=$ARTIFACT_NAME" >> $GITHUB_OUTPUT
           echo "keys_dir=$KEYS_DIR" >> $GITHUB_OUTPUT
@@ -886,6 +926,37 @@ jobs:
           username: ${{ secrets.registry_username }}
           password: ${{ secrets.registry_password }}
 
+      # A tag can move between the moment a build starts and the moment the
+      # image is published, so a release build resolves the base image once
+      # and builds from that digest. BuildKit then records the same digest
+      # in the provenance. The tag stays in inputs.base_image, which only
+      # names the image.
+      - name: Pin the base image by digest
+        id: base-image
+        if: inputs.registry_domain != ''
+        shell: bash
+        env:
+          BASE_IMAGE: ${{ inputs.base_image }}
+        run: |
+          set -euo pipefail
+          # Drop a digest first, then a tag, but only from the last path
+          # component, so a registry port (localhost:5000/...) stays.
+          repo="${BASE_IMAGE%%@*}"
+          if [[ "${repo##*/}" == *:* ]]; then
+            repo="${repo%:*}"
+          fi
+          if [[ "$BASE_IMAGE" == *@sha256:* ]]; then
+            digest="sha256:${BASE_IMAGE##*@sha256:}"
+          else
+            digest="$(docker buildx imagetools inspect "$BASE_IMAGE" --format '{{.Manifest.Digest}}')"
+          fi
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::could not resolve $BASE_IMAGE to a sha256 digest (got '$digest')"
+            exit 1
+          fi
+          echo "ref=${repo}@${digest}" >> "$GITHUB_OUTPUT"
+          echo "Base image \`$BASE_IMAGE\` resolved to \`${repo}@${digest}\`" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Download OCI build context
         if: inputs.oci_context_artifact != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
@@ -907,7 +978,15 @@ jobs:
         env:
           INPUTS_OCI_CONTEXT_NAME: ${{ inputs.oci_context_name }}
 
+      # One build produces the image that is scanned, pushed and turned into
+      # the ISO and RAW artifacts, so all of them describe the same bytes.
+      # The image is loaded into the local daemon in both cases. With a
+      # registry it is built into an OCI archive first, which keeps the SBOM
+      # attestation, and nothing is published until the scans have passed
+      # ("Push Kairos image").
       - name: Build Kairos image
+        id: build
+        if: inputs.registry_domain == ''
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
         with:
           context: .
@@ -927,6 +1006,60 @@ jobs:
             TRUSTED_BOOT=${{ inputs.trusted_boot }}
             VERSION=${{ steps.setup.outputs.version }}
             ${{ inputs.build_args }}
+
+      - name: Build Kairos image as an OCI archive
+        id: build-oci
+        if: inputs.registry_domain != ''
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
+        with:
+          context: .
+          file: ${{ env.DOCKERFILE_PATH }}
+          platforms: linux/${{ inputs.arch }}
+          no-cache: ${{ inputs.no_cache }}
+          sbom: ${{ inputs.sbom }}
+          provenance: mode=max
+          outputs: type=oci,dest=${{ runner.temp }}/kairos-image.tar,name=${{ steps.setup.outputs.image_tag }}
+          build-contexts: ${{ inputs.oci_context_artifact != '' && format('{0}=oci-layout://{1}/oci-context/layout', inputs.oci_context_name, runner.temp) || '' }}
+          labels: ${{ inputs.image_labels }}
+          build-args: |
+            BASE_IMAGE=${{ steps.base-image.outputs.ref }}
+            MODEL=${{ inputs.model }}
+            KUBERNETES_VERSION=${{ steps.setup.outputs.kubernetes_version }}
+            KUBERNETES_DISTRO=${{ inputs.kubernetes_distro }}
+            TRUSTED_BOOT=${{ inputs.trusted_boot }}
+            VERSION=${{ steps.setup.outputs.version }}
+            ${{ inputs.build_args }}
+
+      # The digest is read from the archive's index, which is the digest the
+      # registry will report for the pushed image. The image goes into the
+      # local daemon with skopeo, because `docker load` on the classic image
+      # store does not read an OCI archive. Skopeo picks the platform image
+      # from the archive's index and leaves the attestation out of the daemon,
+      # where the scans and AuroraBoot read it. The runner has the
+      # architecture of inputs.arch.
+      - name: Load the built image
+        id: image-ref
+        if: inputs.registry_domain != ''
+        shell: bash
+        env:
+          IMAGE_TAG: ${{ steps.setup.outputs.image_tag }}
+          IMAGE_REPO: ${{ steps.setup.outputs.image_repo }}
+          ARCHIVE: ${{ runner.temp }}/kairos-image.tar
+        run: |
+          set -euo pipefail
+          digest="$(tar -xOf "$ARCHIVE" index.json | jq -er '.manifests | if length == 1 then .[0].digest else error("expected one manifest in index.json") end')"
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::the archive index has no sha256 digest (got '$digest')"
+            exit 1
+          fi
+          skopeo copy "oci-archive:$ARCHIVE" "docker-daemon:$IMAGE_TAG"
+          if ! docker image inspect "$IMAGE_TAG" > /dev/null; then
+            echo "::error::loading the archive did not create the image $IMAGE_TAG"
+            exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "ref=${IMAGE_REPO}@${digest}" >> "$GITHUB_OUTPUT"
+          echo "Built \`$IMAGE_TAG\` as \`$digest\`" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Check for Grype config
         if: inputs.grype || inputs.grype_sarif
@@ -969,7 +1102,7 @@ jobs:
         if: inputs.grype
         id: grype
         continue-on-error: ${{ inputs.security_scan_mode == 'report-only' }}
-        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439  # v7.4.2
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6  # v7.4.3
         with:
           image: ${{ steps.setup.outputs.image_tag }}
           output-format: json
@@ -1164,7 +1297,7 @@ jobs:
       - name: Generate Grype SARIF
         if: inputs.grype_sarif
         continue-on-error: ${{ !inputs.grype_sarif_fail_build }}
-        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439  # v7.4.2
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6  # v7.4.3
         with:
           image: ${{ steps.setup.outputs.image_tag }}
           output-format: sarif
@@ -1204,7 +1337,7 @@ jobs:
       - name: Upload Trivy scan results to GitHub Security tab
         if: inputs.trivy_sarif && hashFiles('trivy.sarif') != ''
         continue-on-error: true
-        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066  # v4.39.3
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934  # v4.39.5
         with:
           sarif_file: 'trivy.sarif'
           category: ${{ steps.setup.outputs.flavor }}-${{ steps.setup.outputs.flavor_release }}-${{ steps.setup.outputs.variant }}-${{ inputs.arch }}-${{ inputs.model }}${{ steps.setup.outputs.k8s }}${{ inputs.trusted_boot && '-uki' || '' }}
@@ -1212,34 +1345,32 @@ jobs:
       - name: Upload Grype scan results to GitHub Security tab
         if: inputs.grype_sarif && hashFiles('grype.sarif') != ''
         continue-on-error: true
-        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066  # v4.39.3
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934  # v4.39.5
         with:
           sarif_file: 'grype.sarif'
           category: ${{ steps.setup.outputs.flavor }}-${{ steps.setup.outputs.flavor_release }}-${{ steps.setup.outputs.variant }}-${{ inputs.arch }}-${{ inputs.model }}${{ steps.setup.outputs.k8s }}${{ inputs.trusted_boot && '-uki' || '' }}
 
-      # The step name no longer promises an SBOM, because `sbom` is now an
-      # input. A step called "with SBOM" that pushed without one would be the
-      # kind of small lie that costs someone an afternoon.
+      # The archive that was scanned and loaded is copied to the registry
+      # as it is, with its attestations and its digest, only now that the
+      # gates have passed. An image that fails them is never published.
+      # skopeo reads the credentials docker/login-action wrote to
+      # ~/.docker/config.json.
       - name: Push Kairos image
         if: inputs.registry_domain != ''
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
-        with:
-          context: .
-          file: ${{ env.DOCKERFILE_PATH }}
-          platforms: linux/${{ inputs.arch }}
-          push: true
-          sbom: ${{ inputs.sbom }}
-          tags: ${{ steps.setup.outputs.image_tag }}
-          build-contexts: ${{ inputs.oci_context_artifact != '' && format('{0}=oci-layout://{1}/oci-context/layout', inputs.oci_context_name, runner.temp) || '' }}
-          labels: ${{ inputs.image_labels }}
-          build-args: |
-            BASE_IMAGE=${{ inputs.base_image }}
-            MODEL=${{ inputs.model }}
-            KUBERNETES_VERSION=${{ steps.setup.outputs.kubernetes_version }}
-            KUBERNETES_DISTRO=${{ inputs.kubernetes_distro }}
-            TRUSTED_BOOT=${{ inputs.trusted_boot }}
-            VERSION=${{ steps.setup.outputs.version }}
-            ${{ inputs.build_args }}
+        shell: bash
+        env:
+          IMAGE_TAG: ${{ steps.setup.outputs.image_tag }}
+          DIGEST: ${{ steps.image-ref.outputs.digest }}
+          ARCHIVE: ${{ runner.temp }}/kairos-image.tar
+        run: |
+          set -euo pipefail
+          skopeo copy --all --preserve-digests "oci-archive:$ARCHIVE" "docker://$IMAGE_TAG"
+          pushed="sha256:$(skopeo inspect --raw "docker://$IMAGE_TAG" | sha256sum | cut -d' ' -f1)"
+          if [[ "$pushed" != "$DIGEST" ]]; then
+            echo "::error::$IMAGE_TAG points at $pushed, not at the built $DIGEST"
+            exit 1
+          fi
+          echo "Pushed \`$IMAGE_TAG\` as \`$DIGEST\`" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Download the AuroraBoot image
         if: inputs.auroraboot_artifact != ''
@@ -1253,73 +1384,83 @@ jobs:
         env:
           AURORABOOT_ARTIFACT: ${{ inputs.auroraboot_artifact }}
           AURORABOOT_VERSION: ${{ inputs.auroraboot_version }}
+          REGISTRY_DOMAIN: ${{ inputs.registry_domain }}
           IMAGE_DIR: ${{ runner.temp }}/auroraboot-image
         run: |
           set -euo pipefail
           if [[ -n "$AURORABOOT_ARTIFACT" ]]; then
             docker load -i "$IMAGE_DIR/auroraboot-image.tar"
             echo "image=auroraboot:ci" >> "$GITHUB_OUTPUT"
+          elif [[ -n "$REGISTRY_DOMAIN" ]]; then
+            # A release build runs the AuroraBoot it resolved, by digest.
+            tagged="quay.io/kairos/auroraboot:$AURORABOOT_VERSION"
+            digest="$(docker buildx imagetools inspect "$tagged" --format '{{.Manifest.Digest}}')"
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::could not resolve $tagged to a sha256 digest (got '$digest')"
+              exit 1
+            fi
+            echo "image=quay.io/kairos/auroraboot@$digest" >> "$GITHUB_OUTPUT"
+            echo "AuroraBoot \`$tagged\` resolved to \`$digest\`" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "image=quay.io/kairos/auroraboot:$AURORABOOT_VERSION" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Generate test keys
+        # The same command internal/testartifacts.GenerateKeySet runs, taken
+        # from the AuroraBoot image selected above, so it needs nothing from
+        # the caller's checkout and works for callers in any repository. The
+        # container runs as the runner user so the private keys it writes
+        # stay readable to the later steps and the upload.
+        id: test-keys
+        if: inputs.generate_test_keys
+        env:
+          AURORABOOT_IMAGE: ${{ steps.aurora.outputs.image }}
+        run: |
+          set -euo pipefail
+          keys="$RUNNER_TEMP/test-keys"
+          mkdir -p "$keys"
+          docker run --rm --user "$(id -u):$(id -g)" -v "$keys:/keys" "$AURORABOOT_IMAGE" genkey -e 30 -o /keys kairos-test
+          echo "keys_dir=$keys" >> "$GITHUB_OUTPUT"
+
       - name: Set up Go for test artifacts
-        if: inputs.generate_test_keys || inputs.generate_test_sysext
+        if: inputs.generate_test_sysext
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
           go-version-file: go.mod
           cache: false
 
-      - name: Build AuroraBoot for the test keys
-        # cmd/test-artifacts runs `auroraboot genkey`. It uses the binary built
-        # here, from the same commit, and the build links libpcsclite.
-        if: inputs.generate_test_keys
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libpcsclite-dev
-          (cd auroraboot && go build -o "$RUNNER_TEMP/auroraboot" .)
-          echo "KAIROS_TEST_AURORABOOT_BINARY=$RUNNER_TEMP/auroraboot" >> "$GITHUB_ENV"
-
-      - name: Generate test keys and system extensions
-        id: test-artifacts
-        if: inputs.generate_test_keys || inputs.generate_test_sysext
+      - name: Build test system extensions
+        id: test-sysext
+        if: inputs.generate_test_sysext
         env:
           GENERATE_KEYS: ${{ inputs.generate_test_keys }}
-          GENERATE_SYSEXT: ${{ inputs.generate_test_sysext }}
+          KEYS_DIR: ${{ steps.test-keys.outputs.keys_dir }}
           TRUSTED_BOOT: ${{ inputs.trusted_boot }}
           ARCH: ${{ inputs.arch }}
           # The system extensions are built with the AuroraBoot image of this commit.
           KAIROS_TEST_AURORABOOT_IMAGE: ${{ steps.aurora.outputs.image }}
         run: |
           set -euo pipefail
-          keys="$RUNNER_TEMP/test-keys"
           sysext="$RUNNER_TEMP/test-sysext"
-          if [[ "$GENERATE_KEYS" == "true" ]]; then
-            go run ./cmd/test-artifacts keys --out "$keys"
-            echo "keys_dir=$keys" >> "$GITHUB_OUTPUT"
-          fi
-          if [[ "$GENERATE_SYSEXT" == "true" ]]; then
-            if [[ "$TRUSTED_BOOT" == "true" ]]; then
-              if [[ "$GENERATE_KEYS" != "true" ]]; then
-                echo "::error::generate_test_sysext on a trusted boot build needs generate_test_keys"
-                exit 1
-              fi
-              go run ./cmd/test-artifacts sysext --out "$sysext" --name work --arch "$ARCH" --key "$keys/db.key" --cert "$keys/db.pem"
-              go run ./cmd/test-artifacts sysext-plain --out "$sysext" --name hello-broke
-            else
-              go run ./cmd/test-artifacts sysext --out "$sysext" --name work --arch "$ARCH"
+          if [[ "$TRUSTED_BOOT" == "true" ]]; then
+            if [[ "$GENERATE_KEYS" != "true" ]]; then
+              echo "::error::generate_test_sysext on a trusted boot build needs generate_test_keys"
+              exit 1
             fi
-            echo "sysext_dir=$sysext" >> "$GITHUB_OUTPUT"
+            go run ./cmd/test-artifacts sysext --out "$sysext" --name work --arch "$ARCH" --key "$KEYS_DIR/db.key" --cert "$KEYS_DIR/db.pem"
+            go run ./cmd/test-artifacts sysext-plain --out "$sysext" --name hello-broke
+          else
+            go run ./cmd/test-artifacts sysext --out "$sysext" --name work --arch "$ARCH"
           fi
+          echo "sysext_dir=$sysext" >> "$GITHUB_OUTPUT"
 
       - name: Generate ISO artifact
         if: inputs.iso && inputs.model == 'generic'
         id: generate-iso
         shell: bash
         env:
-          KEYS_DIR_INPUT: ${{ steps.test-artifacts.outputs.keys_dir || inputs.keys_dir }}
-          SYSEXT_DIR_INPUT: ${{ steps.test-artifacts.outputs.sysext_dir || inputs.sysext_dir }}
+          KEYS_DIR_INPUT: ${{ steps.test-keys.outputs.keys_dir || inputs.keys_dir }}
+          SYSEXT_DIR_INPUT: ${{ steps.test-sysext.outputs.sysext_dir || inputs.sysext_dir }}
           INPUTS_MODEL: ${{ inputs.model }}
           STEPS_SETUP_OUTPUTS_IMAGE_TAG: ${{ steps.setup.outputs.image_tag }}
           INPUTS_CLOUD_CONFIG: ${{ inputs.cloud_config }}
@@ -1487,6 +1628,7 @@ jobs:
           STEPS_SETUP_OUTPUTS_IMAGE_TAG: ${{ steps.setup.outputs.image_tag }}
 
       - name: Create OCI artifact from RAW image
+        id: raw-oci
         if: inputs.raw && inputs.registry_domain != ''
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
         with:
@@ -1494,6 +1636,7 @@ jobs:
           file: ${{ env.DOCKERFILE_IMG_PATH }}
           platforms: linux/${{ inputs.arch }}
           push: true
+          provenance: mode=max
           tags: ${{ steps.setup.outputs.image_tag }}-img
           build-args: |
             ARTIFACT=${{ env.RAW_ARTIFACT }}
@@ -1547,38 +1690,34 @@ jobs:
           echo "📦 Building TAR artifact..."
           echo "⚠️  TAR generation not yet implemented"
 
-      - name: Install Cosign
-        if: inputs.cosign
-        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532  # v4.1.3
-        with:
-          cosign-release: "v3.1.4"
-
-      - name: Sign image and artifact checksums with cosign
+      # The sign job signs and attests these by digest. The files stay here;
+      # only their checksums cross to the job that holds the OIDC token.
+      - name: Hand the artifact checksums to the sign job
+        id: upload-checksums
         if: inputs.cosign && inputs.registry_domain != ''
-        env:
-          COSIGN_YES: true
-          STEPS_SETUP_OUTPUTS_IMAGE_TAG: ${{ steps.setup.outputs.image_tag }}
         shell: bash
         run: |
           set -euo pipefail
-
-          echo "🔏 Signing image in registry: ${STEPS_SETUP_OUTPUTS_IMAGE_TAG}"
-          cosign sign "${STEPS_SETUP_OUTPUTS_IMAGE_TAG}"
-
-          echo "🔏 Signing artifact checksums"
-          # The bundle holds the signature and the certificate. .sigstore.json
-          # is the name Sigstore tools and OpenSSF Scorecard look for.
-          for checksum in artifacts/*.sha256; do
-            if [[ -f "$checksum" ]]; then
-              cosign sign-blob --yes --bundle="${checksum}.sigstore.json" "$checksum"
-              echo "✅ Signed checksum: $checksum"
-            fi
-          done
-
-          if [[ -n "${RAW_ARTIFACT:-}" ]]; then
-            echo "🔏 Signing RAW OCI image tag in registry: ${STEPS_SETUP_OUTPUTS_IMAGE_TAG}-img"
-            cosign sign "${STEPS_SETUP_OUTPUTS_IMAGE_TAG}-img"
+          shopt -s nullglob
+          checksums=(artifacts/*.sha256)
+          if [[ ${#checksums[@]} -eq 0 ]]; then
+            echo "uploaded=false" >> "$GITHUB_OUTPUT"
+            echo "ℹ️ No artifact checksums; no artifact provenance"
+            exit 0
           fi
+          mkdir -p "$RUNNER_TEMP/checksums"
+          cp "${checksums[@]}" "$RUNNER_TEMP/checksums/"
+          echo "uploaded=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the artifact checksums
+        if: steps.upload-checksums.outputs.uploaded == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: ${{ steps.setup.outputs.artifact_name }}.checksums
+          path: ${{ runner.temp }}/checksums/
+          if-no-files-found: error
+          retention-days: 1
+
       - name: GitHub Release
         if: inputs.release
         env:
@@ -1601,7 +1740,6 @@ jobs:
           RELEASE_FILES=(
             artifacts/*.iso
             artifacts/*.iso.sha256
-            artifacts/*.iso.sha256.sigstore.json
           )
           RAW_FILES=( artifacts/*.raw )
           shopt -u nullglob
@@ -1688,6 +1826,9 @@ jobs:
           echo "## 🏭 Kairos Factory Build Summary" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "**Image:** \`${STEPS_SETUP_OUTPUTS_IMAGE_TAG}\`" >> $GITHUB_STEP_SUMMARY
+          if [[ -n "${STEPS_IMAGE_REF_OUTPUTS_DIGEST}" ]]; then
+            echo "**Digest:** \`${STEPS_IMAGE_REF_OUTPUTS_DIGEST}\`" >> $GITHUB_STEP_SUMMARY
+          fi
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "**Configuration:**" >> $GITHUB_STEP_SUMMARY
           echo "- Base Image: \`${INPUTS_BASE_IMAGE}\`" >> $GITHUB_STEP_SUMMARY
@@ -1719,15 +1860,8 @@ jobs:
             echo "- No artifacts generated" >> $GITHUB_STEP_SUMMARY
           fi
 
-          if [[ "${{ inputs.cosign }}" == "true" && "${INPUTS_REGISTRY_DOMAIN}" != "" ]]; then
-            echo "" >> $GITHUB_STEP_SUMMARY
-            echo "**Security:**" >> $GITHUB_STEP_SUMMARY
-            echo "- ✅ Image signed with cosign" >> $GITHUB_STEP_SUMMARY
-            # Check if any artifacts exist for signing
-            if ls artifacts/*.iso artifacts/*.raw artifacts/*.vhd artifacts/*.tar 2>/dev/null | grep -q .; then
-              echo "- ✅ Artifacts signed with cosign" >> $GITHUB_STEP_SUMMARY
-            fi
-          elif [[ "${{ inputs.cosign }}" == "true" && "${INPUTS_REGISTRY_DOMAIN}" == "" ]]; then
+          # What was signed and attested is reported by the sign job.
+          if [[ "${{ inputs.cosign }}" == "true" && "${INPUTS_REGISTRY_DOMAIN}" == "" ]]; then
             echo "" >> $GITHUB_STEP_SUMMARY
             echo "**Security:**" >> $GITHUB_STEP_SUMMARY
             echo "- ⚠️  Cosign signing skipped (requires registry_domain)" >> $GITHUB_STEP_SUMMARY
@@ -1818,6 +1952,7 @@ jobs:
           fi
         env:
           STEPS_SETUP_OUTPUTS_IMAGE_TAG: ${{ steps.setup.outputs.image_tag }}
+          STEPS_IMAGE_REF_OUTPUTS_DIGEST: ${{ steps.image-ref.outputs.digest }}
           INPUTS_BASE_IMAGE: ${{ inputs.base_image }}
           INPUTS_MODEL: ${{ inputs.model }}
           INPUTS_ARCH: ${{ inputs.arch }}
@@ -1851,7 +1986,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: ${{ steps.setup.outputs.artifact_name }}.test-keys
-          path: ${{ steps.test-artifacts.outputs.keys_dir }}
+          path: ${{ steps.test-keys.outputs.keys_dir }}
           retention-days: 1
           if-no-files-found: error
 
@@ -1864,3 +1999,199 @@ jobs:
             artifacts/*.raw
             artifacts/*.sha256
           if-no-files-found: error
+
+      # Lists the pushed images for the release's verification job
+      # (scripts/verify-release-attestations.sh, kairos-io/kairos#215, item
+      # 5.1). It is written here and not by the sign job, so a sign job that
+      # stops attesting leaves an image the verification job still checks.
+      # It depends on the registry only: the release input is false for the
+      # cells that build no ISO (Raspberry Pi, Jetson), and the sign job signs
+      # their images all the same.
+      - name: List the pushed images for the release check
+        if: inputs.registry_domain != ''
+        env:
+          IMAGE_REPO: ${{ steps.setup.outputs.image_repo }}
+          IMAGE_DIGEST: ${{ steps.image-ref.outputs.digest }}
+          RAW_OCI_DIGEST: ${{ steps.raw-oci.outputs.digest }}
+        run: |
+          set -euo pipefail
+          echo "${IMAGE_REPO}@${IMAGE_DIGEST} reusable-factory.yaml" > pushed-images.txt
+          if [[ -n "$RAW_OCI_DIGEST" ]]; then
+            echo "${IMAGE_REPO}@${RAW_OCI_DIGEST} reusable-factory.yaml" >> pushed-images.txt
+          fi
+
+      - name: Upload the pushed image list
+        if: inputs.registry_domain != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: ${{ steps.setup.outputs.artifact_name }}.image
+          path: pushed-images.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  # Signs and attests what the build job produced, by digest. This is the
+  # only job that holds an OIDC token. It checks out and runs no code from
+  # the repository, so build steps never reach the signing material
+  # (kairos-io/kairos#215, item 2.1).
+  #
+  # Verify with:
+  #   gh attestation verify oci://<image>@<digest> --owner kairos-io \
+  #     --signer-workflow kairos-io/kairos/.github/workflows/reusable-factory.yaml
+  sign:
+    needs: build
+    if: inputs.cosign && inputs.registry_domain != ''
+    name: "${{ needs.build.outputs.artifact_name }} (sign)"
+    permissions:
+      id-token: write  # keyless cosign signature and attestation
+      attestations: write  # build provenance attestation
+      artifact-metadata: write  # storage record for push-to-registry
+      packages: write  # push signature and attestation to the registry
+      contents: write  # add the signatures to the GitHub Release
+    runs-on: ${{ inputs.runs_on != '' && fromJSON(inputs.runs_on) || 'ubuntu-24.04' }}
+    env:
+      IMAGE_REPO: ${{ needs.build.outputs.image_repo }}
+      IMAGE_DIGEST: ${{ needs.build.outputs.image_digest }}
+      RAW_OCI_DIGEST: ${{ needs.build.outputs.raw_oci_digest }}
+    steps:
+      - name: Check the build outputs
+        run: |
+          set -euo pipefail
+          if [[ ! "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::image digest must be sha256:<64 hex>, got '$IMAGE_DIGEST'"
+            exit 1
+          fi
+          if [[ -n "$RAW_OCI_DIGEST" && ! "$RAW_OCI_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::RAW OCI digest must be sha256:<64 hex>, got '$RAW_OCI_DIGEST'"
+            exit 1
+          fi
+
+      - name: Login to registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
+        with:
+          registry: ${{ inputs.registry_domain }}
+          username: ${{ secrets.registry_username }}
+          password: ${{ secrets.registry_password }}
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab  # v4.1.4
+        with:
+          cosign-release: "v3.1.6"
+
+      # By digest, so a tag moved after the push cannot get the signature.
+      # push-to-registry stores the attestation next to the image, where
+      # `gh attestation verify oci://...` finds it.
+      - name: Sign the image
+        env:
+          COSIGN_YES: true
+        run: cosign sign "${IMAGE_REPO}@${IMAGE_DIGEST}"
+
+      - name: Attest build provenance of the image
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-name: ${{ needs.build.outputs.image_repo }}
+          subject-digest: ${{ needs.build.outputs.image_digest }}
+          push-to-registry: true
+
+      - name: Sign the RAW OCI image
+        if: needs.build.outputs.raw_oci_digest != ''
+        env:
+          COSIGN_YES: true
+        run: cosign sign "${IMAGE_REPO}@${RAW_OCI_DIGEST}"
+
+      - name: Attest build provenance of the RAW OCI image
+        if: needs.build.outputs.raw_oci_digest != ''
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-name: ${{ needs.build.outputs.image_repo }}
+          subject-digest: ${{ needs.build.outputs.raw_oci_digest }}
+          push-to-registry: true
+
+      - name: Download the artifact checksums
+        if: needs.build.outputs.has_checksums == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: ${{ needs.build.outputs.artifact_name }}.checksums
+          path: checksums
+
+      # The bundle holds the signature and the certificate. .sigstore.json
+      # is the name Sigstore tools and OpenSSF Scorecard look for.
+      - name: Sign the artifact checksums
+        if: needs.build.outputs.has_checksums == 'true'
+        run: |
+          set -euo pipefail
+          for checksum in checksums/*.sha256; do
+            cosign sign-blob --yes --bundle="${checksum}.sigstore.json" "$checksum"
+            echo "✅ Signed checksum: $checksum"
+          done
+
+      # The subjects are the artifact files, listed by the digests the build
+      # job computed and the step above signed, under their bare file names.
+      - name: List the artifacts to attest
+        id: artifact-subjects
+        if: needs.build.outputs.has_checksums == 'true'
+        env:
+          SUBJECTS: ${{ runner.temp }}/artifact-subjects.txt
+        run: |
+          set -euo pipefail
+          cat checksums/*.sha256 | sed 's#  artifacts/#  #' > "$SUBJECTS"
+          cat "$SUBJECTS"
+          first="$(basename "$(ls checksums/*.sha256 | head -n1)" .sha256)"
+          echo "checksums=$SUBJECTS" >> "$GITHUB_OUTPUT"
+          echo "bundle=checksums/${first}.provenance.sigstore.json" >> "$GITHUB_OUTPUT"
+
+      # One attestation lists every artifact of this build. `gh attestation
+      # verify <file> --owner kairos-io` finds it by the file's digest.
+      - name: Attest build provenance of the artifacts
+        id: attest-artifacts
+        if: needs.build.outputs.has_checksums == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-checksums: ${{ steps.artifact-subjects.outputs.checksums }}
+
+      - name: Keep the artifact provenance bundle with the signatures
+        if: needs.build.outputs.has_checksums == 'true'
+        env:
+          BUNDLE_PATH: ${{ steps.attest-artifacts.outputs.bundle-path }}
+          BUNDLE: ${{ steps.artifact-subjects.outputs.bundle }}
+        run: cp "$BUNDLE_PATH" "$BUNDLE"
+
+      - name: Upload the signatures and provenance bundle
+        if: needs.build.outputs.has_checksums == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: ${{ needs.build.outputs.artifact_name }}.signatures
+          path: checksums/*.sigstore.json
+          if-no-files-found: error
+
+      # The build job has already created the release and uploaded the ISO
+      # and its checksum. The ISO's checksum signature and the provenance
+      # bundle go next to them.
+      - name: Add the signatures to the GitHub Release
+        if: inputs.release && needs.build.outputs.has_checksums == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(checksums/*.iso.sha256.sigstore.json checksums/*.provenance.sigstore.json)
+          if [[ ${#files[@]} -eq 0 ]]; then
+            echo "ℹ️ No ISO signatures to add to the release"
+            exit 0
+          fi
+          gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber
+
+      - name: Summarize what was signed
+        env:
+          ATTEST_ARTIFACTS_OUTCOME: ${{ steps.attest-artifacts.outcome }}
+        run: |
+          {
+            echo "## 🔏 Signing"
+            echo "- ✅ Image \`${IMAGE_REPO}@${IMAGE_DIGEST}\` signed and its build provenance attested"
+            if [[ -n "$RAW_OCI_DIGEST" ]]; then
+              echo "- ✅ RAW OCI image signed and its build provenance attested"
+            fi
+            if [[ "$ATTEST_ARTIFACTS_OUTCOME" == "success" ]]; then
+              echo "- ✅ Artifact checksums signed and artifact build provenance attested"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -89,6 +89,27 @@ type APIRegisterRequest struct {
 	// registration token chooses them for a new node. Ignored when the node
 	// registers again.
 	Labels map[string]string `json:"labels,omitempty"`
+	// Attestation is the optional TPM challenge exchange.
+	Attestation *APIRegisterAttestation `json:"attestation,omitempty"`
+}
+
+// APIRegisterAttestation is the TPM part of a register request: init in the
+// first request, challengeID and proof in the second.
+type APIRegisterAttestation struct {
+	// Init carries the EK public key and the attestation key parameters.
+	Init map[string]any `json:"init,omitempty" swaggertype:"object"`
+	// ChallengeID names the challenge the proof answers.
+	ChallengeID string `json:"challengeID,omitempty"`
+	// Proof carries the activated secret and the PCR quote.
+	Proof map[string]any `json:"proof,omitempty" swaggertype:"object"`
+}
+
+// APIRegisterChallengeResponse is returned with 202 when a register request
+// started a TPM challenge.
+type APIRegisterChallengeResponse struct {
+	ChallengeID string `json:"challengeID"`
+	// Challenge is the encrypted credential the node's TPM must activate.
+	Challenge map[string]any `json:"challenge" swaggertype:"object"`
 }
 
 // APIRegisterResponse is the JSON body returned by POST /api/v1/nodes/register.
@@ -229,6 +250,12 @@ type APICreateArtifactRequest struct {
 	// resolve against; each one must be an http or https URL.
 	Extensions         []string `json:"extensions"`
 	ExtensionsCatalogs []string `json:"extensionsCatalogs"`
+	// Kernel and HadronVersion are the kernel release and the Hadron version
+	// of the base image, when the client knows them. The request is refused
+	// with 400 if a named extension does not fit that host. Optional: the
+	// build reads the real values from the image.
+	Kernel        string `json:"kernel,omitempty"`
+	HadronVersion string `json:"hadronVersion,omitempty"`
 }
 
 // APIArtifactOutputs toggles the build's output formats.
@@ -247,6 +274,11 @@ type APIArtifactOutputs struct {
 	MAAS        bool `json:"maas"`
 	FIPS        bool `json:"fips"`
 	TrustedBoot bool `json:"trustedBoot"`
+	// Adds the standard (GRUB) installer to the Trusted Boot ISO. The ISO
+	// then also installs on legacy BIOS, on UEFI with Secure Boot off, and
+	// from its own boot menu entry. Needs trustedBoot and iso, and a base
+	// image rather than a Dockerfile that builds a complete Kairos image.
+	StandardInstaller bool `json:"standardInstaller"`
 }
 
 // APIArtifactSigning holds SecureBoot signing options for UKI builds.

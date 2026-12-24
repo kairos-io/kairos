@@ -11,6 +11,12 @@ import "fmt"
 // which is the installer of that mode. The error wraps ErrInvalidBuildOptions.
 func (o BuildOptions) ValidateOutputs() error {
 	trustedBoot := o.TrustedBoot || o.Outputs.TrustedBoot
+	if o.Outputs.StandardInstaller {
+		// The standard installer rides on the UKI ISO, so it needs one.
+		if !trustedBoot || !(o.ISO || o.Outputs.ISO) {
+			return fmt.Errorf("%w: outputs.standardInstaller goes in the Trusted Boot ISO, so it needs outputs.trustedBoot and outputs.iso", ErrInvalidBuildOptions)
+		}
+	}
 	if !trustedBoot {
 		return nil
 	}

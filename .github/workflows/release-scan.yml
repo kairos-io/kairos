@@ -49,6 +49,7 @@ on:
       - 'Makefile'
       - 'scripts/prepare-kairos-init-binaries.sh'
       - 'scripts/osv-findings.sh'
+      - 'scripts/osv-annotations.sh'
       - 'osv-scanner.toml'
       - '.github/workflows/release-scan.yml'
 
@@ -174,6 +175,7 @@ jobs:
           # One line, so no delimiter is needed in the output file.
           echo "findings=$(jq -c . findings.json)" >> "${GITHUB_OUTPUT}"
           if [ "${BLOCKING}" -gt 0 ]; then
+            scripts/osv-annotations.sh findings.json "${BLOCK_ON}"
             if [ "${BLOCK_ON}" = high ]; then
               echo "::error::${BLOCKING} findings of high or critical severity, or of unreadable severity, in the shipped bundle. Bump the affected component, or add a dated entry to osv-scanner.toml with a reason."
             else

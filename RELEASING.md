@@ -18,9 +18,10 @@ published.
 3. The workflow checks that none of `quay.io/kairos/kairos-init:<version>`,
    `quay.io/kairos/kcrypt-challenger:<version>` and
    `quay.io/kairos/auroraboot:<version>` exists. If one does, the
-   version was built before and its tag was deleted, so the run fails. It also
-   fails when quay.io cannot answer. A maintainer reruns it later, recreates
-   the tag or releases by hand.
+   version was built before and is used up, so the run fails. It also
+   fails when quay.io cannot answer, and a maintainer reruns it later. A
+   used-up version is never rebuilt: cut a newer one (see "Reject a
+   release").
 4. It creates the tag and a GitHub prerelease on the commit, starts
    `release.yaml` on the tag and posts to Slack that the release is building.
    `release.yaml` builds every image, pushes it to quay.io and attaches the
@@ -40,6 +41,52 @@ published.
    attests their build provenance. The riscv64 AuroraBoot image has provenance
    but no SBOM. `upload-release` waits for that, so a release whose images could
    not be signed never reaches the approval step.
+   `upload-release` signs `checksums.txt` and attests the build provenance of
+   every archive in it, in a job that cannot write to the release. A second job
+   checks the archives against that `checksums.txt` and uploads them.
+   The `verify-attestations` job then runs `gh attestation verify` on every
+   asset of the release, with `--repo kairos-io/kairos`, the release tag as
+   `--source-ref` and the workflow that produces the artifact as
+   `--signer-workflow`: `reusable-factory.yaml` for ISOs and OS images,
+   `_upload-release.yaml` for the tarballs, `_attest-image.yaml` for the
+   `kairos-init`, `kcrypt-challenger` and `auroraboot` images
+   (`scripts/verify-release-attestations.sh`). The files are listed from the
+   release and the OS images from lists the build jobs upload, so an asset
+   type that nothing attests fails the job. `notify-approval`, `promote` and
+   `publish` wait for it, so a release with a missing attestation is never
+   offered for approval. Checksum files and signature bundles are not checked
+   on their own: the files they describe are. The RAW image is verified as the
+   `-img` OCI image, because it is not attached to the release.
+   The `reverify-releases` workflow runs the same check every Wednesday and on
+   demand on the three highest final releases at or above `MIN_VERSION` (the
+   first release that carries attestations, set in the workflow) and on a
+   release that an open backport pull request against its `release/<tag>`
+   branch targets, so that a backport line stays covered while work on it is
+   open. These are the recent releases to re-check, not the support policy,
+   which is in `SECURITY.md` (only the latest release receives fixes). It
+   lists the images of a past
+   release from the tags on quay.io: `kairos-init`, `kcrypt-challenger` and
+   `auroraboot`, and the OS images in the `hadron` and `ubuntu` repositories
+   (`OS_REPOS` in `scripts/list-release-images.sh`; a flavor repository added
+   later is not seen until it is added there). Images deleted from quay.io are
+   not seen either. When anything fails it files an issue titled "Release
+   attestation check failed" in this repository, or comments on the open one,
+   and posts "Release attestation check failed" with the run link to Slack with
+   `SLACK_RELEASE_WEBHOOK`, like `notify-release-failure` (a warning when the
+   secret is empty).
+   The factory (`reusable-factory.yaml`) attests the build provenance of each
+   OS image it pushes, after the push and on the digest the registry holds. A
+   `sign` job does it. It is the only job of the factory that holds an OIDC
+   token, and it runs no build step: the build job hands it the image digests
+   and the artifact checksums. Check an image with
+   `gh attestation verify oci://<image>:<tag> --owner kairos-io --signer-workflow kairos-io/kairos/.github/workflows/reusable-factory.yaml`.
+   The ISO and raw disk artifacts and the `-img` image that carries the raw disk
+   get the same attestation, and the bundle for an ISO is attached to the
+   release as `<name>.provenance.sigstore.json`. Check an ISO with
+   `gh attestation verify <file>.iso --owner kairos-io --signer-workflow kairos-io/kairos/.github/workflows/reusable-factory.yaml`.
+   A build that pushes resolves the base image and the AuroraBoot image to
+   digests before it uses them. The job summary lists both digests, and the
+   provenance of the OS image names the base image by digest.
 
 The run ends successfully without a release when `master.yaml` did not
 succeed, when no run has finished, when no commit landed since the newest
@@ -73,7 +120,17 @@ When several approvals land within seconds, GitHub may cancel a waiting
 
 `upload-cloud-images.yaml` uploads the Latest release to the cloud providers.
 It runs every night and on demand, so the images appear up to a day after
-approval.
+approval. Each cloud runs three jobs. A check job logs in and looks for the
+Latest tag among the uploaded versions. A build job, which holds no cloud login,
+builds the disk image with the AuroraBoot image of that release and keeps it as
+a workflow artifact for a day. An upload job logs in again and uploads that
+file. The build job resolves the tag to a digest, checks that `_attest-image.yaml` of
+the same tag signed it, and runs the digest. It does the same for the Hadron
+image that AuroraBoot builds the disk image from: the tag is found through the
+quay.io API, resolved to a digest, and the digest is used only after
+`reusable-factory.yaml` of the same Kairos tag is shown to have signed it. A
+release whose AuroraBoot or Hadron image is unsigned fails the job and is not
+uploaded.
 
 ## Known advisories
 
@@ -202,3 +259,26 @@ next version is chosen.
   installation, only its URL in the secret
   (`gh secret set SLACK_RELEASE_WEBHOOK`). Without the secret the messages
   appear only as warnings in the workflow run, and the release still works.
+- The repository secret `SETTINGS_READ_TOKEN`. The `settings-drift` workflow
+  uses it to read the bypass actors of the rulesets, which only a token with
+  administration access sees. The workflow still runs without it, and compares
+  less. See the Drift check section of `.github/rulesets/README.md` for the
+  expiry date and how to renew it.
+- The rulesets in `.github/rulesets/` (Settings, Rules, Rulesets, New
+  ruleset, Import a ruleset). They carry the repository's expected state, so a
+  change to the rulesets in the settings should come with a change to the
+  files.
+  `release-tags-immutable.json` stops anyone, administrators included, from
+  moving or deleting a `v*` tag. The same file is applied in `kairos-io/hadron`.
+  `releases.json` protects the `release/*` branches, where a backport is
+  prepared before it is tagged: they cannot be deleted or force-pushed and keep
+  a linear history. They stay writable while a backport is prepared. Every
+  commit on them must carry a verified signature. A pull request merged in the
+  GitHub web interface is signed by GitHub, so only a direct push needs the
+  author's own signing key.
+  A released tag is never deleted or moved, because the images of the version
+  are already on quay.io and the version is used up whether or not the tag
+  exists. A release cannot be removed together with its tag any more:
+  `gh release delete --cleanup-tag` deletes the release and then fails on the
+  tag, which stays. To withdraw a release, reject it as described in "Reject a
+  release" and cut the next version.

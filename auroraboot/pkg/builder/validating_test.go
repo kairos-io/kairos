@@ -113,6 +113,9 @@ var _ = Describe("ValidatingArtifactBuilder", func() {
 		Entry("GCE with Trusted Boot", builder.BuildOptions{Outputs: builder.OutputOptions{TrustedBoot: true, GCE: true}}, "outputs.gce"),
 		Entry("VHD with Trusted Boot", builder.BuildOptions{Outputs: builder.OutputOptions{TrustedBoot: true, VHD: true}}, "outputs.vhd"),
 		Entry("MAAS with Trusted Boot", builder.BuildOptions{Outputs: builder.OutputOptions{TrustedBoot: true, MAAS: true}}, "outputs.maas"),
+		// The standard installer goes in the UKI ISO, so it needs one.
+		Entry("standard installer without Trusted Boot", builder.BuildOptions{Outputs: builder.OutputOptions{ISO: true, StandardInstaller: true}}, "outputs.standardInstaller"),
+		Entry("standard installer without the ISO", builder.BuildOptions{Outputs: builder.OutputOptions{TrustedBoot: true, StandardInstaller: true}}, "outputs.standardInstaller"),
 	)
 
 	// The UKI step signs with all three keys and refuses to start without

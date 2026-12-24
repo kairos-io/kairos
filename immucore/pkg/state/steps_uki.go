@@ -171,6 +171,9 @@ func (s *State) UKIMountBaseSystem(g *herd.Graph) error {
 
 				// Now that we have all the mounts, check if we got secureboot enabled
 				if !efi.GetSecureBoot() && len(internalUtils.ReadCMDLineArg("rd.immucore.securebootdisabled")) == 0 {
+					// Install media that also carries a standard installer
+					// boots that instead. This returns when there is none.
+					tryUKIStandardFallback("Secure boot is not enabled")
 					internalUtils.RebootOrWait("Secure boot is not enabled", nil)
 				}
 				return err
@@ -657,7 +660,7 @@ func (s *State) UKIBootInitDagStep(g *herd.Graph) error {
 			err = UKIExtendPCR(ext)
 			if err != nil {
 				internalUtils.KLog.Logger.Err(err).Str("ext", ext).Msg("extend-pcr")
-				internalUtils.DropToEmergencyShellWithError(fmt.Sprintf("failed to extend PCR (leave-initrd): %v", err))
+				internalUtils.DropToEmergencyShellWithError(leaveInitrdPCRFailure(err))
 			}
 
 			// Print dag before exit, otherwise its never printed as we never exit the program

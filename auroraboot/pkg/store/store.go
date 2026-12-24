@@ -136,9 +136,36 @@ type ManagedNode struct {
 	UpgradeRebootAt *time.Time `json:"-"`
 	// LastUpgrade is when the most recent upgrade completed successfully.
 	LastUpgrade *time.Time `json:"lastUpgrade,omitempty"`
-	APIKey      string     `json:"-" gorm:"index"`
-	CreatedAt   time.Time  `json:"createdAt"`
-	UpdatedAt   time.Time  `json:"updatedAt"`
+	// TPMHash is the SHA-256 of the EK public key the node proved it holds at
+	// registration; empty when the node never attested. Once set, a re-register
+	// must prove the same TPM to get the API key back.
+	TPMHash string `json:"tpmHash,omitempty" gorm:"index"`
+	// EKPublicKey is the PEM of the node's EK public key.
+	EKPublicKey string `json:"ekPublicKey,omitempty"`
+	// PCRValues are the hex PCR values the node quoted when it last attested.
+	PCRValues map[int]string `json:"pcrValues,omitempty" gorm:"serializer:json"`
+	// AttestedAt is when the node last passed the TPM challenge.
+	AttestedAt *time.Time `json:"attestedAt,omitempty"`
+	APIKey     string     `json:"-" gorm:"index"`
+	CreatedAt  time.Time  `json:"createdAt"`
+	UpdatedAt  time.Time  `json:"updatedAt"`
+}
+
+// NodeAttestation is the result of a passed TPM challenge at registration.
+type NodeAttestation struct {
+	TPMHash     string
+	EKPublicKey string
+	PCRValues   map[int]string
+	AttestedAt  time.Time
+}
+
+// ApplyTo copies the attestation onto a node that is not stored yet.
+func (a NodeAttestation) ApplyTo(n *ManagedNode) {
+	attestedAt := a.AttestedAt
+	n.TPMHash = a.TPMHash
+	n.EKPublicKey = a.EKPublicKey
+	n.PCRValues = a.PCRValues
+	n.AttestedAt = &attestedAt
 }
 
 // Reported boot states (ManagedNode.BootState) — the short fleet vocabulary the
@@ -322,6 +349,10 @@ type NodeStore interface {
 	// delivery is the first proof the reset reached the node, and the node
 	// needs a full window from that moment to reboot, wipe and come back.
 	StampResetProgress(ctx context.Context, nodeID string) (bool, error)
+	// RecordAttestation stores a passed TPM challenge on nodeID, but only when
+	// the node has no TPM yet or has this same TPM. It returns false when the
+	// node is bound to a different TPM, so concurrent binds resolve once.
+	RecordAttestation(ctx context.Context, nodeID string, att NodeAttestation) (bool, error)
 	// FailResetBefore atomically marks an in-flight reset failed only when both
 	// its request timestamp and its progress timestamp are at or before the
 	// supplied deadline. Including them in the compare-and-set prevents an older
@@ -375,6 +406,12 @@ type CommandStore interface {
 	// or two concurrent polls) wins. A command that is missing or no longer
 	// Pending yields (false, nil).
 	ClaimForDelivery(ctx context.Context, id string) (bool, error)
+	// ReleaseClaim undoes a ClaimForDelivery whose command never reached the
+	// node: it moves the command from Delivered back to Pending and clears
+	// DeliveredAt, so the next poll or reconnect delivers it. It returns true
+	// only if this call performed the transition. A command the node has
+	// already reported on, or one that is missing, yields (false, nil).
+	ReleaseClaim(ctx context.Context, id string) (bool, error)
 	// UpdateStatus records a command's phase and result. A Failed reset or
 	// upgrade also marks its node's pending lifecycle state failed in the same
 	// write, unless another command of the same kind still owns that state: a
@@ -418,6 +455,7 @@ type ArtifactRecord struct {
 	Netboot                 bool                 `json:"netboot"`
 	FIPS                    bool                 `json:"fips"`
 	TrustedBoot             bool                 `json:"trustedBoot"`
+	StandardInstaller       bool                 `json:"standardInstaller"`
 	Arch                    string               `json:"arch,omitempty"`
 	Variant                 string               `json:"variant,omitempty"`
 	AllowInsecureRegistries bool                 `json:"allow-insecure-registries" gorm:"column:insecure"`

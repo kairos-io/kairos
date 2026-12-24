@@ -4,8 +4,11 @@ import (
 	"fmt"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"github.com/kairos-io/kairos/v4/agent/pkg/constants"
+	v1 "github.com/kairos-io/kairos/v4/agent/pkg/implementations/spec"
+	"github.com/kairos-io/kairos/v4/agent/pkg/state"
 	internalutils "github.com/kairos-io/kairos/v4/agent/pkg/utils"
 	fsutils "github.com/kairos-io/kairos/v4/agent/pkg/utils/fs"
 	"github.com/kairos-io/kairos/v4/sdk/kcrypt/lookup"
@@ -20,7 +23,7 @@ type CopyLogs struct{}
 // Run for CopyLogs copies all current logs to the persistent partition.
 // useful during install to keep the livecd logs. Its also run during reset
 // best effort, no error handling
-func (k CopyLogs) Run(c sdkConfig.Config, _ sdkSpec.Spec) error {
+func (k CopyLogs) Run(c sdkConfig.Config, spec sdkSpec.Spec) error {
 	// TODO: If we have encryption under RESET we need to make sure to:
 	// - Unlock the partitions
 	// - Mount OEM so we can read the config for encryption (remote server)
@@ -67,6 +70,22 @@ func (k CopyLogs) Run(c sdkConfig.Config, _ sdkSpec.Spec) error {
 			c.Logger.Errorf("could not unmount persistent partition: %s", err)
 		}
 	}()
+
+	// The initramfs stage reads /usr/local/cloud-config before anything after
+	// the pivot creates it, and this is the last point where install and
+	// reset have persistent mounted after it was formatted or encrypted.
+	cloudConfig := filepath.Join(constants.PersistentDir, "cloud-config")
+	if err := fsutils.MkdirAll(c.Fs, cloudConfig, constants.DirPerm); err != nil {
+		c.Logger.Warnf("could not create /usr/local/cloud-config on the persistent partition: %s", err)
+	}
+
+	// A UKI install encrypts persistent by default, so the installer cannot
+	// write the state file once this hook has locked it again.
+	if uki, ok := spec.(*v1.InstallUkiSpec); ok {
+		if err := state.RecordInstall(c.Fs, constants.PersistentDir, uki.Active.Source.String(), time.Now); err != nil {
+			c.Logger.Warnf("failed to update kairos state file: %s", err)
+		}
+	}
 
 	// Create the directory on persistent
 	varLog := filepath.Join(constants.PersistentDir, ".state", "var-log.bind")

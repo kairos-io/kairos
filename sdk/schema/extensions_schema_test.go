@@ -14,7 +14,7 @@ var _ = Describe("Extensions schema", func() {
 	It("accepts catalogs and the signature opt-out", func() {
 		Expect(validate(`extensions:
   catalogs:
-    - https://kairos-io.github.io/hadron-layers/releases.json
+    - https://hadron-linux.io/layers/releases.json
     - https://example.org/releases.json
   ignore_signatures: true
 `)).To(Succeed())

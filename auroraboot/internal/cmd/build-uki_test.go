@@ -173,6 +173,11 @@ var _ = Describe("build-uki", Label("uki", "cmd"), func() {
 			Expect(opts.SingleEfiCmdlines).To(BeEmpty())
 		})
 
+		It("passes the standard installer ISO through", func() {
+			Expect(runParsed("--output-type", "iso", "--standard-iso", "standard.iso", "some/image:latest")).To(Succeed())
+			Expect(opts.StandardISO).To(Equal("standard.iso"))
+		})
+
 		It("still rejects extra-cmdline together with extend-cmdline", func() {
 			err = app.Run([]string{"", "build-uki", "--tpm-pcr-private-key", "pcr.key", "--sb-key", "sb.key", "--sb-cert", "sb.pem", "--extra-cmdline", "console=ttyS0,115200n8", "--extend-cmdline", "rd.debug", "some/image:latest"})
 			Expect(err).To(MatchError(ContainSubstring("mutually exclusive")))

@@ -776,6 +776,77 @@ const docTemplate = `{
                 }
             }
         },
+        "/api/v1/extension-catalog/compat": {
+            "get": {
+                "security": [
+                    {
+                        "AdminBearer": []
+                    }
+                ],
+                "description": "Reads an extension catalog and says, for every layer and every tag, whether it works with the kernel and the Hadron version of a base image, using the same rules a build resolves with. Nothing is hidden: a layer that does not fit is listed with the reason. The host is the baseImage, read through the server's container runtime, or an explicit kernel and hadron, which win. When the host cannot be told, hostKnown is false and every layer is reported compatible.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Extensions"
+                ],
+                "summary": "Check which extension layers fit a base image",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Catalog URL (http or https)",
+                        "name": "catalog",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Architecture of the build: amd64, arm64 or riscv64",
+                        "name": "arch",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Base image of the build",
+                        "name": "baseImage",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Kernel release of the base, such as 7.3.7",
+                        "name": "kernel",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Hadron version of the base, such as v0.7.0",
+                        "name": "hadron",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ExtensionCatalogCompatResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.APIError"
+                        }
+                    },
+                    "502": {
+                        "description": "Bad Gateway",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.APIError"
+                        }
+                    }
+                }
+            }
+        },
         "/api/v1/extensions": {
             "post": {
                 "security": [
@@ -1188,6 +1259,12 @@ const docTemplate = `{
                             "$ref": "#/definitions/handlers.APIError"
                         }
                     },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.APIError"
+                        }
+                    },
                     "409": {
                         "description": "Conflict",
                         "schema": {
@@ -1381,7 +1458,7 @@ const docTemplate = `{
         },
         "/api/v1/nodes/register": {
             "post": {
-                "description": "Idempotent by machineID: if a node with the same machineID already exists, the existing record is returned so the agent can resume with its persisted API key. Authenticated by the registrationToken inside the request body.",
+                "description": "Idempotent by machineID: if a node with the same machineID already exists, the existing record is returned so the agent can resume with its persisted API key. Authenticated by the registrationToken inside the request body. A node with a TPM sends attestation.init first and gets a challenge back (202), then sends the same request again with attestation.challengeID and attestation.proof. A node that passed the challenge once must pass it again to register again. A node registered without a TPM is bound to the first TPM it proves only when the server requires a TPM. The EK is not checked against a manufacturer certificate, so the challenge binds the node to a TPM key, not to TPM hardware.",
                 "consumes": [
                     "application/json"
                 ],
@@ -1416,6 +1493,12 @@ const docTemplate = `{
                             "$ref": "#/definitions/handlers.APIRegisterResponse"
                         }
                     },
+                    "202": {
+                        "description": "TPM challenge to answer",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.APIRegisterChallengeResponse"
+                        }
+                    },
                     "400": {
                         "description": "Bad Request",
                         "schema": {
@@ -1428,8 +1511,20 @@ const docTemplate = `{
                             "$ref": "#/definitions/handlers.APIError"
                         }
                     },
+                    "409": {
+                        "description": "Node is bound to a different TPM",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.APIError"
+                        }
+                    },
                     "413": {
                         "description": "Request Entity Too Large",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.APIError"
+                        }
+                    },
+                    "429": {
+                        "description": "Too Many Requests",
                         "schema": {
                             "$ref": "#/definitions/handlers.APIError"
                         }
@@ -1547,6 +1642,12 @@ const docTemplate = `{
                         "description": "Created",
                         "schema": {
                             "$ref": "#/definitions/store.NodeCommand"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.APIError"
                         }
                     },
                     "409": {
@@ -1679,6 +1780,12 @@ const docTemplate = `{
                     "200": {
                         "description": "OK"
                     },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.APIError"
+                        }
+                    },
                     "413": {
                         "description": "Request Entity Too Large",
                         "schema": {
@@ -1772,6 +1879,12 @@ const docTemplate = `{
                 "responses": {
                     "200": {
                         "description": "OK"
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.APIError"
+                        }
                     },
                     "413": {
                         "description": "Request Entity Too Large",
@@ -2383,6 +2496,60 @@ const docTemplate = `{
                 }
             }
         },
+        "extensions.LayerCompat": {
+            "type": "object",
+            "properties": {
+                "compatible": {
+                    "description": "Compatible is true when at least one tag fits the host, so a bare name\nresolves to something that loads.",
+                    "type": "boolean"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "reason": {
+                    "description": "Reason says why no tag fits. Empty when one does.",
+                    "type": "string"
+                },
+                "resolves": {
+                    "description": "Resolves is the tag a bare name picks for the host, empty when none fits.",
+                    "type": "string"
+                },
+                "tags": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/extensions.TagCompat"
+                    }
+                }
+            }
+        },
+        "extensions.TagCompat": {
+            "type": "object",
+            "properties": {
+                "compatible": {
+                    "description": "Compatible is true when the tag fits the host. It is also true when the\nhost is unknown, since nothing can be ruled out then.",
+                    "type": "boolean"
+                },
+                "hadronCompat": {
+                    "type": "string"
+                },
+                "kernel": {
+                    "description": "Kernel is the kernel a kernel module tag was built for.",
+                    "type": "string"
+                },
+                "kernelCompat": {
+                    "description": "KernelCompat and HadronCompat are the ranges the catalog claims.",
+                    "type": "string"
+                },
+                "reason": {
+                    "description": "Reason says why the tag does not fit. Empty when it does.",
+                    "type": "string"
+                },
+                "tag": {
+                    "description": "Tag is the published version.",
+                    "type": "string"
+                }
+            }
+        },
         "handlers.APIArtifactOutputs": {
             "type": "object",
             "properties": {
@@ -2407,6 +2574,10 @@ const docTemplate = `{
                     "type": "boolean"
                 },
                 "rawDisk": {
+                    "type": "boolean"
+                },
+                "standardInstaller": {
+                    "description": "Adds the standard (GRUB) installer to the Trusted Boot ISO. The ISO\nthen also installs on legacy BIOS, on UEFI with Secure Boot off, and\nfrom its own boot menu entry. Needs trustedBoot and iso, and a base\nimage rather than a Dockerfile that builds a complete Kairos image.",
                     "type": "boolean"
                 },
                 "tar": {
@@ -2583,12 +2754,19 @@ const docTemplate = `{
                         "type": "string"
                     }
                 },
+                "hadronVersion": {
+                    "type": "string"
+                },
                 "kairosInitImage": {
                     "type": "string"
                 },
                 "kairosVersion": {
                     "type": "string",
                     "example": "v1.0"
+                },
+                "kernel": {
+                    "description": "Kernel and HadronVersion are the kernel release and the Hadron version\nof the base image, when the client knows them. The request is refused\nwith 400 if a named extension does not fit that host. Optional: the\nbuild reads the real values from the image.",
+                    "type": "string"
                 },
                 "kubernetesDistro": {
                     "type": "string",
@@ -2789,6 +2967,35 @@ const docTemplate = `{
                 }
             }
         },
+        "handlers.APIRegisterAttestation": {
+            "type": "object",
+            "properties": {
+                "challengeID": {
+                    "description": "ChallengeID names the challenge the proof answers.",
+                    "type": "string"
+                },
+                "init": {
+                    "description": "Init carries the EK public key and the attestation key parameters.",
+                    "type": "object"
+                },
+                "proof": {
+                    "description": "Proof carries the activated secret and the PCR quote.",
+                    "type": "object"
+                }
+            }
+        },
+        "handlers.APIRegisterChallengeResponse": {
+            "type": "object",
+            "properties": {
+                "challenge": {
+                    "description": "Challenge is the encrypted credential the node's TPM must activate.",
+                    "type": "object"
+                },
+                "challengeID": {
+                    "type": "string"
+                }
+            }
+        },
         "handlers.APIRegisterRequest": {
             "type": "object",
             "properties": {
@@ -2802,6 +3009,14 @@ const docTemplate = `{
                 "agentVersion": {
                     "type": "string",
                     "example": "v2.27.0"
+                },
+                "attestation": {
+                    "description": "Attestation is the optional TPM challenge exchange.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/handlers.APIRegisterAttestation"
+                        }
+                    ]
                 },
                 "bootState": {
                     "description": "BootState is the node's reported boot state (optional): one of\nactive | passive | recovery | autoreset (unknown values pass through).",
@@ -2957,6 +3172,45 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "path": {
+                    "type": "string"
+                }
+            }
+        },
+        "handlers.ExtensionCatalogCompatResponse": {
+            "type": "object",
+            "properties": {
+                "catalog": {
+                    "description": "Catalog is the catalog that was read.",
+                    "type": "string"
+                },
+                "host": {
+                    "description": "Host is what the layers were checked against.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/handlers.ExtensionHost"
+                        }
+                    ]
+                },
+                "hostKnown": {
+                    "description": "HostKnown is false when neither the kernel nor the Hadron version could\nbe told. Every layer is then reported compatible, because nothing was\nchecked, and a client should not present that as a finding.",
+                    "type": "boolean"
+                },
+                "layers": {
+                    "description": "Layers lists every layer of the catalog, compatible or not.",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/extensions.LayerCompat"
+                    }
+                }
+            }
+        },
+        "handlers.ExtensionHost": {
+            "type": "object",
+            "properties": {
+                "hadron": {
+                    "type": "string"
+                },
+                "kernel": {
                     "type": "string"
                 }
             }
@@ -3318,6 +3572,9 @@ const docTemplate = `{
                 "saved": {
                     "type": "boolean"
                 },
+                "standardInstaller": {
+                    "type": "boolean"
+                },
                 "tar": {
                     "type": "boolean"
                 },
@@ -3526,6 +3783,10 @@ const docTemplate = `{
                 "agentVersion": {
                     "type": "string"
                 },
+                "attestedAt": {
+                    "description": "AttestedAt is when the node last passed the TPM challenge.",
+                    "type": "string"
+                },
                 "bootState": {
                     "description": "BootState is the node's reported boot state for day-2 lifecycle (e.g. a node\nthat booted the passive image signals a broken active image). Known values:\nactive | passive | recovery | autoreset — but unknown values are accepted\nand stored as-is so future boot states pass through without a server change.",
                     "type": "string"
@@ -3539,6 +3800,10 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "createdAt": {
+                    "type": "string"
+                },
+                "ekPublicKey": {
+                    "description": "EKPublicKey is the PEM of the node's EK public key.",
                     "type": "string"
                 },
                 "group": {
@@ -3580,6 +3845,13 @@ const docTemplate = `{
                         "type": "string"
                     }
                 },
+                "pcrValues": {
+                    "description": "PCRValues are the hex PCR values the node quoted when it last attested.",
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "string"
+                    }
+                },
                 "phase": {
                     "type": "string"
                 },
@@ -3597,6 +3869,10 @@ const docTemplate = `{
                 },
                 "resetState": {
                     "description": "ResetState tracks the day-2 automatic-reset lifecycle across the reboot a\nreset command triggers (kairos-io/kairos#4255). A reset can't complete\nsynchronously — the agent selects the statereset boot entry and reboots — so\nthe command acks immediately and the real outcome is resolved here when the\nnode re-registers and reports its post-reboot boot state. One of:\n\"\" (none) | pending | in-progress | done | failed.",
+                    "type": "string"
+                },
+                "tpmHash": {
+                    "description": "TPMHash is the SHA-256 of the EK public key the node proved it holds at\nregistration; empty when the node never attested. Once set, a re-register\nmust prove the same TPM to get the API key back.",
                     "type": "string"
                 },
                 "updatedAt": {

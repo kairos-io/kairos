@@ -5,27 +5,28 @@
 // `sysext` map, because only that says which architectures an extension is
 // actually published for.
 
+import type { ExtensionCatalogCompat, ExtensionLayerCompat } from "@/api/extensionCatalog";
+
 // DEFAULT_EXTENSIONS_CATALOG is the catalog a build resolves names against
 // when the operator does not name one. It mirrors extensions.DefaultCatalog
 // in pkg/extensions: the UI pre-fills it so the operator can see and override
 // what is being read, but a build that did not override it sends no catalog
 // at all and lets the server stay authoritative.
 export const DEFAULT_EXTENSIONS_CATALOG =
-  "https://kairos-io.github.io/hadron-layers/releases.json";
+  "https://hadron-linux.io/layers/releases.json";
 
 // The default catalog publishes extensions built for Hadron only. Other
 // flavors get the catalogs the operator configured (`web
 // --extensions-catalog` or Settings), and none by default.
-const HADRON_IMAGE_REPO = "ghcr.io/kairos-io/hadron";
+const HADRON_IMAGE_REPOS = ["ghcr.io/kairos-io/hadron", "quay.io/kairos/hadron"];
 
 // isHadronBaseImage reports whether a base image ref is a Hadron image, so a
 // Custom build from a Hadron image gets the Hadron catalog too.
 export function isHadronBaseImage(ref: string): boolean {
   const trimmed = ref.trim();
-  return (
-    trimmed === HADRON_IMAGE_REPO ||
-    trimmed.startsWith(`${HADRON_IMAGE_REPO}:`) ||
-    trimmed.startsWith(`${HADRON_IMAGE_REPO}@`)
+  return HADRON_IMAGE_REPOS.some(
+    (repo) =>
+      trimmed === repo || trimmed.startsWith(`${repo}:`) || trimmed.startsWith(`${repo}@`),
   );
 }
 
@@ -49,9 +50,13 @@ export const SUGGESTED_EXTENSION_CATALOGS: SuggestedExtensionCatalog[] = [
 
 // extensionCatalogChoices lists the catalogs the builder offers: the Hadron
 // default first for a Hadron build, then the configured ones, without
-// duplicates.
+// duplicates. The Hadron catalog is never offered for another flavor, even
+// when it is configured in Settings, because its layers are built for Hadron
+// only.
 export function extensionCatalogChoices(hadron: boolean, configured: string[]): string[] {
-  const all = hadron ? [DEFAULT_EXTENSIONS_CATALOG, ...configured] : configured;
+  const all = hadron
+    ? [DEFAULT_EXTENSIONS_CATALOG, ...configured]
+    : configured.filter((url) => url !== DEFAULT_EXTENSIONS_CATALOG);
   return all.filter((url, index) => url !== "" && all.indexOf(url) === index);
 }
 
@@ -141,4 +146,56 @@ export function parseExtensionSelection(values: string[]): Record<string, string
     }
   }
   return selection;
+}
+
+// What the server says about one layer's fit with the base image, by name.
+export type ExtensionCompatIndex = {
+  host: { kernel?: string; hadron?: string };
+  layers: Record<string, ExtensionLayerCompat>;
+};
+
+// indexExtensionCompat turns the server's answer into a lookup by layer name.
+// It returns null when there is nothing to show: the base could not be read,
+// so "compatible" would only mean "not checked", or the answer is not the
+// shape this expects.
+export function indexExtensionCompat(
+  report: ExtensionCatalogCompat | null | undefined,
+): ExtensionCompatIndex | null {
+  if (!report || !report.hostKnown || !Array.isArray(report.layers)) return null;
+  const layers: Record<string, ExtensionLayerCompat> = {};
+  for (const layer of report.layers) {
+    if (typeof layer?.name === "string") {
+      layers[layer.name] = { ...layer, tags: Array.isArray(layer.tags) ? layer.tags : [] };
+    }
+  }
+  return { host: report.host ?? {}, layers };
+}
+
+export type IncompatibleExtension = { name: string; version: string; reason: string };
+
+// incompatibleSelections lists the picks that will not work with the base. A
+// bare pick is judged by the layer as a whole, since the build takes the
+// newest tag that fits; a pinned pick is judged by that tag.
+export function incompatibleSelections(
+  selection: Record<string, string>,
+  compat: ExtensionCompatIndex | null,
+): IncompatibleExtension[] {
+  if (!compat) return [];
+  const out: IncompatibleExtension[] = [];
+  for (const name of Object.keys(selection).sort()) {
+    const layer = compat.layers[name];
+    if (!layer) continue;
+    const version = selection[name];
+    if (version === LATEST_VERSION) {
+      if (!layer.compatible) {
+        out.push({ name, version: "latest", reason: layer.reason ?? "no version fits this base" });
+      }
+      continue;
+    }
+    const tag = layer.tags.find((t) => t.tag === version);
+    if (tag && !tag.compatible) {
+      out.push({ name, version, reason: tag.reason ?? `${version} does not fit this base` });
+    }
+  }
+  return out;
 }

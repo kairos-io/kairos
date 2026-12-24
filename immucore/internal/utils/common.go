@@ -79,7 +79,9 @@ func BootStateToLabelDevice() string {
 func GetRootDir() string {
 	cmdline, _ := os.ReadFile(GetHostProcCmdline())
 	switch {
-	case state.DetectUKIboot(string(cmdline)):
+	case state.DetectUKIboot(string(cmdline)), state.DetectMicroVM(string(cmdline)):
+		// Under UKI and on a microvm boot immucore moves into the real root
+		// before the stages run.
 		return "/"
 	default:
 		// Default is sysroot for normal no-pivot boot
@@ -169,7 +171,7 @@ func CleanupSlice(slice []string) []string {
 
 // GetTarget gets the target image and device to mount in /sysroot.
 func GetTarget(dryRun bool) (string, string, error) {
-	if IsUKI() {
+	if IsUKI() || IsMicroVM() {
 		return "", "", nil
 	}
 
@@ -227,6 +229,20 @@ func RebootOrWait(msg string, err error) {
 	announceOnConsoles(ConsoleDevices(), failureLine(msg, err, "Halting boot"))
 	if herr := syscall.Reboot(syscall.LINUX_REBOOT_CMD_HALT); herr != nil {
 		KLog.Logger.Err(herr).Msg("halt syscall failed; blocking to avoid boot continuation")
+		select {}
+	}
+}
+
+// RebootWithMessage writes msg to every console and restarts the machine. It
+// is for a planned reboot, not a failure: the caller has already told the boot
+// loader what to start next. It blocks if the reboot syscall fails, so the
+// boot never continues past it.
+func RebootWithMessage(msg string) {
+	KLog.Logger.Info().Msg(msg)
+	announceOnConsoles(ConsoleDevices(), msg+" - Rebooting")
+	syscall.Sync()
+	if err := syscall.Reboot(syscall.LINUX_REBOOT_CMD_RESTART); err != nil {
+		KLog.Logger.Err(err).Msg("reboot syscall failed; blocking to avoid boot continuation")
 		select {}
 	}
 }
@@ -509,13 +525,24 @@ func waitForKeyOn(dev string, done chan<- struct{}) {
 
 // DisableImmucore identifies if we need to be disabled
 // We disable if we boot from CD, netboot, squashfs recovery or have the rd.cos.disable stanza in cmdline.
+//
+// Matches whole cmdline tokens, not substrings: a value that only contains
+// one of the words, such as systemd.hostname=netbootsrv or a hostname in
+// dracut's ip= stanza, must not turn immucore off on an installed system.
 func DisableImmucore() bool {
 	cmdline, _ := os.ReadFile(GetHostProcCmdline())
-	cmdlineS := string(cmdline)
 
-	return strings.Contains(cmdlineS, "live:LABEL") || strings.Contains(cmdlineS, "live:CDLABEL") ||
-		strings.Contains(cmdlineS, "netboot") || strings.Contains(cmdlineS, "rd.cos.disable") ||
-		strings.Contains(cmdlineS, "rd.immucore.disable")
+	for _, tok := range strings.Fields(string(cmdline)) {
+		if strings.HasPrefix(tok, "root=live:LABEL") || strings.HasPrefix(tok, "root=live:CDLABEL") {
+			return true
+		}
+		key, _, _ := strings.Cut(tok, "=")
+		switch key {
+		case "netboot", "rd.cos.disable", "rd.immucore.disable":
+			return true
+		}
+	}
+	return false
 }
 
 // RootRW tells us if the mode to mount root.
@@ -660,8 +687,10 @@ func detectWriteProtected() bool {
 	// runs. Live media must not carry it at all, or booting an installer ISO
 	// on a unit with a frozen disk attached would write the sentinel and skip
 	// the cdrom datasource stage. In-RAM boots carry live:LABEL on the cmdline
-	// too, which is why DisableImmucore alone is not the test.
-	if IsUKI() || (!BootInRAM() && DisableImmucore()) {
+	// too, which is why DisableImmucore alone is not the test. A microvm guest
+	// has no Kairos disk at all: probing would wait for labels that cannot
+	// appear, and a forced answer would skip its datasource stages.
+	if IsUKI() || IsMicroVM() || (!BootInRAM() && DisableImmucore()) {
 		KLog.Logger.Debug().Msg("Read-only media layout is not applicable to this boot; not probing")
 		return false
 	}
@@ -753,6 +782,23 @@ func GetState() string {
 
 	KLog.Logger.Debug().Str("what", label).Msg("Get state label")
 	return filepath.Join("/dev/disk/by-label/", label)
+}
+
+// IsMicroVM reports whether this boot selected the microvm mode on the kernel
+// command line.
+func IsMicroVM() bool {
+	cmdline, err := os.ReadFile(GetHostProcCmdline())
+	if err != nil {
+		return false
+	}
+	return state.DetectMicroVM(string(cmdline))
+}
+
+// RootIsFinal reports whether immucore runs inside the root the system will
+// boot, and not in an initramfs next to a /sysroot. That is the case under UKI
+// and on a microvm boot.
+func RootIsFinal() bool {
+	return IsUKI() || IsMicroVM()
 }
 
 func IsUKI() bool {

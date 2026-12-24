@@ -10,6 +10,7 @@ import (
 	"github.com/kairos-io/kairos/v4/agent/pkg/action"
 	agentConfig "github.com/kairos-io/kairos/v4/agent/pkg/config"
 	v1mock "github.com/kairos-io/kairos/v4/agent/tests/mocks"
+	"github.com/kairos-io/kairos/v4/sdk/extensions"
 	sdkConfig "github.com/kairos-io/kairos/v4/sdk/types/config"
 	sdkLogger "github.com/kairos-io/kairos/v4/sdk/types/logger"
 	. "github.com/onsi/ginkgo/v2"
@@ -87,7 +88,7 @@ var _ = Describe("Sysext Actions test", Label("sysext"), func() {
 		}
 
 		It("installs an exact version for the configured platform", func() {
-			resolved, err := action.InstallCatalogExtension(config, strings.NewReader(catalog()), "git", "1.0.0", config.Platform.GolangArch)
+			resolved, err := action.InstallCatalogExtension(config, strings.NewReader(catalog()), "git", "1.0.0", config.Platform.GolangArch, extensions.Host{})
 			Expect(err).ToNot(HaveOccurred())
 			Expect(resolved.Version).To(Equal("1.0.0"))
 			Expect(resolved.Architecture).To(Equal("amd64"))
@@ -95,15 +96,42 @@ var _ = Describe("Sysext Actions test", Label("sysext"), func() {
 		})
 
 		It("installs the latest version for the requested platform", func() {
-			resolved, err := action.InstallCatalogExtension(config, strings.NewReader(catalog()), "git", "", "arm64")
+			resolved, err := action.InstallCatalogExtension(config, strings.NewReader(catalog()), "git", "", "arm64", extensions.Host{})
 			Expect(err).ToNot(HaveOccurred())
 			Expect(resolved.Version).To(Equal("2.0.0"))
 			Expect(resolved.Architecture).To(Equal("arm64"))
 			Expect(extractor.WasCalledWithImageRef("ghcr.io/kairos-io/git@sha256:" + arm64Digest)).To(BeTrue())
 		})
 
+		Describe("on a host with a kernel", func() {
+			const (
+				k5Digest = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+				k7Digest = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+			)
+			kernelCatalog := func() string {
+				return fmt.Sprintf(`{"repo":"kairos-io/hadron-layers","layers":[{"name":"drbd","latest":"9.3.5","tags":[`+
+					`{"tag":"9.3.5-k7.3.5","kernel":"7.3.5","kernel_compat":"7.3.5","hadron_compat":"*","sysext":{"amd64":{"oci":"ghcr.io/kairos-io/drbd@sha256:%s"}}},`+
+					`{"tag":"9.3.5","kernel_compat":"7.3.7","hadron_compat":"*","sysext":{"amd64":{"oci":"ghcr.io/kairos-io/drbd@sha256:%s"}}},`+
+					`{"tag":"9.3.5-k7.3.7","kernel":"7.3.7","kernel_compat":"7.3.7","hadron_compat":"*","sysext":{"amd64":{"oci":"ghcr.io/kairos-io/drbd@sha256:%s"}}}]}]}`, k5Digest, k7Digest, k7Digest)
+			}
+
+			It("installs the build for the running kernel", func() {
+				resolved, err := action.InstallCatalogExtension(config, strings.NewReader(kernelCatalog()), "drbd", "", "amd64", extensions.Host{Kernel: "7.3.5-hadron"})
+				Expect(err).ToNot(HaveOccurred())
+				Expect(resolved.Version).To(Equal("9.3.5-k7.3.5"))
+				Expect(extractor.WasCalledWithImageRef("ghcr.io/kairos-io/drbd@sha256:" + k5Digest)).To(BeTrue())
+			})
+
+			It("refuses a pinned version built for another kernel and extracts nothing", func() {
+				_, err := action.InstallCatalogExtension(config, strings.NewReader(kernelCatalog()), "drbd", "9.3.5-k7.3.7", "amd64", extensions.Host{Kernel: "7.3.5-hadron"})
+				Expect(err).To(MatchError(ContainSubstring("needs kernel 7.3.7")))
+				Expect(err).To(MatchError(ContainSubstring("runs 7.3.5")))
+				Expect(extractor.ClientCalls).To(BeEmpty())
+			})
+		})
+
 		It("does not extract when catalog resolution fails", func() {
-			_, err := action.InstallCatalogExtension(config, strings.NewReader(catalog()), "missing", "", "amd64")
+			_, err := action.InstallCatalogExtension(config, strings.NewReader(catalog()), "missing", "", "amd64", extensions.Host{})
 			Expect(err).To(MatchError(`layer "missing" is not available`))
 			Expect(extractor.ClientCalls).To(BeEmpty())
 		})

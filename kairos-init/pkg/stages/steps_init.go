@@ -35,13 +35,13 @@ const (
 	serviceSSHD              = "sshd"
 )
 
-// osDracutFamilies is the yip OnlyIfOs value for "every distribution whose
+// OSDracutFamilies is the yip OnlyIfOs value for "every distribution whose
 // initramfs is built by dracut", which is every supported one except Alpine.
 // The stages that write dracut config, dracut modules or units into the
 // initramfs all gate on it, so they share the constant rather than five
 // copies of a regex that has to be edited in lockstep when a distribution is
 // added.
-const osDracutFamilies = `Ubuntu.*|Debian.*|Fedora.*|CentOS.*|Red\sHat.*|Rocky.*|AlmaLinux.*|Oracle\sLinux.*|[Oo]penSUSE.*|SUSE.*|Hadron.*`
+const OSDracutFamilies = `Ubuntu.*|Debian.*|Fedora.*|CentOS.*|Red\sHat.*|Rocky.*|AlmaLinux.*|Oracle\sLinux.*|[Oo]penSUSE.*|SUSE.*|Hadron.*`
 
 // Paths, relative to the root of the image being built, that tell which
 // network daemons the initramfs can use.
@@ -52,6 +52,10 @@ const (
 	resolvectlBinary      = "usr/bin/resolvectl"
 	dracutModulesDir      = "usr/lib/dracut/modules.d"
 )
+
+// InitrdDracutOS is the yip OnlyIfOs value of the stage that builds the initramfs
+// with dracut. It also matches SLES, which OSDracutFamilies leaves out.
+const InitrdDracutOS = "Ubuntu.*|Debian.*|Fedora.*|CentOS.*|Red\\sHat.*|Rocky.*|AlmaLinux.*|Oracle\\sLinux.*|SLES.*|[Oo]penSUSE.*|SUSE.*|Hadron.*"
 
 // GetInitrdStage Returns the initrd stage
 // This stage cleans up any existing initrd files and creates a new one
@@ -108,7 +112,7 @@ func GetInitrdStage(_ values.System, logger logger.KairosLogger) ([]schema.Stage
 		stage = append(stage, []schema.Stage{
 			{
 				Name:     "Create new initrd",
-				OnlyIfOs: "Ubuntu.*|Debian.*|Fedora.*|CentOS.*|Red\\sHat.*|Rocky.*|AlmaLinux.*|Oracle\\sLinux.*|SLES.*|[Oo]penSUSE.*|SUSE.*|Hadron.*",
+				OnlyIfOs: InitrdDracutOS,
 				Commands: []string{
 					fmt.Sprintf("depmod -a %s", kernel),
 					dracutCmd,
@@ -990,6 +994,63 @@ func resolvedModuleAvailable(root string) bool {
 	return err == nil && len(modules) > 0
 }
 
+// The values dracut takes in compress= that kairos-init writes.
+const (
+	InitrdCompressXZ   = "xz"
+	InitrdCompressZstd = "zstd"
+)
+
+// initrdZstdSince is the first release of each distribution whose initramfs
+// is compressed with zstd. An empty constraint means every release. A
+// distribution that is not listed keeps xz.
+//
+// A release is listed when the kernel it ships can unpack a zstd initramfs
+// (CONFIG_RD_ZSTD, Linux 5.9 and later) and its dracut knows compress="zstd".
+// Ubuntu 20.04 is the reason for the table: it was released with Linux 5.4,
+// which cannot, so it stays on xz whatever kernel is installed today.
+var initrdZstdSince = map[values.Distro]string{
+	values.Hadron:       "",
+	values.Ubuntu:       ">= 22.04",
+	values.Debian:       ">= 12",
+	values.Fedora:       ">= 40",
+	values.RockyLinux:   ">= 9",
+	values.AlmaLinux:    ">= 9",
+	values.OpenSUSELeap: ">= 16",
+}
+
+// InitrdCompression returns the compressor dracut is told to use for the
+// initramfs of the given system and board model.
+//
+// xz gives the smallest file and every supported distribution has it, but the
+// kernel unpacks it slowly: about 3.1 s for the initramfs of a Hadron image in
+// a virtual machine, against 0.8 s for zstd. zstd is chosen where
+// initrdZstdSince says it is known to work, and xz everywhere else.
+//
+// Only Hadron gets zstd on a board model: on the other distributions a board
+// model boots a kernel of the board vendor, whose configuration is not known
+// here.
+func InitrdCompression(sis values.System, model values.Model) string {
+	constraint, listed := initrdZstdSince[sis.Distro]
+	if !listed {
+		return InitrdCompressXZ
+	}
+	if constraint == "" {
+		return InitrdCompressZstd
+	}
+	if model != "" && model != values.Generic {
+		return InitrdCompressXZ
+	}
+	ver, err := sis.ParsedVersion()
+	if err != nil {
+		return InitrdCompressXZ
+	}
+	c, err := semver.NewConstraint(constraint)
+	if err != nil || !c.Check(ver) {
+		return InitrdCompressXZ
+	}
+	return InitrdCompressZstd
+}
+
 // GetKairosInitramfsFilesStage installs the kairos initramfs files
 // This stage is used to install the initramfs files that are needed for the system to boot
 func GetKairosInitramfsFilesStage(sis values.System, l logger.KairosLogger) ([]schema.Stage, error) {
@@ -1103,7 +1164,7 @@ func GetKairosInitramfsFilesStage(sis values.System, l logger.KairosLogger) ([]s
 			},
 			{
 				Name:     "Add xhci_pci_renesas module to initramfs",
-				OnlyIfOs: osDracutFamilies,
+				OnlyIfOs: OSDracutFamilies,
 				Files: []schema.File{
 					{
 						Path:        bundled.DracutXhciRenesasPath,
@@ -1116,7 +1177,7 @@ func GetKairosInitramfsFilesStage(sis values.System, l logger.KairosLogger) ([]s
 			},
 			{
 				Name:     "Add sysext module to initramfs",
-				OnlyIfOs: osDracutFamilies,
+				OnlyIfOs: OSDracutFamilies,
 				If:       strconv.FormatBool(sysextModule),
 				Files: []schema.File{
 					{
@@ -1130,7 +1191,7 @@ func GetKairosInitramfsFilesStage(sis values.System, l logger.KairosLogger) ([]s
 			},
 			{
 				Name:     "Add network module to initramfs",
-				OnlyIfOs: osDracutFamilies,
+				OnlyIfOs: OSDracutFamilies,
 				Files: []schema.File{
 					{
 						Path:        bundled.DracutNetworkPath,
@@ -1143,14 +1204,14 @@ func GetKairosInitramfsFilesStage(sis values.System, l logger.KairosLogger) ([]s
 			},
 			{
 				Name:     "Add immucore module to initramfs",
-				OnlyIfOs: osDracutFamilies,
+				OnlyIfOs: OSDracutFamilies,
 				Files: []schema.File{
 					{
 						Path:        bundled.DracutConfigPath,
 						Owner:       0,
 						Group:       0,
 						Permissions: 0644,
-						Content:     bundled.ImmucoreConfigDracut,
+						Content:     fmt.Sprintf(bundled.ImmucoreConfigDracut, InitrdCompression(sis, values.Model(config.DefaultConfig.Model))),
 					},
 					{
 						Path:        bundled.DracutImmucoreModuleSetupPath,
@@ -1183,7 +1244,7 @@ func GetKairosInitramfsFilesStage(sis values.System, l logger.KairosLogger) ([]s
 			// splash: it is not built with dracut at all.
 			{
 				Name:     "Add splash module to initramfs",
-				OnlyIfOs: osDracutFamilies,
+				OnlyIfOs: OSDracutFamilies,
 				Files: []schema.File{
 					{
 						Path:        bundled.DracutSplashPath,
