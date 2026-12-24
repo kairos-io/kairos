@@ -203,7 +203,7 @@ var _ = Describe("applyGrubTemplate", Label("iso"), func() {
 
 	It("accepts every id the template defines", func() {
 		for _, id := range constants.LiveGrubEntries {
-			result, err := applyGrubTemplate(constants.GrubLiveBiosCfg, "", "", "", id)
+			result, err := applyGrubTemplate(constants.GrubLiveBiosCfg, "", "", "", id, "")
 			Expect(err).ToNot(HaveOccurred(), "rejected %s", id)
 			Expect(string(result)).To(ContainSubstring(fmt.Sprintf("set default=%q", id)))
 		}
@@ -214,7 +214,7 @@ var _ = Describe("applyGrubTemplate", Label("iso"), func() {
 	// does not fail the boot: the ISO installs the disk without asking.
 	// The build has to refuse it instead.
 	It("refuses an id the template does not define", func() {
-		_, err := applyGrubTemplate(constants.GrubLiveBiosCfg, "", "", "", "kairos-interactive")
+		_, err := applyGrubTemplate(constants.GrubLiveBiosCfg, "", "", "", "kairos-interactive", "")
 		Expect(err).To(MatchError(ContainSubstring(`unknown default live grub entry "kairos-interactive"`)))
 		// The message has to name the ids, since the id is not guessable
 		// from the menu titles a user sees.
@@ -232,7 +232,7 @@ var _ = Describe("applyGrubTemplate", Label("iso"), func() {
 			"Kairos\"\nset timeout=0",
 			"Kairos (install)",
 		} {
-			_, err := applyGrubTemplate(constants.GrubLiveBiosCfg, "", "", "", id)
+			_, err := applyGrubTemplate(constants.GrubLiveBiosCfg, "", "", "", id, "")
 			Expect(err).To(HaveOccurred(), "accepted %q", id)
 		}
 	})
@@ -248,7 +248,7 @@ var _ = Describe("applyGrubTemplate", Label("iso"), func() {
 
 	It("takes a padded id, since a shell or a yaml quote leaves whitespace", func() {
 		result, err := applyGrubTemplate(constants.GrubLiveBiosCfg, "", "", "",
-			"  "+constants.LiveGrubEntryBootLocal+"\n")
+			"  "+constants.LiveGrubEntryBootLocal+"\n", "")
 		Expect(err).ToNot(HaveOccurred())
 		Expect(string(result)).To(ContainSubstring(
 			fmt.Sprintf("set default=%q", constants.LiveGrubEntryBootLocal)))
@@ -259,7 +259,7 @@ var _ = Describe("applyGrubTemplate", Label("iso"), func() {
 // rendered config rather than on the entry id check.
 func mustApplyGrubTemplate(cfg []byte, nomodeset, extendCmdline, liveConsole, defaultEntry string) []byte {
 	GinkgoHelper()
-	out, err := applyGrubTemplate(cfg, nomodeset, extendCmdline, liveConsole, defaultEntry)
+	out, err := applyGrubTemplate(cfg, nomodeset, extendCmdline, liveConsole, defaultEntry, "")
 	Expect(err).ToNot(HaveOccurred())
 	return out
 }
@@ -355,18 +355,68 @@ var _ = Describe("newLiveISOSpec", Label("iso"), func() {
 // applyGrubTemplate is only right if the spec reaches it. Without this, the
 // helper keeps its default and the build silently ignores the field.
 var _ = Describe("prepareBootArtifacts", Label("iso"), func() {
-	writeGrubCfg := func(spec *LiveISO) string {
+	writeGrubCfgFrom := func(spec *LiveISO, rootDir string) string {
 		isoDir := GinkgoT().TempDir()
 		Expect(os.MkdirAll(filepath.Join(isoDir, "boot"), 0o755)).To(Succeed())
 
 		cfg, err := NewBuildConfig(WithLogger(logger.NewKairosLogger("test", "error", false)))
 		Expect(err).ToNot(HaveOccurred())
-		Expect(NewBuildISOAction(cfg, spec).prepareBootArtifacts(isoDir)).To(Succeed())
+		Expect(NewBuildISOAction(cfg, spec).prepareBootArtifacts(isoDir, rootDir)).To(Succeed())
 
 		written, err := os.ReadFile(filepath.Join(isoDir, constants.GrubPrefixDir, constants.GrubCfg))
 		Expect(err).ToNot(HaveOccurred())
 		return string(written)
 	}
+	writeGrubCfg := func(spec *LiveISO) string {
+		return writeGrubCfgFrom(spec, GinkgoT().TempDir())
+	}
+	rootfsWith := func(file, content string) string {
+		root := GinkgoT().TempDir()
+		Expect(os.MkdirAll(filepath.Join(root, "etc"), 0o755)).To(Succeed())
+		Expect(os.WriteFile(filepath.Join(root, "etc", file), []byte(content), 0o644)).To(Succeed())
+		return root
+	}
+	menuTitles := func(cfg string) []string {
+		var titles []string
+		for _, m := range regexp.MustCompile(`(?m)^\s*(?:menuentry|submenu) "([^"]*)"`).FindAllStringSubmatch(cfg, -1) {
+			titles = append(titles, m[1])
+		}
+		return titles
+	}
+
+	It("titles the live menu Kairos when the image sets no GRUB_ENTRY_NAME", func() {
+		cfg := writeGrubCfgFrom(&LiveISO{}, rootfsWith("kairos-release", "KAIROS_FLAVOR=\"hadron\"\n"))
+		Expect(cfg).To(ContainSubstring(`menuentry "Kairos (install)"`))
+		Expect(cfg).To(ContainSubstring(`menuentry "Kairos (boot local node from livecd)"`))
+		Expect(cfg).To(ContainSubstring(`menuentry "Kairos (debug)"`))
+		Expect(cfg).To(ContainSubstring(`submenu "Kairos (boot to RAM)"`))
+		Expect(cfg).To(ContainSubstring(`menuentry "Boot Kairos to RAM now"`))
+		Expect(cfg).ToNot(ContainSubstring("{{NAME}}"))
+	})
+
+	It("titles the live menu with GRUB_ENTRY_NAME from kairos-release", func() {
+		cfg := writeGrubCfgFrom(&LiveISO{}, rootfsWith("kairos-release", "GRUB_ENTRY_NAME=\"MyOS\"\n"))
+		Expect(cfg).To(ContainSubstring(`menuentry "MyOS (install)"`))
+		Expect(cfg).To(ContainSubstring(`menuentry "MyOS (boot local node from livecd)"`))
+		Expect(cfg).To(ContainSubstring(`menuentry "MyOS (debug)"`))
+		Expect(cfg).To(ContainSubstring(`submenu "MyOS (boot to RAM)"`))
+		Expect(cfg).To(ContainSubstring(`menuentry "Boot MyOS to RAM now"`))
+		Expect(cfg).ToNot(ContainSubstring("Kairos ("))
+	})
+
+	It("falls back to os-release when kairos-release has no name", func() {
+		root := rootfsWith("os-release", "GRUB_ENTRY_NAME=LocalAI\n")
+		Expect(os.WriteFile(filepath.Join(root, "etc", "kairos-release"), []byte("KAIROS_FLAVOR=x\n"), 0o644)).To(Succeed())
+		Expect(writeGrubCfgFrom(&LiveISO{}, root)).To(ContainSubstring(`menuentry "LocalAI (install)"`))
+	})
+
+	// A quote would end the title early and a newline would split the entry,
+	// either of which leaves grub with a menu it cannot parse.
+	It("strips quotes and newlines from the name", func() {
+		cfg := writeGrubCfgFrom(&LiveISO{}, rootfsWith("kairos-release", "GRUB_ENTRY_NAME=\"My\\\"OS\\nX\"\n"))
+		Expect(menuTitles(cfg)).To(ContainElement("MyOSX (install)"))
+		Expect(cfg).ToNot(ContainSubstring(`My"OS`))
+	})
 
 	It("boots the installer when the spec names no entry", func() {
 		Expect(writeGrubCfg(&LiveISO{})).To(ContainSubstring(
@@ -387,7 +437,7 @@ var _ = Describe("prepareBootArtifacts", Label("iso"), func() {
 		Expect(err).ToNot(HaveOccurred())
 
 		err = NewBuildISOAction(cfg, &LiveISO{DefaultGrubEntry: "kairos-interactive"}).
-			prepareBootArtifacts(isoDir)
+			prepareBootArtifacts(isoDir, GinkgoT().TempDir())
 		Expect(err).To(MatchError(ContainSubstring("unknown default live grub entry")))
 		Expect(filepath.Join(isoDir, constants.GrubPrefixDir, constants.GrubCfg)).ToNot(BeAnExistingFile())
 	})
@@ -403,7 +453,7 @@ var _ = Describe("prepareBootArtifacts", Label("iso"), func() {
 		Expect(err).ToNot(HaveOccurred())
 
 		Expect(NewBuildISOAction(cfg, &LiveISO{DefaultGrubEntry: "kairos-interactive"}).
-			prepareBootArtifacts(isoDir)).To(Succeed())
+			prepareBootArtifacts(isoDir, GinkgoT().TempDir())).To(Succeed())
 		Expect(os.ReadFile(own)).To(Equal([]byte("# shipped by the rootfs\n")))
 	})
 })

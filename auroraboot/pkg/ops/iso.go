@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/joho/godotenv"
 	"github.com/kairos-io/kairos/auroraboot/internal"
 	"github.com/kairos-io/kairos/auroraboot/pkg/constants"
 	"github.com/kairos-io/kairos/auroraboot/pkg/extensions"
@@ -433,7 +434,7 @@ func (b *BuildISOAction) ISORun() (err error) {
 		return err
 	}
 
-	err = b.prepareBootArtifacts(isoDir)
+	err = b.prepareBootArtifacts(isoDir, rootDir)
 	if err != nil {
 		b.cfg.Logger.Errorf("Failed preparing boot artifacts: %v", err)
 		return err
@@ -473,8 +474,9 @@ func resolveDefaultGrubEntry(defaultEntry string) (string, error) {
 		defaultEntry, strings.Join(constants.LiveGrubEntries, ", "), constants.LiveGrubEntryInstall)
 }
 
-// applyGrubTemplate replaces placeholders in the grub config template.
-func applyGrubTemplate(cfg []byte, nomodeset, extendCmdline, liveConsole, defaultEntry string) ([]byte, error) {
+// applyGrubTemplate replaces placeholders in the grub config template. name is
+// the OS name the menu titles carry, Kairos when empty.
+func applyGrubTemplate(cfg []byte, nomodeset, extendCmdline, liveConsole, defaultEntry, name string) ([]byte, error) {
 	liveConsole = strings.NewReplacer("\n", "", "\r", "").Replace(strings.TrimSpace(liveConsole))
 	if liveConsole == "" {
 		liveConsole = "console=ttyS0 console=tty1"
@@ -483,16 +485,22 @@ func applyGrubTemplate(cfg []byte, nomodeset, extendCmdline, liveConsole, defaul
 	if err != nil {
 		return nil, err
 	}
+	// A quote would end a menu title early and a newline would split the entry.
+	name = strings.TrimSpace(strings.NewReplacer("\n", "", "\r", "", `"`, "").Replace(name))
+	if name == "" {
+		name = agentconstants.GrubDefEntry
+	}
 	out := strings.ReplaceAll(string(cfg), "{{NOMODESET}}", nomodeset)
 	out = strings.ReplaceAll(out, "{{EXTEND_CMDLINE}}", extendCmdline)
 	out = strings.ReplaceAll(out, "{{LIVE_CONSOLE}}", liveConsole)
 	out = strings.ReplaceAll(out, "{{DEFAULT_ENTRY}}", defaultEntry)
+	out = strings.ReplaceAll(out, "{{NAME}}", name)
 	return []byte(out), nil
 }
 
 // prepareBootArtifacts will write the needed artifacts for BIOS cd boot into the isoDir
 // so xorriso can use those to build the bootable iso file
-func (b *BuildISOAction) prepareBootArtifacts(isoDir string) error {
+func (b *BuildISOAction) prepareBootArtifacts(isoDir, rootDir string) error {
 	err := os.WriteFile(filepath.Join(isoDir, constants.IsoBootFile), constants.Eltorito, constants.FilePerm)
 	if err != nil {
 		return err
@@ -527,7 +535,7 @@ func (b *BuildISOAction) prepareBootArtifacts(isoDir string) error {
 		if b.spec != nil {
 			defaultEntry = b.spec.DefaultGrubEntry
 		}
-		grubCfg, err := applyGrubTemplate(constants.GrubLiveBiosCfg, nomodeset, extendCmdline, liveConsole, defaultEntry)
+		grubCfg, err := applyGrubTemplate(constants.GrubLiveBiosCfg, nomodeset, extendCmdline, liveConsole, defaultEntry, liveMenuName(rootDir))
 		if err != nil {
 			return err
 		}
@@ -1055,4 +1063,17 @@ func WithArch(arch string) func(r *sdkConfig.Config) error {
 		}
 		return nil
 	}
+}
+
+// liveMenuName is the name the live menu titles carry: GRUB_ENTRY_NAME from the
+// rootfs kairos-release, else os-release, which is where the installer looks
+// for the name of the installed menu. It is empty when the image sets none.
+func liveMenuName(rootDir string) string {
+	for _, f := range []string{"kairos-release", "os-release"} {
+		env, err := godotenv.Read(filepath.Join(rootDir, "etc", f))
+		if err == nil && env["GRUB_ENTRY_NAME"] != "" {
+			return env["GRUB_ENTRY_NAME"]
+		}
+	}
+	return ""
 }
