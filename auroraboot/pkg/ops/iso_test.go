@@ -394,6 +394,20 @@ var _ = Describe("prepareBootArtifacts", Label("iso"), func() {
 		Expect(cfg).ToNot(ContainSubstring("{{NAME}}"))
 	})
 
+	It("titles the live menu with KAIROS_BOOT_NAME, which wins over GRUB_ENTRY_NAME", func() {
+		cfg := writeGrubCfgFrom(&LiveISO{}, rootfsWith("kairos-release", "GRUB_ENTRY_NAME=\"Old\"\nKAIROS_BOOT_NAME=\"MyOS\"\n"))
+		Expect(menuTitles(cfg)).To(ConsistOf(
+			"MyOS (install)", "MyOS (boot local node from livecd)", "MyOS (debug)", "MyOS (boot to RAM)",
+			"Boot MyOS to RAM now", "Text mode",
+			// the informational lines of the boot to RAM submenu
+			ContainSubstring("'Boot to RAM'"), ContainSubstring("immucore"), ContainSubstring("empty disk"),
+			ContainSubstring("no users"), ContainSubstring("one user"), ContainSubstring("via a config"),
+			ContainSubstring("provider or attached"), "",
+		))
+		Expect(cfg).ToNot(ContainSubstring("Old"))
+		Expect(cfg).ToNot(ContainSubstring("{{NAME}}"))
+	})
+
 	It("titles the live menu with GRUB_ENTRY_NAME from kairos-release", func() {
 		cfg := writeGrubCfgFrom(&LiveISO{}, rootfsWith("kairos-release", "GRUB_ENTRY_NAME=\"MyOS\"\n"))
 		Expect(cfg).To(ContainSubstring(`menuentry "MyOS (install)"`))

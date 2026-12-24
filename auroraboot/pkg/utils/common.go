@@ -71,6 +71,15 @@ func GolangArchToArch(arch string) (string, error) {
 	}
 }
 
+// bootBranding is the title of the boot entries: the boot-branding setting,
+// which build-uki fills with the image's name when the flag is not given, else Kairos.
+func bootBranding() string {
+	if b := viper.GetString("boot-branding"); b != "" {
+		return b
+	}
+	return constants.DefaultBootName
+}
+
 // GetUkiCmdline returns the cmdline to be used for the kernel.
 // The cmdline can be overridden by the user using the cmdline flag.
 // For each cmdline passed, we generate a uki file with that cmdline
@@ -85,7 +94,7 @@ func GetUkiCmdline() []BootEntry {
 		cmdline := defaultCmdLine + " " + cmdlineExtend
 		return []BootEntry{{
 			Cmdline:  cmdline,
-			Title:    viper.GetString("boot-branding"),
+			Title:    bootBranding(),
 			FileName: NameFromCmdline(constants.ArtifactBaseName, cmdline),
 		}}
 	}
@@ -93,7 +102,7 @@ func GetUkiCmdline() []BootEntry {
 	// default entry
 	result := []BootEntry{{
 		Cmdline:  defaultCmdLine,
-		Title:    viper.GetString("boot-branding"),
+		Title:    bootBranding(),
 		FileName: NameFromCmdline(constants.ArtifactBaseName, defaultCmdLine),
 	}}
 
@@ -102,7 +111,7 @@ func GetUkiCmdline() []BootEntry {
 		cmdline := defaultCmdLine + " " + extra
 		result = append(result, BootEntry{
 			Cmdline:  cmdline,
-			Title:    viper.GetString("boot-branding"),
+			Title:    bootBranding(),
 			FileName: NameFromCmdline(constants.ArtifactBaseName, cmdline),
 		})
 	}
@@ -122,11 +131,11 @@ func GetUkiSingleCmdlines(_ logger.KairosLogger) []BootEntry {
 
 		before, after, hasTitle := strings.Cut(userValue, ":")
 		if hasTitle {
-			bootEntry.Title = fmt.Sprintf("%s (%s)", viper.GetString("boot-branding"), before)
+			bootEntry.Title = fmt.Sprintf("%s (%s)", bootBranding(), before)
 			bootEntry.Cmdline = defaultCmdLine + " " + after
 			bootEntry.FileName = strings.ReplaceAll(before, " ", "_")
 		} else {
-			bootEntry.Title = viper.GetString("boot-branding")
+			bootEntry.Title = bootBranding()
 			bootEntry.Cmdline = defaultCmdLine + " " + before
 			bootEntry.FileName = NameFromCmdline("single_entry", before)
 		}

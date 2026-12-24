@@ -778,7 +778,6 @@ func NewResetSpec(cfg *sdkConfig.Config) (*spec.ResetSpec, error) {
 		Target:           target,
 		Partitions:       ep,
 		Efi:              efiExists,
-		GrubDefEntry:     constants.GrubDefEntry,
 		GrubConf:         constants.GrubConf,
 		Tty:              constants.DefaultTty,
 		FormatPersistent: true,

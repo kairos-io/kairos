@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/joho/godotenv"
 	"github.com/kairos-io/kairos/auroraboot/internal"
 	"github.com/kairos-io/kairos/auroraboot/pkg/constants"
 	"github.com/kairos-io/kairos/auroraboot/pkg/extensions"
@@ -485,7 +484,9 @@ func applyGrubTemplate(cfg []byte, nomodeset, extendCmdline, liveConsole, defaul
 	if err != nil {
 		return nil, err
 	}
-	// A quote would end a menu title early and a newline would split the entry.
+	// sdkutils.BootName already cleans the image's name; this also covers a name
+	// that arrives another way. A quote would end a menu title early and a newline
+	// would split the entry.
 	name = strings.TrimSpace(strings.NewReplacer("\n", "", "\r", "", `"`, "").Replace(name))
 	if name == "" {
 		name = agentconstants.GrubDefEntry
@@ -535,7 +536,7 @@ func (b *BuildISOAction) prepareBootArtifacts(isoDir, rootDir string) error {
 		if b.spec != nil {
 			defaultEntry = b.spec.DefaultGrubEntry
 		}
-		grubCfg, err := applyGrubTemplate(constants.GrubLiveBiosCfg, nomodeset, extendCmdline, liveConsole, defaultEntry, liveMenuName(rootDir))
+		grubCfg, err := applyGrubTemplate(constants.GrubLiveBiosCfg, nomodeset, extendCmdline, liveConsole, defaultEntry, sdkutils.BootName(rootDir))
 		if err != nil {
 			return err
 		}
@@ -1063,17 +1064,4 @@ func WithArch(arch string) func(r *sdkConfig.Config) error {
 		}
 		return nil
 	}
-}
-
-// liveMenuName is the name the live menu titles carry: GRUB_ENTRY_NAME from the
-// rootfs kairos-release, else os-release, which is where the installer looks
-// for the name of the installed menu. It is empty when the image sets none.
-func liveMenuName(rootDir string) string {
-	for _, f := range []string{"kairos-release", "os-release"} {
-		env, err := godotenv.Read(filepath.Join(rootDir, "etc", f))
-		if err == nil && env["GRUB_ENTRY_NAME"] != "" {
-			return env["GRUB_ENTRY_NAME"]
-		}
-	}
-	return ""
 }

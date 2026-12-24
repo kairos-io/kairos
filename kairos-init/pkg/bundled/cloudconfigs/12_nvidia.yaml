@@ -17,7 +17,6 @@ stages:
           cosign: false
           verify: false
           install:
-            grub-entry-name: "Kairos"
             system:
               size: 4500
             recovery-system:
@@ -31,13 +30,11 @@ stages:
               efi:
                 size: 128
           upgrade:
-            grub-entry-name: "Kairos"
             recovery-system:
               size: 4500
             system:
               size: 4500
           reset:
-            grub-entry-name: "Kairos"
             system:
               size: 4500
           cloud-init-paths:
