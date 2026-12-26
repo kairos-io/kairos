@@ -55,6 +55,11 @@ type Config struct {
 	// Destructive commands (exec, reset, apply-cloud-config) must be opted-in
 	// explicitly because a DNS hijack / rogue server can reach this endpoint.
 	AllowedCommands []string `yaml:"allowed_commands"`
+	// RequireDigest makes upgrade and upgrade-recovery refuse any source but an
+	// OCI image named by digest, so the node installs exactly the image the
+	// command names, whatever a registry serves for a tag by then. Artifacts
+	// are refused too: they are named by ID.
+	RequireDigest bool `yaml:"require_digest"`
 }
 
 // DefaultAllowedCommands is the conservative set of commands a phone-home node
