@@ -1677,12 +1677,13 @@ type cloudConfigParams struct {
 func buildCloudConfig(p cloudConfigParams) string {
 	doc := map[string]interface{}{}
 
+	mode := p.userMode
+	if mode == "" {
+		mode = "default"
+	}
+
 	if p.autoInstall {
-		doc["install"] = map[string]interface{}{
-			"auto":   true,
-			"device": "auto",
-			"reboot": true,
-		}
+		doc["install"] = autoInstallBlock(mode == "none")
 	}
 
 	if p.variant == "standard" && p.kubernetesDistro != "" {
@@ -1717,10 +1718,6 @@ func buildCloudConfig(p cloudConfigParams) string {
 	}
 
 	// Build the user block under stages.<stage>.
-	mode := p.userMode
-	if mode == "" {
-		mode = "default"
-	}
 	if mode != "none" {
 		username := p.username
 		password := p.password
@@ -1821,6 +1818,21 @@ func buildCloudConfig(p cloudConfigParams) string {
 		return "#cloud-config\n"
 	}
 	return "#cloud-config\n" + string(out)
+}
+
+// autoInstallBlock returns the install section for an unattended install.
+// noUsers must be set when the cloud-config creates no user: without
+// install.nousers the installer stops at the live system instead of installing.
+func autoInstallBlock(noUsers bool) map[string]interface{} {
+	install := map[string]interface{}{
+		"auto":   true,
+		"device": "auto",
+		"reboot": true,
+	}
+	if noUsers {
+		install["nousers"] = true
+	}
+	return install
 }
 
 // mergeYAML recursively merges src into dst. Maps are merged key-by-key; slices

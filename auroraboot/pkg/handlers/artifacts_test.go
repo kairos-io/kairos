@@ -541,6 +541,106 @@ var _ = Describe("ArtifactHandler", func() {
 		})
 	})
 
+	Describe("Create — user mode cloud-config", func() {
+		// install.nousers lets the Kairos installer go ahead with no admin user;
+		// without it an unattended install stops at the live system.
+		type userModeCase struct {
+			provisioning string // JSON object for the provisioning field
+			extraYAML    string // the Advanced cloud-config field
+			wantInstall  bool
+			wantNoUsers  bool
+			wantUser     string // "" when no user block is expected
+		}
+
+		DescribeTable("writes the install and user blocks for the user mode",
+			func(tc userModeCase) {
+				body := map[string]interface{}{
+					"baseImage":    "quay.io/kairos/ubuntu:24.04",
+					"outputs":      map[string]bool{"iso": true},
+					"provisioning": json.RawMessage(tc.provisioning),
+					"cloudConfig":  tc.extraYAML,
+				}
+				raw, err := json.Marshal(body)
+				Expect(err).NotTo(HaveOccurred())
+				req := httptest.NewRequest(http.MethodPost, "/api/v1/artifacts", strings.NewReader(string(raw)))
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				Expect(handler.Create(e.NewContext(req, rec))).To(Succeed())
+				Expect(rec.Code).To(Equal(http.StatusCreated))
+
+				Expect(strings.Count(fb.lastOpts.CloudConfig, "\ninstall:")).To(BeNumerically("<=", 1))
+
+				var doc struct {
+					Install *struct {
+						Auto    bool  `yaml:"auto"`
+						NoUsers *bool `yaml:"nousers"`
+					} `yaml:"install"`
+					Stages map[string][]struct {
+						Users map[string]interface{} `yaml:"users"`
+					} `yaml:"stages"`
+				}
+				Expect(yaml.Unmarshal([]byte(fb.lastOpts.CloudConfig), &doc)).To(Succeed())
+
+				if tc.wantInstall {
+					Expect(doc.Install).NotTo(BeNil())
+					Expect(doc.Install.Auto).To(BeTrue())
+					if tc.wantNoUsers {
+						Expect(doc.Install.NoUsers).To(HaveValue(BeTrue()))
+					} else {
+						Expect(doc.Install.NoUsers).To(BeNil())
+					}
+				} else {
+					Expect(doc.Install).To(BeNil())
+				}
+
+				users := map[string]interface{}{}
+				for _, steps := range doc.Stages {
+					for _, step := range steps {
+						for name, u := range step.Users {
+							users[name] = u
+						}
+					}
+				}
+				if tc.wantUser == "" {
+					Expect(users).To(BeEmpty())
+				} else {
+					Expect(users).To(HaveKey(tc.wantUser))
+				}
+			},
+			Entry("none with auto-install", userModeCase{
+				provisioning: `{"userMode":"none","autoInstall":true}`,
+				wantInstall:  true,
+				wantNoUsers:  true,
+			}),
+			Entry("none without auto-install", userModeCase{
+				provisioning: `{"userMode":"none","autoInstall":false}`,
+			}),
+			Entry("default", userModeCase{
+				provisioning: `{}`,
+				wantInstall:  true,
+				wantUser:     "kairos",
+			}),
+			Entry("custom", userModeCase{
+				provisioning: `{"userMode":"custom","username":"ops","password":"node-password-123"}`,
+				wantInstall:  true,
+				wantUser:     "ops",
+			}),
+			Entry("none with extra YAML that sets nousers", userModeCase{
+				provisioning: `{"userMode":"none","autoInstall":true}`,
+				extraYAML:    "install:\n  nousers: true",
+				wantInstall:  true,
+				wantNoUsers:  true,
+			}),
+			Entry("default with extra YAML that sets nousers", userModeCase{
+				provisioning: `{}`,
+				extraYAML:    "install:\n  nousers: true",
+				wantInstall:  true,
+				wantNoUsers:  true,
+				wantUser:     "kairos",
+			}),
+		)
+	})
+
 	Describe("List", func() {
 		It("should list all builds", func() {
 			fb.builds = []*builder.BuildStatus{
