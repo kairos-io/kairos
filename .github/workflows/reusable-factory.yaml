@@ -463,6 +463,8 @@ jobs:
           SYSEXT_ARTIFACT: ${{ inputs.sysext_artifact }}
           SYSEXT_DIR: ${{ inputs.sysext_dir }}
           GENERATE_TEST_SYSEXT: ${{ inputs.generate_test_sysext }}
+          ISO: ${{ inputs.iso }}
+          MODEL: ${{ inputs.model }}
         run: |
           if [[ -z "$SYSEXT_ARTIFACT" ]]; then
             exit 0
@@ -473,6 +475,11 @@ jobs:
           fi
           if [[ "$GENERATE_TEST_SYSEXT" == "true" ]]; then
             echo "::error::sysext_artifact and generate_test_sysext are exclusive, set only one of them"
+            exit 1
+          fi
+          # Only the ISO step puts the extensions on the media.
+          if [[ "$ISO" != "true" || "$MODEL" != "generic" ]]; then
+            echo "::error::sysext_artifact needs iso: true and model: generic, otherwise the extensions are not put on any image"
             exit 1
           fi
 
@@ -1510,7 +1517,7 @@ jobs:
           fi
           {
             echo "System extensions from the \`$SYSEXT_ARTIFACT\` artifact, put on the ISO:"
-            printf -- '- \`%s\`\n' "${found[@]}"
+            printf -- '- `%s`\n' "${found[@]}"
           } >> "$GITHUB_STEP_SUMMARY"
           echo "dir=$SYSEXT_ARTIFACT_DIR" >> "$GITHUB_OUTPUT"
 
