@@ -6,9 +6,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kairos-io/kairos/v4/agent/internal/bus"
+	sdk "github.com/kairos-io/kairos/v4/sdk/bus"
 	sdkConfig "github.com/kairos-io/kairos/v4/sdk/types/config"
 	sdkLogger "github.com/kairos-io/kairos/v4/sdk/types/logger"
 	sdkSpec "github.com/kairos-io/kairos/v4/sdk/types/spec"
+	"github.com/mudler/go-pluggable"
 	"github.com/twpayne/go-vfs/v5/vfst"
 )
 
@@ -192,6 +195,42 @@ func TestResetPairHandsOutAShellBeforeWaiting(t *testing.T) {
 	}
 	if !gettyBefore {
 		t.Error("no shell was handed to a tty while waiting")
+	}
+}
+
+// The node asks every ten seconds for as long as it waits, and the bus keeps
+// every listener it is given.
+func TestResetPairRequestListensOnce(t *testing.T) {
+	ev, err := pluggable.NewEvent(sdk.EventResetPair, nil)
+	if err != nil {
+		t.Fatalf("NewEvent: %v", err)
+	}
+	results := string(ev.ResponseEventName("results"))
+	before := bus.Manager.Bus.GetListenerCount(results)
+
+	for i := 0; i < 12; i++ {
+		if _, err := busResetPairRequest("listen-once"); err != nil {
+			t.Fatalf("attempt %d: %v", i+1, err)
+		}
+	}
+
+	if got := bus.Manager.Bus.GetListenerCount(results); got > before+1 {
+		t.Errorf("%d listeners after 12 attempts, want at most %d", got, before+1)
+	}
+}
+
+func TestResetPairAnswerKeepsAConfigurationOverAnEmptyAnswer(t *testing.T) {
+	resetPairAnswer.Lock()
+	resetPairAnswer.config, resetPairAnswer.err = "", ""
+	resetPairAnswer.Unlock()
+
+	recordResetPairAnswer(nil, &pluggable.EventResponse{Data: "#cloud-config\n"})
+	recordResetPairAnswer(nil, &pluggable.EventResponse{})
+
+	resetPairAnswer.Lock()
+	defer resetPairAnswer.Unlock()
+	if resetPairAnswer.config != "#cloud-config\n" {
+		t.Errorf("config is %q, want the first provider's configuration", resetPairAnswer.config)
 	}
 }
 

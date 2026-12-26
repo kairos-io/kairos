@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	qr "github.com/kairos-io/go-nodepair/qrcode"
@@ -147,31 +148,58 @@ func resetPairTokenFrom(cmdline string) string {
 	return ""
 }
 
+// resetPairAnswer collects what providers answer to EventResetPair. The bus
+// runs each listener on its own goroutine, so it is guarded by a mutex.
+var resetPairAnswer struct {
+	sync.Mutex
+	bus    *bus.Bus // the bus the listener is registered on
+	config string
+	err    string
+}
+
 // busResetPairRequest publishes EventResetPair with the seeded token and
 // returns whatever configuration a provider answered with.
 func busResetPairRequest(token string) (string, error) {
-	config := ""
-	busErr := ""
-
-	bus.Manager.Response(sdk.EventResetPair, func(_ *pluggable.Plugin, resp *pluggable.EventResponse) {
-		if resp.Error != "" {
-			busErr = resp.Error
-			return
-		}
-		config = resp.Data
-	})
-
 	payload, err := json.Marshal(sdk.ResetPairPayload{Token: token})
 	if err != nil {
 		return "", fmt.Errorf("encoding the pairing request: %w", err)
 	}
+
+	resetPairAnswer.Lock()
+	// The bus never drops a listener, so one registered per attempt would pile
+	// up for as long as the node waits, and print a warning at each attempt
+	// after the tenth.
+	if resetPairAnswer.bus != bus.Manager {
+		bus.Manager.Response(sdk.EventResetPair, recordResetPairAnswer)
+		resetPairAnswer.bus = bus.Manager
+	}
+	resetPairAnswer.config, resetPairAnswer.err = "", ""
+	resetPairAnswer.Unlock()
+
 	if _, err := bus.Manager.Publish(sdk.EventResetPair, string(payload)); err != nil {
 		return "", fmt.Errorf("publishing the pairing request: %w", err)
 	}
-	if busErr != "" {
-		return "", fmt.Errorf("%s", busErr)
+
+	resetPairAnswer.Lock()
+	defer resetPairAnswer.Unlock()
+	if resetPairAnswer.err != "" {
+		return "", fmt.Errorf("%s", resetPairAnswer.err)
 	}
-	return config, nil
+	return resetPairAnswer.config, nil
+}
+
+// recordResetPairAnswer keeps a provider's answer. An empty answer is not kept,
+// so a provider with nothing to say does not erase another's configuration.
+func recordResetPairAnswer(_ *pluggable.Plugin, resp *pluggable.EventResponse) {
+	resetPairAnswer.Lock()
+	defer resetPairAnswer.Unlock()
+	if resp.Error != "" {
+		resetPairAnswer.err = resp.Error
+		return
+	}
+	if resp.Data != "" {
+		resetPairAnswer.config = resp.Data
+	}
 }
 
 // writeResetPairConfig installs the configuration on the OEM partition.
