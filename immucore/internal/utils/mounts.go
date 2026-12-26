@@ -235,12 +235,15 @@ func CreateBindStateDir(mountpoint, stateDir string) error {
 		return err
 	}
 
-	if err := os.MkdirAll(stateDir, info.Mode().Perm()); err != nil {
+	// Keep the sticky and setgid bits as well as the permission bits, so a
+	// sticky lowerdir does not come up world-writable without the sticky bit.
+	mode := info.Mode() & (os.ModePerm | os.ModeSticky | os.ModeSetgid)
+	if err := os.MkdirAll(stateDir, mode); err != nil {
 		return err
 	}
 	// MkdirAll applies the umask, so the mode has to be set again to get the
 	// group and other bits the mountpoint has.
-	if err := os.Chmod(stateDir, info.Mode().Perm()); err != nil {
+	if err := os.Chmod(stateDir, mode); err != nil {
 		return err
 	}
 
