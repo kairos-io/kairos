@@ -162,6 +162,89 @@ jobs:
       test_sysext_overlay: true
       release: false
 
+  # Caller test for the `sysext_artifact` input of the factory: an earlier job
+  # of the run uploads a system extension, the factory puts it on the ISO, and
+  # the last job reads the ISO back. The extension is a placeholder file, since
+  # the ISO overlay copies files and does not read them. The custom artifact
+  # name keeps this ISO out of the `kairos-hadron-*` pattern of size-diff.
+  sysext-artifact:
+    needs: changes
+    if: needs.changes.outputs.kairos == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Create a system extension image
+        run: |
+          mkdir sysext
+          head -c 4096 /dev/zero > sysext/ci-caller-test.sysext.raw
+      - name: Upload the system extension
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: ci-caller-sysext
+          path: sysext/
+          if-no-files-found: error
+          retention-days: 1
+
+  build-iso-sysext-artifact:
+    needs: [build-image-kairos-init, build-image-auroraboot, sysext-artifact]
+    name: build-iso / sysext-artifact
+    uses: ./.github/workflows/reusable-factory.yaml
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+      security-events: write
+      actions: read
+    with:
+      auroraboot_artifact: auroraboot-image
+      dockerfile_path: 'images/Dockerfile'
+      build_args: |
+        KAIROS_INIT_IMAGE=kairos-init-local
+      oci_context_artifact: kairos-init-oci
+      oci_context_name: kairos-init-local
+      base_image: 'ghcr.io/kairos-io/hadron:v0.6.3'
+      arch: amd64
+      model: generic
+      version: 'auto'
+      no_cache: true
+      registry_domain: ''
+      custom_artifact_format: sysext-artifact-test
+      sysext_artifact: ci-caller-sysext
+      iso: true
+      sbom: false
+      grype: false
+      trivy: false
+      release: false
+
+  test-sysext-artifact:
+    needs: build-iso-sysext-artifact
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Install xorriso
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xorriso
+      - name: Download the ISO
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: sysext-artifact-test.iso.zip
+          path: iso
+      - name: Check the extension is at the root of the ISO
+        run: |
+          set -euo pipefail
+          iso="$(ls iso/*.iso | head -1)"
+          found="$(xorriso -indev "$iso" -find / -name '*.sysext.raw' 2>/dev/null)"
+          echo "$found"
+          if ! grep -qx "'/ci-caller-test.sysext.raw'" <<<"$found"; then
+            echo "::error::/ci-caller-test.sysext.raw is not on the ISO"
+            exit 1
+          fi
+
   test-core:
     needs: build-iso
     strategy:
@@ -311,6 +394,9 @@ jobs:
       - build-kcrypt-challenger
       - build-image-kairos-init
       - build-iso
+      - sysext-artifact
+      - build-iso-sysext-artifact
+      - test-sysext-artifact
       - test-core
       - release-scripts
       - workflow-slsa
