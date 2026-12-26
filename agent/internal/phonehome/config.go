@@ -1,8 +1,13 @@
 package phonehome
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/kairos-io/kairos/v4/kcrypt/pkg/attestation"
@@ -55,6 +60,47 @@ type Config struct {
 	// Destructive commands (exec, reset, apply-cloud-config) must be opted-in
 	// explicitly because a DNS hijack / rogue server can reach this endpoint.
 	AllowedCommands []string `yaml:"allowed_commands"`
+	// CACert, when set, holds the PEM certificates of the only authorities the
+	// agent trusts for the server, for registration, the WebSocket and artifact
+	// downloads. Unset, the system's authorities are trusted, so anyone a
+	// public CA will issue a certificate for the server's name can pose as it.
+	CACert string `yaml:"ca_cert"`
+}
+
+// tlsConfig returns the TLS settings for every connection to the server: nil,
+// meaning the system's authorities, unless CACert is set.
+func (c *Config) tlsConfig() (*tls.Config, error) {
+	if c == nil || strings.TrimSpace(c.CACert) == "" {
+		return nil, nil
+	}
+	u, err := url.Parse(c.URL)
+	if err != nil {
+		return nil, fmt.Errorf("parse URL: %w", err)
+	}
+	// A pinned CA over plain HTTP would protect nothing, and the node would
+	// look protected.
+	if u.Scheme != "https" {
+		return nil, fmt.Errorf("phonehome.ca_cert needs an https url, and the url is %s", u.Redacted())
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM([]byte(c.CACert)) {
+		return nil, fmt.Errorf("phonehome.ca_cert holds no PEM certificate")
+	}
+	return &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}, nil
+}
+
+// newHTTPClient returns an HTTP client for the server that uses tlsCfg, or the
+// default transport when tlsCfg is nil.
+func newHTTPClient(tlsCfg *tls.Config, timeout time.Duration) *http.Client {
+	client := &http.Client{Timeout: timeout}
+	if tlsCfg != nil {
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		// The Transport adds h2 to the config it holds on first use. On the
+		// caller's config, the WebSocket dialer would then offer HTTP/2 and fail.
+		transport.TLSClientConfig = tlsCfg.Clone()
+		client.Transport = transport
+	}
+	return client
 }
 
 // DefaultAllowedCommands is the conservative set of commands a phone-home node
