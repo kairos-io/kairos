@@ -10,6 +10,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"math/big"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -88,6 +89,23 @@ var _ = Describe("PhoneHome pinned server CA", func() {
 
 	It("registers and opens the WebSocket to a server the CA signed", func() {
 		ms = newTLSMockServer("test-token")
+		client := newClient(ms.server.URL, serverCAPEM(ms.server))
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() { _ = client.Run(ctx) }()
+
+		Eventually(ms.wsConnected, 5*time.Second).Should(Receive())
+		Expect(registrations()).To(Equal(1))
+	})
+
+	It("opens the WebSocket to a server that also speaks HTTP/2", func() {
+		ms = startMockServer("test-token", func(h http.Handler) *httptest.Server {
+			s := httptest.NewUnstartedServer(h)
+			s.EnableHTTP2 = true
+			s.StartTLS()
+			return s
+		})
 		client := newClient(ms.server.URL, serverCAPEM(ms.server))
 
 		ctx, cancel := context.WithCancel(context.Background())

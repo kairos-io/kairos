@@ -95,7 +95,9 @@ func newHTTPClient(tlsCfg *tls.Config, timeout time.Duration) *http.Client {
 	client := &http.Client{Timeout: timeout}
 	if tlsCfg != nil {
 		transport := http.DefaultTransport.(*http.Transport).Clone()
-		transport.TLSClientConfig = tlsCfg
+		// The Transport adds h2 to the config it holds on first use. On the
+		// caller's config, the WebSocket dialer would then offer HTTP/2 and fail.
+		transport.TLSClientConfig = tlsCfg.Clone()
 		client.Transport = transport
 	}
 	return client
