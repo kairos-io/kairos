@@ -341,6 +341,17 @@ on:
         required: false
         description: "Path to directory containing system extensions overlay (optional)"
 
+      sysext_artifact:
+        type: string
+        required: false
+        default: ''
+        description: |
+          Name of a workflow artifact of this run holding system extension
+          images (*.sysext.raw). The build job downloads it and uses it as
+          sysext_dir, so its files land at the root of the ISO, where the
+          installer stages and enables every *.sysext.raw it finds.
+          Exclusive with sysext_dir and generate_test_sysext.
+
       generate_test_keys:
         type: boolean
         required: false
@@ -445,6 +456,33 @@ jobs:
       artifact_name: ${{ steps.setup.outputs.artifact_name }}
       has_checksums: ${{ steps.upload-checksums.outputs.uploaded }}
     steps:
+      - name: Check the system extension inputs
+        # Runs first so a caller's mistake fails before the cleanup and the
+        # checkout, and not after the image is built.
+        env:
+          SYSEXT_ARTIFACT: ${{ inputs.sysext_artifact }}
+          SYSEXT_DIR: ${{ inputs.sysext_dir }}
+          GENERATE_TEST_SYSEXT: ${{ inputs.generate_test_sysext }}
+          ISO: ${{ inputs.iso }}
+          MODEL: ${{ inputs.model }}
+        run: |
+          if [[ -z "$SYSEXT_ARTIFACT" ]]; then
+            exit 0
+          fi
+          if [[ -n "$SYSEXT_DIR" ]]; then
+            echo "::error::sysext_artifact and sysext_dir are exclusive, set only one of them"
+            exit 1
+          fi
+          if [[ "$GENERATE_TEST_SYSEXT" == "true" ]]; then
+            echo "::error::sysext_artifact and generate_test_sysext are exclusive, set only one of them"
+            exit 1
+          fi
+          # Only the ISO step puts the extensions on the media.
+          if [[ "$ISO" != "true" || "$MODEL" != "generic" ]]; then
+            echo "::error::sysext_artifact needs iso: true and model: generic, otherwise the extensions are not put on any image"
+            exit 1
+          fi
+
       - name: Release space from worker
         if: inputs.cleanup
         run: |
@@ -1454,13 +1492,42 @@ jobs:
           fi
           echo "sysext_dir=$sysext" >> "$GITHUB_OUTPUT"
 
+      - name: Download the system extension artifact
+        if: inputs.sysext_artifact != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: ${{ inputs.sysext_artifact }}
+          path: ${{ runner.temp }}/sysext-artifact
+
+      - name: Check the system extension artifact
+        id: sysext-artifact
+        if: inputs.sysext_artifact != ''
+        env:
+          SYSEXT_ARTIFACT: ${{ inputs.sysext_artifact }}
+          SYSEXT_ARTIFACT_DIR: ${{ runner.temp }}/sysext-artifact
+        run: |
+          set -euo pipefail
+          # The ISO overlay is copied to the root of the ISO as it is, and the
+          # installer looks for the extensions there, so only the top level
+          # of the artifact counts.
+          mapfile -t found < <(find "$SYSEXT_ARTIFACT_DIR" -maxdepth 1 -type f -name '*.sysext.raw' -printf '%f\n' | sort)
+          if [[ ${#found[@]} -eq 0 ]]; then
+            echo "::error::the sysext_artifact '$SYSEXT_ARTIFACT' has no *.sysext.raw file at its top level"
+            exit 1
+          fi
+          {
+            echo "System extensions from the \`$SYSEXT_ARTIFACT\` artifact, put on the ISO:"
+            printf -- '- `%s`\n' "${found[@]}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "dir=$SYSEXT_ARTIFACT_DIR" >> "$GITHUB_OUTPUT"
+
       - name: Generate ISO artifact
         if: inputs.iso && inputs.model == 'generic'
         id: generate-iso
         shell: bash
         env:
           KEYS_DIR_INPUT: ${{ steps.test-keys.outputs.keys_dir || inputs.keys_dir }}
-          SYSEXT_DIR_INPUT: ${{ steps.test-sysext.outputs.sysext_dir || inputs.sysext_dir }}
+          SYSEXT_DIR_INPUT: ${{ steps.test-sysext.outputs.sysext_dir || steps.sysext-artifact.outputs.dir || inputs.sysext_dir }}
           INPUTS_MODEL: ${{ inputs.model }}
           STEPS_SETUP_OUTPUTS_IMAGE_TAG: ${{ steps.setup.outputs.image_tag }}
           INPUTS_CLOUD_CONFIG: ${{ inputs.cloud_config }}
