@@ -19,7 +19,6 @@ package action
 import (
 	"errors"
 	"fmt"
-	"path/filepath"
 	"strings"
 
 	"time"
@@ -36,6 +35,7 @@ import (
 	events "github.com/kairos-io/kairos/v4/sdk/bus"
 	sdkConstants "github.com/kairos-io/kairos/v4/sdk/constants"
 	sdkConfig "github.com/kairos-io/kairos/v4/sdk/types/config"
+	sdkutils "github.com/kairos-io/kairos/v4/sdk/utils"
 )
 
 func (i *InstallAction) installHook(hook string, chroot bool) error {
@@ -340,18 +340,14 @@ func (i *InstallAction) writeEFIBootEntry() {
 var efiBootEntryPaths = DefaultEFIBootEntryPaths
 
 // efiBootEntryName is the name the firmware's boot menu shows: the GRUB menu
-// name (install.grub-entry-name, else GRUB_ENTRY_NAME from the image's
-// kairos-release or os-release, as SetDefaultGrubEntry reads it), else
-// constants.GrubDefEntry.
+// name (install.grub-entry-name, else the name the image gives its boot menus,
+// as SetDefaultGrubEntry reads it), else constants.GrubDefEntry.
 func efiBootEntryName(cfg *sdkConfig.Config, imgMountPoint, configured string) string {
 	if configured != "" {
 		return configured
 	}
-	for _, f := range []string{"kairos-release", "os-release"} {
-		env, err := utils.LoadEnvFile(cfg.Fs, filepath.Join(imgMountPoint, "etc", f))
-		if err == nil && env["GRUB_ENTRY_NAME"] != "" {
-			return env["GRUB_ENTRY_NAME"]
-		}
+	if name := sdkutils.BootNameFS(cfg.Fs, imgMountPoint); name != "" {
+		return name
 	}
 	return cnst.GrubDefEntry
 }

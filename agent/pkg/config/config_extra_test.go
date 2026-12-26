@@ -803,6 +803,26 @@ var _ = Describe("Specs coverage", Label("types", "config"), func() {
 			Expect(spec.Partitions.OEM).ToNot(BeNil())
 			Expect(spec.Partitions.OEM.FilesystemLabel).To(Equal(constants.OEMLabel))
 		})
+		// A default of "Kairos" here would make SetDefaultGrubEntry skip the image,
+		// so a reset would rename the menu back.
+		It("leaves the GRUB entry name empty so the image's name is read", func() {
+			mainDisk := sdkPartitions.Disk{
+				Name: "device",
+				Partitions: []*sdkPartitions.Partition{
+					{Name: "device3", FilesystemLabel: constants.RecoveryLabel, FS: "ext4"},
+					{Name: "device4", FilesystemLabel: constants.StateLabel, FS: "ext4"},
+				},
+			}
+			ghwTest = ghwMock.GhwMock{}
+			ghwTest.AddDisk(mainDisk)
+			ghwTest.CreateDevices()
+			createDMDevice(fs, "dm-0", "253:0", constants.PersistentLabel)
+			createDMDevice(fs, "dm-1", "253:1", constants.OEMLabel)
+
+			spec, err := config.NewResetSpec(c)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(spec.GrubDefEntry).To(BeEmpty())
+		})
 	})
 
 	Describe("ReadResetSpecFromConfig", Label("reset"), func() {

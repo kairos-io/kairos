@@ -1890,6 +1890,48 @@ var _ = Describe("Elemental", Label("elemental"), func() {
 			Expect(varsParsed["default_menu_entry"]).To(Equal("test"))
 
 		})
+		Describe("with the name the image sets", func() {
+			var el *elemental.Elemental
+			writeRelease := func(file, content string) {
+				Expect(fsutils.MkdirAll(config.Fs, "/imgMountPoint/etc", cnst.DirPerm)).To(Succeed())
+				Expect(config.Fs.WriteFile("/imgMountPoint/etc/"+file, []byte(content), cnst.FilePerm)).To(Succeed())
+			}
+			defaultEntry := func() string {
+				vars, err := utils.ReadPersistentVariables(filepath.Join("/mountpoint", cnst.GrubOEMEnv), config)
+				Expect(err).ToNot(HaveOccurred())
+				return vars["default_menu_entry"]
+			}
+			BeforeEach(func() {
+				Expect(config.Fs.Mkdir("/mountpoint", cnst.DirPerm)).To(Succeed())
+				el = elemental.NewElemental(config)
+			})
+
+			It("prefers KAIROS_BOOT_NAME over GRUB_ENTRY_NAME", func() {
+				writeRelease("kairos-release", "GRUB_ENTRY_NAME=old\nKAIROS_BOOT_NAME=new\n")
+				Expect(el.SetDefaultGrubEntry("/mountpoint", "/imgMountPoint", "")).To(Succeed())
+				Expect(defaultEntry()).To(Equal("new"))
+			})
+			It("asks os-release when kairos-release sets neither key", func() {
+				writeRelease("kairos-release", "KAIROS_FLAVOR=hadron\n")
+				writeRelease("os-release", "GRUB_ENTRY_NAME=FromOS\n")
+				Expect(el.SetDefaultGrubEntry("/mountpoint", "/imgMountPoint", "")).To(Succeed())
+				Expect(defaultEntry()).To(Equal("FromOS"))
+			})
+			// This is what install, upgrade and reset pass for
+			// install.grub-entry-name, upgrade.grub-entry-name and
+			// reset.grub-entry-name.
+			It("lets an explicit name win over the image", func() {
+				writeRelease("kairos-release", "KAIROS_BOOT_NAME=FromImage\n")
+				Expect(el.SetDefaultGrubEntry("/mountpoint", "/imgMountPoint", "Explicit")).To(Succeed())
+				Expect(defaultEntry()).To(Equal("Explicit"))
+			})
+			It("writes nothing when the image sets no name", func() {
+				writeRelease("kairos-release", "KAIROS_FLAVOR=hadron\n")
+				Expect(el.SetDefaultGrubEntry("/mountpoint", "/imgMountPoint", "")).To(Succeed())
+				_, err := config.Fs.Stat(filepath.Join("/mountpoint", cnst.GrubOEMEnv))
+				Expect(err).To(HaveOccurred())
+			})
+		})
 		It("Fails setting grubenv", func() {
 			el := elemental.NewElemental(config)
 			Expect(el.SetDefaultGrubEntry("nonexisting", "nonexisting", "default_entry")).NotTo(BeNil())

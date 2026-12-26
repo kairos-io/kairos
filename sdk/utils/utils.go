@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strings"
 
@@ -496,4 +497,48 @@ func SystemdBootConfReader(filePath string) (map[string]string, error) {
 	}
 
 	return result, nil
+}
+
+// FileReader is the part of a filesystem BootNameFS needs, which both the OS
+// and the agent's KairosFS provide.
+type FileReader interface {
+	ReadFile(name string) ([]byte, error)
+}
+
+type osFileReader struct{}
+
+func (osFileReader) ReadFile(name string) ([]byte, error) { return os.ReadFile(name) }
+
+// BootName returns the name an image gives its boot menus, read from the image
+// whose root is root on the OS filesystem. See BootNameFS.
+func BootName(root string) string {
+	return BootNameFS(osFileReader{}, root)
+}
+
+// BootNameFS returns the name the image under root gives its boot menus: the
+// first non-empty value of KAIROS_BOOT_NAME, then GRUB_ENTRY_NAME in
+// <root>/etc/kairos-release, then the same two keys in <root>/etc/os-release.
+// It falls back per key, so a kairos-release that sets neither still lets
+// os-release answer. Double quotes, carriage returns and newlines are removed
+// and surrounding spaces trimmed, which makes the value safe inside a quoted
+// GRUB title and a systemd-boot title line. It returns "" when nothing is set;
+// callers use "Kairos" then, and an explicit setting of their own comes first.
+func BootNameFS(fsys FileReader, root string) string {
+	for _, file := range []string{"kairos-release", "os-release"} {
+		content, err := fsys.ReadFile(filepath.Join(root, "etc", file))
+		if err != nil {
+			continue
+		}
+		env, err := godotenv.Unmarshal(string(content))
+		if err != nil {
+			continue
+		}
+		for _, key := range []string{"KAIROS_BOOT_NAME", "GRUB_ENTRY_NAME"} {
+			name := strings.TrimSpace(strings.NewReplacer("\n", "", "\r", "", `"`, "").Replace(env[key]))
+			if name != "" {
+				return name
+			}
+		}
+	}
+	return ""
 }

@@ -48,6 +48,7 @@ import (
 	sdkImages "github.com/kairos-io/kairos/v4/sdk/types/images"
 	sdkPartitions "github.com/kairos-io/kairos/v4/sdk/types/partitions"
 	sdkSpec "github.com/kairos-io/kairos/v4/sdk/types/spec"
+	sdkutils "github.com/kairos-io/kairos/v4/sdk/utils"
 	sdkImage "github.com/kairos-io/kairos/v4/sdk/utils/image"
 )
 
@@ -1103,20 +1104,12 @@ func (e Elemental) UpdateSourcesFormDownloadedISO(workDir string, activeImg *sdk
 }
 
 // SetDefaultGrubEntry Sets the default_menu_entry value in Config.GrubOEMEnv file at in
-// State partition mountpoint. If there is not a custom value in the kairos-release file, we do nothing
-// As the grub config already has a sane default
+// State partition mountpoint. An explicit defaultEntry wins; otherwise the name the image
+// gives its boot menus (sdkutils.BootNameFS). If there is none, we do nothing
+// as the grub config already has a sane default
 func (e Elemental) SetDefaultGrubEntry(partMountPoint string, imgMountPoint string, defaultEntry string) error {
 	if defaultEntry == "" {
-		osRelease, err := utils.LoadEnvFile(e.config.Fs, filepath.Join(imgMountPoint, "etc", "kairos-release"))
-		if err != nil {
-			// Fallback to os-release for images predating kairos-release.
-			osRelease, err = utils.LoadEnvFile(e.config.Fs, filepath.Join(imgMountPoint, "etc", "os-release"))
-			if err != nil {
-				e.config.Logger.Warnf("Could not load kairos-release or os-release: %v", err)
-				return nil
-			}
-		}
-		defaultEntry = osRelease["GRUB_ENTRY_NAME"]
+		defaultEntry = sdkutils.BootNameFS(e.config.Fs, imgMountPoint)
 		// If its still empty then do nothing
 		if defaultEntry == "" {
 			return nil
