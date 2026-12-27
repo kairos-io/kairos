@@ -12,7 +12,8 @@ import (
 )
 
 // machineIDCommitUnit is the unit that writes a transient /etc/machine-id to
-// disk. The bundled cloud-configs manage that file themselves and mask it.
+// disk. The bundled cloud-configs manage that file themselves, and kairos-init
+// masks the unit in the image.
 const machineIDCommitUnit = "systemd-machine-id-commit.service"
 
 // isRootfsStage reports whether a stage is run by immucore before the root of
@@ -73,16 +74,22 @@ var _ = Describe("systemctl in the bundled cloud-configs", func() {
 			"these steps change units from the root of the initramfs, which is discarded; move them to the initramfs stage")
 	})
 
-	It("masks the machine-id commit unit in the initramfs stage", func() {
-		var stages []string
-		bundledStages(func(_, stage string, step schema.Stage) {
+	// kairos-init masks the unit when it builds the image (GetServicesStage),
+	// so no boot has to do it again.
+	It("leaves the machine-id commit unit to the image build", func() {
+		var steps []string
+		bundledStages(func(file, stage string, step schema.Stage) {
 			for _, unit := range step.Systemctl.Mask {
 				if unit == machineIDCommitUnit {
-					Expect(step.OnlyIfServiceManager).To(Equal("systemd"), "the unit only exists under systemd")
-					stages = append(stages, stage)
+					steps = append(steps, file+": "+stage+": "+step.Name)
+				}
+			}
+			for _, command := range step.Commands {
+				if strings.Contains(command, machineIDCommitUnit) {
+					steps = append(steps, file+": "+stage+": "+step.Name)
 				}
 			}
 		})
-		Expect(stages).To(Equal([]string{"initramfs"}))
+		Expect(steps).To(BeEmpty())
 	})
 })

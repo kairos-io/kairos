@@ -453,6 +453,12 @@ func GetServicesStage(_ values.System, l logger.KairosLogger) []schema.Stage {
 			Systemctl: schema.Systemctl{
 				Mask: []string{
 					"systemd-firstboot.service",
+					// Kairos manages /etc/machine-id itself (00_rootfs.yaml
+					// restores or generates it at boot), so systemd must not
+					// write a transient one to disk. Masked here, in the
+					// image, so nothing has to run on each boot.
+					// https://www.freedesktop.org/software/systemd/man/latest/systemd-machine-id-commit.service.html
+					"systemd-machine-id-commit.service",
 				},
 				Overrides: []schema.SystemctlOverride{
 					{
