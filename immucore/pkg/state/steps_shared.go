@@ -56,6 +56,8 @@ func (s *State) WriteSentinelDagStep(g *herd.Graph, deps ...string) error {
 				sentinel = "autoreset_mode"
 			case state.LiveCD:
 				sentinel = "live_mode"
+			case state.MicroVM:
+				sentinel = cnst.MicroVMSentinelName
 			case state.Unknown:
 				sentinel = string(state.Unknown)
 			default:
@@ -74,7 +76,11 @@ func (s *State) WriteSentinelDagStep(g *herd.Graph, deps ...string) error {
 			// them apart from a regular Active install. The BootState sentinel
 			// above is already active_mode (kairos-sdk forces BootState=Active
 			// when kairos.ram is present) so existing gates keep firing.
-			if s.InRAM {
+			//
+			// A microvm boot gets neither this one nor the uki one below,
+			// whatever else is on the command line: it has one sentinel.
+			microVM := runtime.BootState == state.MicroVM
+			if s.InRAM && !microVM {
 				internalUtils.KLog.Logger.Info().Str("to", cnst.InRAMSentinelName).Msg("Setting in-RAM sentinel file")
 				if err = os.WriteFile(filepath.Join(sdkConstants.SentinelDir, cnst.InRAMSentinelName), []byte("1"), os.ModePerm); err != nil {
 					return err
@@ -103,7 +109,7 @@ func (s *State) WriteSentinelDagStep(g *herd.Graph, deps ...string) error {
 			if err != nil {
 				return fmt.Errorf("reading kernel cmdline: %w", err)
 			}
-			if strings.Contains(string(cmdline), "rd.immucore.uki") {
+			if !microVM && strings.Contains(string(cmdline), "rd.immucore.uki") {
 				bootedFromInstall := state.EfiBootFromInstall(internalUtils.KLog.Logger)
 				ukiSentinel := internalUtils.UkiSentinel(bootedFromInstall, s.InRAM)
 				internalUtils.KLog.Logger.Info().Str("to", ukiSentinel).Msg("Setting sentinel file")
@@ -145,7 +151,7 @@ func (s *State) RunStageOp(stage string) func(context.Context) error {
 	return func(_ context.Context) error {
 		switch stage {
 		case "rootfs":
-			if !internalUtils.IsUKI() {
+			if !internalUtils.RootIsFinal() {
 				if _, err := os.Stat("/system"); os.IsNotExist(err) {
 					err = os.Symlink("/sysroot/system", "/system")
 					if err != nil {
@@ -166,7 +172,7 @@ func (s *State) RunStageOp(stage string) func(context.Context) error {
 		case "initramfs":
 			// Not sure if it will work under UKI where the s.Rootdir is the current root already
 			internalUtils.KLog.Logger.Info().Msg("Running initramfs stage")
-			if internalUtils.IsUKI() {
+			if internalUtils.RootIsFinal() {
 				_ = internalUtils.RunStage("initramfs")
 				return nil
 			} else {
@@ -734,11 +740,11 @@ func extensionPolicyChecker(isUKI bool) func(path string) bool {
 // actually set up.
 //
 // Satisfying the image policy is necessary but not sufficient. The policy is
-// an overlap test, so an image that is verity and signed satisfies the verity
-// policy a GRUB boot enforces, and then fails to activate for want of a
-// certificate. Both questions have to be asked, because systemd-sysext
-// refreshes all or nothing and one image it cannot set up stops every other
-// extension from merging. kairos-io/kairos#5004.
+// an overlap test, so a signed verity image satisfies the verity policy a
+// GRUB boot enforces. It fails only when the kernel requires signatures for
+// dm-verity devices (dm_verity.require_signatures), which costs the node
+// every extension because a systemd-sysext refresh is all or nothing.
+// kairos-io/kairos#5004.
 func activatableExtensionCheck(isUKI bool, satisfiesPolicy func(isUKI bool, path string) bool) func(path string) bool {
 	return func(path string) bool {
 		if !satisfiesPolicy(isUKI, path) {
@@ -746,7 +752,7 @@ func activatableExtensionCheck(isUKI bool, satisfiesPolicy func(isUKI bool, path
 		}
 		if hasUnverifiableSignature(isUKI, path) {
 			internalUtils.KLog.Logger.Warn().Str("src", path).
-				Msg("Extension carries a verity signature this boot has no certificate to check, skipping")
+				Msg("Extension carries a verity signature and this kernel requires signatures, skipping")
 			return false
 		}
 		return true
@@ -787,6 +793,40 @@ func canValidateExtensionPolicy() bool {
 	return strings.Contains(output, "--validate")
 }
 
+// maxExtensionLinkDepth bounds how many links resolveInRoot follows, the same
+// way the kernel stops a loop.
+const maxExtensionLinkDepth = 40
+
+// resolveInRoot follows a chain of symlinks starting at p, a path that already
+// carries the root prefix, and returns the file it ends at. An absolute link
+// target is taken relative to the root rather than to the root of the process,
+// because that is where it points once the switch root has happened. A target
+// that leaves the root through ".." is refused. A target that does not exist
+// is returned as is, so the caller's check reports the missing file.
+func (s *State) resolveInRoot(p string) (string, error) {
+	root := filepath.Clean(s.Rootdir)
+	cur := filepath.Clean(p)
+	for i := 0; i < maxExtensionLinkDepth; i++ {
+		info, err := os.Lstat(cur)
+		if err != nil || info.Mode()&os.ModeSymlink == 0 {
+			return cur, nil
+		}
+		target, err := os.Readlink(cur)
+		if err != nil {
+			return "", err
+		}
+		if filepath.IsAbs(target) {
+			cur = s.path(target)
+		} else {
+			cur = filepath.Join(filepath.Dir(cur), target)
+		}
+		if root != "/" && cur != root && !strings.HasPrefix(cur, root+string(filepath.Separator)) {
+			return "", fmt.Errorf("link target %q leaves the root %q", target, root)
+		}
+	}
+	return "", fmt.Errorf("too many levels of symbolic links at %q", p)
+}
+
 // enableExtensionsFrom links every extension image in sourceDir into destDir.
 //
 // sourceDir is a path inside the sysroot: it is read through s.path, but the
@@ -811,9 +851,21 @@ func enableExtensionsFrom(s *State, sourceDir, destDir, extType string, passes f
 		}
 
 		src := filepath.Join(sourceDir, entry.Name())
-		if passes != nil && !passes(s.path(src)) {
-			internalUtils.KLog.Logger.Warn().Str("src", s.path(src)).Msgf("%s does not pass validation", extType)
-			continue
+		if passes != nil {
+			// The entry is usually a link into the persistent state, and a
+			// link written with an absolute target (older agents, other
+			// tools) names a path of the final root. Followed as is from the
+			// initramfs it ends up outside /sysroot and fails with ENOENT, so
+			// the image is validated at the place it really is.
+			image, err := s.resolveInRoot(s.path(src))
+			if err != nil {
+				internalUtils.KLog.Logger.Warn().Err(err).Str("src", s.path(src)).Msgf("%s link cannot be resolved inside the root, skipping", extType)
+				continue
+			}
+			if !passes(image) {
+				internalUtils.KLog.Logger.Warn().Str("src", image).Msgf("%s does not pass validation", extType)
+				continue
+			}
 		}
 
 		// Check if it already exists with the same name

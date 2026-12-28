@@ -12,6 +12,7 @@ import (
 	"github.com/kairos-io/kairos/auroraboot/pkg/utils"
 	fsutils "github.com/kairos-io/kairos/v4/agent/pkg/utils/fs"
 	sdkConstants "github.com/kairos-io/kairos/v4/sdk/constants"
+	sdkextensions "github.com/kairos-io/kairos/v4/sdk/extensions"
 )
 
 // BundledExtensionsDir is where a disk build stages the extension images it
@@ -40,6 +41,21 @@ type DiskExtensions struct {
 	Architecture string
 	// Insecure allows pulling the extension images from an insecure registry.
 	Insecure bool
+	// Host is the kernel and Hadron version of the rootfs being packed, which
+	// a bare extension name is resolved against. Left zero, it is read from
+	// that rootfs.
+	Host sdkextensions.Host
+}
+
+// withHostFrom fills in the host from the rootfs being packed when the build
+// did not state one. An extension that is a kernel module only loads on the
+// kernel it was built for, and that kernel is the one in this rootfs.
+func (d DiskExtensions) withHostFrom(rootfs string) DiskExtensions {
+	if d.Host != (sdkextensions.Host{}) || len(d.Requests) == 0 {
+		return d
+	}
+	d.Host = extensions.RootfsHost(rootfs)
+	return d
 }
 
 // withArchFrom fills in the architecture from the rootfs being packed when the
@@ -77,7 +93,7 @@ func materializeDiskExtensions(ctx context.Context, spec DiskExtensions) ([]stri
 	}
 	cleanup := func() { _ = os.RemoveAll(staging) }
 
-	images, err := materializeExtensionArtifacts(ctx, spec.Catalogs, spec.Requests, spec.Architecture, staging, spec.Insecure)
+	images, err := materializeExtensionArtifacts(ctx, spec.Catalogs, spec.Requests, spec.Architecture, spec.Host, staging, spec.Insecure)
 	if err != nil {
 		cleanup()
 		return nil, noop, err

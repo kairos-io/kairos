@@ -90,7 +90,8 @@ func (e *Elemental) PartitionAndFormatDevice(i sdkSpec.SharedInstallSpec) error 
 		return fmt.Errorf("disk %s does not exist", i.GetTarget())
 	}
 
-	disk, err := partitioner.NewDisk(i.GetTarget(), partitioner.WithLogger(e.config.Logger))
+	deviceMapper := isDeviceMapper(i.GetTarget())
+	disk, err := partitioner.NewDisk(i.GetTarget(), partitioner.WithLogger(e.config.Logger), partitioner.WithDeviceMapper(deviceMapper))
 	if err != nil {
 		return err
 	}
@@ -115,20 +116,24 @@ func (e *Elemental) PartitionAndFormatDevice(i sdkSpec.SharedInstallSpec) error 
 		return err
 	}
 
-	// Try to make the kernel re-read the partition table a couple of times,
-	// backing off a bit more on every attempt before retrying.
-	attempt := 0
-	err = retry.Do(func() error {
-		rerr := disk.ReReadPartitionTable()
-		if rerr != nil {
-			e.config.Logger.Debugf("Reread table attempt %d failed: %s", attempt+1, rerr)
-			attempt++
+	// The kernel does not scan a device-mapper disk for partitions, so there
+	// is no table to re-read there: kpartx creates the partition devices below.
+	if !deviceMapper {
+		// Try to make the kernel re-read the partition table a couple of times,
+		// backing off a bit more on every attempt before retrying.
+		attempt := 0
+		err = retry.Do(func() error {
+			rerr := disk.ReReadPartitionTable()
+			if rerr != nil {
+				e.config.Logger.Debugf("Reread table attempt %d failed: %s", attempt+1, rerr)
+				attempt++
+			}
+			return rerr
+		}, retry.Config{Attempts: 5, Delay: retry.Linear(1*time.Second, 0)})
+		if err != nil {
+			e.config.Logger.Errorf("Reread table: %s", err)
+			return err
 		}
-		return rerr
-	}, retry.Config{Attempts: 5, Delay: retry.Linear(1*time.Second, 0)})
-	if err != nil {
-		e.config.Logger.Errorf("Reread table: %s", err)
-		return err
 	}
 
 	table, err := disk.GetPartitionTable()
@@ -147,6 +152,11 @@ func (e *Elemental) PartitionAndFormatDevice(i sdkSpec.SharedInstallSpec) error 
 	_, err = e.config.Runner.Run("udevadm", "settle")
 	if err != nil {
 		e.config.Logger.Errorf("Udevadm settle failed: %s", err)
+	}
+	if deviceMapper {
+		if err := e.createDeviceMapperPartitions(i.GetTarget()); err != nil {
+			return err
+		}
 	}
 	// Partitions are in order so we can format them via that
 	parts = i.GetPartitions()
@@ -194,6 +204,27 @@ func (e *Elemental) PartitionAndFormatDevice(i sdkSpec.SharedInstallSpec) error 
 	}
 	return nil
 }
+
+// createDeviceMapperPartitions creates the partition devices of a
+// device-mapper disk from the table on disk. udev runs its own kpartx on the
+// disk once the table writer closes it, and two kpartx runs on the same map
+// at once make the kernel reject one of them, so udev is waited for first.
+func (e *Elemental) createDeviceMapperPartitions(target string) error {
+	if _, err := e.config.Runner.Run("udevadm", "settle"); err != nil {
+		e.config.Logger.Errorf("Udevadm settle failed: %s", err)
+	}
+	out, err := e.config.Runner.Run("kpartx", "-a", target)
+	if err != nil {
+		e.config.Logger.Errorf("kpartx failed creating the partitions of %s: %s: %s", target, err, string(out))
+		return fmt.Errorf("creating the partitions of device-mapper disk %s: %w", target, err)
+	}
+	if _, err := e.config.Runner.Run("udevadm", "settle"); err != nil {
+		e.config.Logger.Errorf("Udevadm settle failed: %s", err)
+	}
+	return nil
+}
+
+var isDeviceMapper = partitioner.IsDeviceMapper
 
 var partLabelDevice = func(name string) (string, error) {
 	return filepath.EvalSymlinks(fmt.Sprintf("/dev/disk/by-partlabel/%s", name))
@@ -1117,9 +1148,23 @@ func (e Elemental) FindKernelInitrd(rootDir string) (kernel string, initrd strin
 	return kernel, initrd, nil
 }
 
-// DeactivateDevice deactivates unmounted the block devices present within the system.
+// DeactivateDevices deactivates unmounted the block devices present within the system.
 // Useful to deactivate LVM volumes, if any, related to the target device.
-func (e Elemental) DeactivateDevices() error {
+//
+// A device-mapper target (a multipath map, for example) is the one device that
+// must stay: blkdeactivate removes every map it can, the target included, and
+// the install would then stop at a disk that no longer exists. For such a target
+// only the partition maps of an earlier install are removed.
+func (e Elemental) DeactivateDevices(target string) error {
+	if target != "" && isDeviceMapper(target) {
+		e.config.Logger.Infof("%s is a device-mapper disk, not running blkdeactivate as it would remove it", target)
+		out, err := e.config.Runner.Run("kpartx", "-d", target)
+		if err != nil {
+			// Nothing to remove on a blank disk; a busy partition shows up when partitioning.
+			e.config.Logger.Debugf("kpartx -d %s: %s: %s", target, err, string(out))
+		}
+		return nil
+	}
 	out, err := e.config.Runner.Run(
 		"blkdeactivate", "--lvmoptions", "retry,wholevg",
 		"--dmoptions", "force,retry", "--errors",

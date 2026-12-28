@@ -100,6 +100,8 @@ type Config struct {
 	// ResetTimeout bounds the pending/in-progress automatic-reset lifecycle.
 	// Zero uses handlers.DefaultResetTimeout; a negative value disables expiration.
 	ResetTimeout time.Duration
+	// RequireTPM refuses a node registration that does not pass a TPM challenge.
+	RequireTPM bool
 }
 
 // firstPositive returns v if it is positive, otherwise fallback. It lets a zero
@@ -222,7 +224,8 @@ func New(cfg Config) *echo.Echo {
 
 	// Create handlers
 	nodeHandler := handlers.NewNodeHandler(cfg.NodeStore, cfg.CommandStore, cfg.GroupStore, hub, regToken, cfg.AuroraBootURL).
-		WithResetTimeout(cfg.ResetTimeout)
+		WithResetTimeout(cfg.ResetTimeout).
+		WithRequireTPM(cfg.RequireTPM)
 	// Wire the auto eject-on-phone-home hook so a freshly-installed node's
 	// Register/Heartbeat ejects its pending-eject Redfish deployment's media. The
 	// hook lives on the deploy handler (it holds the deployment + BMC stores and the
@@ -405,6 +408,11 @@ func New(cfg Config) *echo.Echo {
 	adminGroup.GET("/artifacts/:id/bundle-extensions", artifactHandler.ListBundleExtensions)
 	adminGroup.PUT("/artifacts/:id/bundle-extensions", artifactHandler.SetBundleExtensions)
 	adminGroup.POST("/artifacts/:id/bundle-resolve", artifactHandler.ResolveBundle)
+
+	// Which layers of an extension catalog fit the base image of a build. It
+	// reads a catalog and the base image, so it needs nothing wired.
+	extensionCatalogHandler := handlers.NewExtensionCatalogHandler()
+	adminGroup.GET("/extension-catalog/compat", extensionCatalogHandler.Compat)
 
 	// Extension routes are registered only when the extension builder is wired
 	// (the in-process builder is constructed in internal/cmd/web.go).

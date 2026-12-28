@@ -25,6 +25,7 @@ import (
 	agentConfig "github.com/kairos-io/kairos/v4/agent/pkg/config"
 	"github.com/kairos-io/kairos/v4/agent/pkg/constants"
 	v1 "github.com/kairos-io/kairos/v4/agent/pkg/implementations/spec"
+	"github.com/kairos-io/kairos/v4/agent/pkg/state"
 	fsutils "github.com/kairos-io/kairos/v4/agent/pkg/utils/fs"
 	v1mock "github.com/kairos-io/kairos/v4/agent/tests/mocks"
 	"github.com/kairos-io/kairos/v4/internal/testartifacts"
@@ -519,5 +520,71 @@ var _ = Describe("Uki upgrade action", func() {
 		Expect(spec.RecoveryUpgrade()).To(BeTrue())
 		err := upgrader.Run()
 		Expect(err).To(HaveOccurred())
+	})
+
+	Describe("the state file", func() {
+		const persistentDir = "/usr/local"
+
+		BeforeEach(func() {
+			Expect(fsutils.MkdirAll(fs, persistentDir, constants.DirPerm)).To(Succeed())
+			orig := persistentMountPointFn
+			persistentMountPointFn = func(*sdkConfig.Config) string { return persistentDir }
+			DeferCleanup(func() { persistentMountPointFn = orig })
+		})
+
+		load := func() *state.KairosState {
+			s, err := state.Load(fs, state.Path(persistentDir))
+			Expect(err).ToNot(HaveOccurred())
+			return s
+		}
+
+		It("records an active upgrade", func() {
+			upgrader.recordState()
+
+			s := load()
+			Expect(s.LastActiveUpgrade).ToNot(Equal(state.NeverValue))
+			Expect(s.LastActiveSource).To(Equal(spec.Active.Source.String()))
+			Expect(s.LastRecoveryUpgrade).To(Equal(state.NeverValue))
+		})
+
+		It("records a recovery upgrade", func() {
+			spec.Entry = constants.BootEntryRecovery
+
+			upgrader.recordState()
+
+			s := load()
+			Expect(s.LastRecoveryUpgrade).ToNot(Equal(state.NeverValue))
+			Expect(s.LastRecoverySource).To(Equal(spec.Active.Source.String()))
+			Expect(s.LastActiveUpgrade).To(Equal(state.NeverValue))
+		})
+
+		It("does not record a single entry upgrade", func() {
+			spec.Entry = "kairos-uki-test-entry"
+
+			upgrader.recordState()
+
+			exists, err := fsutils.Exists(fs, state.Path(persistentDir))
+			Expect(err).ToNot(HaveOccurred())
+			Expect(exists).To(BeFalse())
+		})
+
+		It("skips the write when persistent is not mounted", func() {
+			persistentMountPointFn = func(*sdkConfig.Config) string { return "" }
+
+			upgrader.recordState()
+
+			exists, err := fsutils.Exists(fs, state.Path(persistentDir))
+			Expect(err).ToNot(HaveOccurred())
+			Expect(exists).To(BeFalse())
+		})
+
+		It("only warns when the state file can not be written", func() {
+			Expect(fs.WriteFile("/not-a-dir", []byte{}, 0o644)).To(Succeed())
+			persistentMountPointFn = func(*sdkConfig.Config) string { return "/not-a-dir" }
+
+			upgrader.recordState()
+
+			Expect(memLog.String()).To(ContainSubstring("failed to update kairos state file"))
+		})
 	})
 })

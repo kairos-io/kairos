@@ -109,6 +109,83 @@ var _ = Describe("Scheduler", func() {
 		Expect(list).To(HaveLen(1))
 	})
 
+	Describe("a node with an upgrade, reset or reboot outside a batch", func() {
+		single := func(node *store.ManagedNode, command string) *store.NodeCommand {
+			cmd := &store.NodeCommand{ManagedNodeID: node.ID, Command: command, Args: map[string]string{"k": "v"}}
+			Expect(s.CreateBatch(ctx, []*store.NodeCommand{cmd})).To(Succeed())
+			return cmd
+		}
+
+		expectRefused := func(nodes []*store.ManagedNode, want ...string) {
+			_, err := sched.Start(ctx, request(store.CmdExec, 0, nodes...))
+			var busy *batches.ErrNodesBusy
+			Expect(errors.As(err, &busy)).To(BeTrue(), "Start returned %v", err)
+			Expect(busy.NodeIDs).To(Equal(want))
+			_, total, err := bs.List(ctx, store.BatchFilter{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(total).To(BeZero())
+			Expect(deliveredCmds()).To(BeEmpty())
+		}
+
+		It("refuses a batch start while a single-node upgrade is in flight", func() {
+			nodes := onlineNodes(2)
+			cmd := single(nodes[1], store.CmdUpgrade)
+			expectRefused(nodes, nodes[1].ID)
+
+			claimed, err := s.ClaimForDelivery(ctx, cmd.ID)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(claimed).To(BeTrue())
+			expectRefused(nodes, nodes[1].ID)
+
+			Expect(s.UpdateStatus(ctx, cmd.ID, store.CommandCompleted, "staged")).To(Succeed())
+			expectRefused(nodes, nodes[1].ID)
+		})
+
+		It("refuses a batch start while a single-node reset is pending", func() {
+			nodes := onlineNodes(1)
+			single(nodes[0], store.CmdReset)
+			expectRefused(nodes, nodes[0].ID)
+		})
+
+		It("starts the batch once the single-node upgrade has failed", func() {
+			nodes := onlineNodes(1)
+			cmd := single(nodes[0], store.CmdUpgrade)
+			Expect(s.UpdateStatus(ctx, cmd.ID, store.CommandFailed, "boom")).To(Succeed())
+
+			b, err := sched.Start(ctx, request(store.CmdExec, 0, nodes...))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(b.Nodes).To(HaveLen(1))
+		})
+
+		It("starts the batch once the single-node reboot has completed", func() {
+			nodes := onlineNodes(1)
+			cmd := single(nodes[0], store.CmdReboot)
+			expectRefused(nodes, nodes[0].ID)
+			Expect(s.UpdateStatus(ctx, cmd.ID, store.CommandCompleted, "")).To(Succeed())
+
+			b, err := sched.Start(ctx, request(store.CmdExec, 0, nodes...))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(b.Nodes).To(HaveLen(1))
+		})
+
+		It("starts the batch beside a single-node command that does not reboot", func() {
+			nodes := onlineNodes(1)
+			single(nodes[0], store.CmdExec)
+
+			_, err := sched.Start(ctx, request(store.CmdExec, 0, nodes...))
+			Expect(err).NotTo(HaveOccurred())
+		})
+
+		It("still runs create for a single-node command", func() {
+			nodes := onlineNodes(1)
+			single(nodes[0], store.CmdUpgrade)
+
+			called := false
+			Expect(sched.WhenIdle(ctx, []string{nodes[0].ID}, func() error { called = true; return nil })).To(Succeed())
+			Expect(called).To(BeTrue())
+		})
+	})
+
 	It("reports a node as busy while its row in a stopped batch is still running", func() {
 		nodes := onlineNodes(2)
 		b, err := sched.Start(ctx, request(store.CmdExec, 1, nodes[0], nodes[1]))

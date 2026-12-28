@@ -24,6 +24,7 @@ import (
 	"github.com/kairos-io/kairos/v4/agent/pkg/implementations/http"
 	"github.com/kairos-io/kairos/v4/agent/pkg/implementations/runner"
 	"github.com/kairos-io/kairos/v4/agent/pkg/implementations/syscall"
+	sdkextensions "github.com/kairos-io/kairos/v4/sdk/extensions"
 	sdkConfig "github.com/kairos-io/kairos/v4/sdk/types/config"
 	extensiontypes "github.com/kairos-io/kairos/v4/sdk/types/extensions"
 	imagetypes "github.com/kairos-io/kairos/v4/sdk/types/images"
@@ -188,7 +189,7 @@ func GenISO(srcFunc, dstFunc, cloudConfigFunc valueGetOnCall, i schema.ISO, targ
 		if extensionArch == "" {
 			extensionArch = cfg.Arch
 		}
-		if err := materializeISOExtensions(ctx, i, extensionArch, tmp, insecure); err != nil {
+		if err := materializeISOExtensions(ctx, i, extensionArch, extensions.RootfsHost(src), tmp, insecure); err != nil {
 			return err
 		}
 
@@ -246,11 +247,14 @@ var materializeExtensionArtifacts = extensions.Materialize
 // such as install.extensions is concatenated, not replaced.
 const isoExtensionsConfig = "extensions.yaml"
 
-func materializeISOExtensions(ctx context.Context, i schema.ISO, architecture, isoRoot string, insecure bool) error {
+// materializeISOExtensions places the extensions the build named in the ISO
+// root. host is the kernel and Hadron version of the rootfs the ISO is built
+// from, so a bare name picks the tag that loads on it.
+func materializeISOExtensions(ctx context.Context, i schema.ISO, architecture string, host sdkextensions.Host, isoRoot string, insecure bool) error {
 	if len(i.Extensions) == 0 {
 		return nil
 	}
-	paths, err := materializeExtensionArtifacts(ctx, i.ExtensionsCatalogs, i.Extensions, architecture, isoRoot, insecure)
+	paths, err := materializeExtensionArtifacts(ctx, i.ExtensionsCatalogs, i.Extensions, architecture, host, isoRoot, insecure)
 	if err != nil {
 		return err
 	}

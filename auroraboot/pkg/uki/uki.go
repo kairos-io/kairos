@@ -31,6 +31,7 @@ import (
 	"github.com/kairos-io/kairos/auroraboot/pkg/utils"
 	goukiuki "github.com/kairos-io/go-ukify/pkg/uki"
 	"github.com/kairos-io/kairos/v4/agent/pkg/elemental"
+	sdkextensions "github.com/kairos-io/kairos/v4/sdk/extensions"
 	sdkImages "github.com/kairos-io/kairos/v4/sdk/types/images"
 	installtypes "github.com/kairos-io/kairos/v4/sdk/types/install"
 	"github.com/kairos-io/kairos/v4/sdk/types/logger"
@@ -908,7 +909,7 @@ func createISO(e *elemental.Elemental, sourceDir, outputDir, overlayISO, cloudCo
 		}
 	}
 
-	if err := stageExtensions(context.Background(), extensionsCatalogs, extensionRequests, arch, isoDir, insecure); err != nil {
+	if err := stageExtensions(context.Background(), extensionsCatalogs, extensionRequests, arch, extensions.RootfsHost(sourceDir), isoDir, insecure); err != nil {
 		return err
 	}
 
@@ -1005,8 +1006,8 @@ func writeISOCloudConfig(isoDir, cloudConfig string) error {
 
 var materializeExtensions = extensions.Materialize
 
-func stageExtensions(ctx context.Context, catalogs []string, requests []extensions.Request, arch, destination string, insecure bool) error {
-	_, err := materializeExtensions(ctx, catalogs, requests, arch, destination, insecure)
+func stageExtensions(ctx context.Context, catalogs []string, requests []extensions.Request, arch string, host sdkextensions.Host, destination string, insecure bool) error {
+	_, err := materializeExtensions(ctx, catalogs, requests, arch, host, destination, insecure)
 	return err
 }
 

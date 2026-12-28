@@ -17,6 +17,14 @@ func SetPartLabelDevice(fn func(name string) (string, error)) func() {
 	return func() { partLabelDevice = prev }
 }
 
+// SetIsDeviceMapper replaces the device-mapper detection used by
+// PartitionAndFormatDevice and returns a restorer.
+func SetIsDeviceMapper(fn func(device string) bool) func() {
+	prev := isDeviceMapper
+	isDeviceMapper = fn
+	return func() { isDeviceMapper = prev }
+}
+
 // SetFetchSSH replaces the SSH image fetch and returns a restorer.
 func SetFetchSSH(fn func(ctx context.Context, o sshimage.Options, t sdkImages.SSHTarget, dst *os.File) (sshimage.Header, error)) func() {
 	prev := fetchSSH
