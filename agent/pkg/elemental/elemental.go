@@ -25,6 +25,7 @@ import (
 	"path"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -37,6 +38,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
 	cnst "github.com/kairos-io/kairos/v4/agent/pkg/constants"
 	"github.com/kairos-io/kairos/v4/agent/pkg/partitioner"
+	"github.com/kairos-io/kairos/v4/agent/pkg/sshimage"
 	"github.com/kairos-io/kairos/v4/agent/pkg/utils"
 	fsutils "github.com/kairos-io/kairos/v4/agent/pkg/utils/fs"
 	"github.com/kairos-io/kairos/v4/agent/pkg/utils/loop"
@@ -48,6 +50,15 @@ import (
 	sdkSpec "github.com/kairos-io/kairos/v4/sdk/types/spec"
 	sdkImage "github.com/kairos-io/kairos/v4/sdk/utils/image"
 )
+
+// fetchSSH is a variable so tests can fetch without a server.
+var fetchSSH = sshimage.Fetch
+
+// An unmount that fails because the target is busy is retried every
+// unmountBusyDelay, up to unmountBusyAttempts times (about 5 s in total).
+const unmountBusyAttempts = 100
+
+var unmountBusyDelay = 50 * time.Millisecond
 
 // Elemental is the struct meant to self-contain most utils and actions related to Elemental, like installing or applying selinux
 type Elemental struct {
@@ -79,7 +90,8 @@ func (e *Elemental) PartitionAndFormatDevice(i sdkSpec.SharedInstallSpec) error 
 		return fmt.Errorf("disk %s does not exist", i.GetTarget())
 	}
 
-	disk, err := partitioner.NewDisk(i.GetTarget(), partitioner.WithLogger(e.config.Logger))
+	deviceMapper := isDeviceMapper(i.GetTarget())
+	disk, err := partitioner.NewDisk(i.GetTarget(), partitioner.WithLogger(e.config.Logger), partitioner.WithDeviceMapper(deviceMapper))
 	if err != nil {
 		return err
 	}
@@ -104,20 +116,24 @@ func (e *Elemental) PartitionAndFormatDevice(i sdkSpec.SharedInstallSpec) error 
 		return err
 	}
 
-	// Try to make the kernel re-read the partition table a couple of times,
-	// backing off a bit more on every attempt before retrying.
-	attempt := 0
-	err = retry.Do(func() error {
-		rerr := disk.ReReadPartitionTable()
-		if rerr != nil {
-			e.config.Logger.Debugf("Reread table attempt %d failed: %s", attempt+1, rerr)
-			attempt++
+	// The kernel does not scan a device-mapper disk for partitions, so there
+	// is no table to re-read there: kpartx creates the partition devices below.
+	if !deviceMapper {
+		// Try to make the kernel re-read the partition table a couple of times,
+		// backing off a bit more on every attempt before retrying.
+		attempt := 0
+		err = retry.Do(func() error {
+			rerr := disk.ReReadPartitionTable()
+			if rerr != nil {
+				e.config.Logger.Debugf("Reread table attempt %d failed: %s", attempt+1, rerr)
+				attempt++
+			}
+			return rerr
+		}, retry.Config{Attempts: 5, Delay: retry.Linear(1*time.Second, 0)})
+		if err != nil {
+			e.config.Logger.Errorf("Reread table: %s", err)
+			return err
 		}
-		return rerr
-	}, retry.Config{Attempts: 5, Delay: retry.Linear(1*time.Second, 0)})
-	if err != nil {
-		e.config.Logger.Errorf("Reread table: %s", err)
-		return err
 	}
 
 	table, err := disk.GetPartitionTable()
@@ -136,6 +152,11 @@ func (e *Elemental) PartitionAndFormatDevice(i sdkSpec.SharedInstallSpec) error 
 	_, err = e.config.Runner.Run("udevadm", "settle")
 	if err != nil {
 		e.config.Logger.Errorf("Udevadm settle failed: %s", err)
+	}
+	if deviceMapper {
+		if err := e.createDeviceMapperPartitions(i.GetTarget()); err != nil {
+			return err
+		}
 	}
 	// Partitions are in order so we can format them via that
 	parts = i.GetPartitions()
@@ -187,6 +208,27 @@ func (e *Elemental) PartitionAndFormatDevice(i sdkSpec.SharedInstallSpec) error 
 	return nil
 }
 
+// createDeviceMapperPartitions creates the partition devices of a
+// device-mapper disk from the table on disk. udev runs its own kpartx on the
+// disk once the table writer closes it, and two kpartx runs on the same map
+// at once make the kernel reject one of them, so udev is waited for first.
+func (e *Elemental) createDeviceMapperPartitions(target string) error {
+	if _, err := e.config.Runner.Run("udevadm", "settle"); err != nil {
+		e.config.Logger.Errorf("Udevadm settle failed: %s", err)
+	}
+	out, err := e.config.Runner.Run("kpartx", "-a", target)
+	if err != nil {
+		e.config.Logger.Errorf("kpartx failed creating the partitions of %s: %s: %s", target, err, string(out))
+		return fmt.Errorf("creating the partitions of device-mapper disk %s: %w", target, err)
+	}
+	if _, err := e.config.Runner.Run("udevadm", "settle"); err != nil {
+		e.config.Logger.Errorf("Udevadm settle failed: %s", err)
+	}
+	return nil
+}
+
+var isDeviceMapper = partitioner.IsDeviceMapper
+
 // PartitionDevice is the lookup PartitionAndFormatDevice uses to find the
 // partition named name on disk after writing the partition table. It resolves
 // /dev/disk/by-partlabel/<name> and returns the device only when it is a
@@ -205,7 +247,9 @@ var PartitionDevice = func(disk, name string) (string, error) {
 
 // checkPartitionOnDisk returns an error unless partition is a partition of
 // disk. sysClassBlock is the /sys/class/block directory, whose entry for a
-// partition links into the directory of the disk that holds it.
+// partition links into the directory of the disk that holds it. A partition
+// kpartx created on a device-mapper disk is a map of its own instead, and
+// lists the disk under slaves.
 func checkPartitionOnDisk(sysClassBlock, partition, disk string) error {
 	diskDevice, err := filepath.EvalSymlinks(disk)
 	if err != nil {
@@ -215,7 +259,17 @@ func checkPartitionOnDisk(sysClassBlock, partition, disk string) error {
 	if err != nil {
 		return fmt.Errorf("reading the sysfs entry of %s: %w", partition, err)
 	}
-	if owner := filepath.Base(filepath.Dir(sysPartition)); owner != filepath.Base(diskDevice) {
+	diskName := filepath.Base(diskDevice)
+	slaves, err := os.ReadDir(filepath.Join(sysPartition, "slaves"))
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("reading the disks under %s: %w", partition, err)
+	}
+	owner := filepath.Base(filepath.Dir(sysPartition))
+	if len(slaves) > 0 {
+		// A partition map sits on exactly one disk.
+		owner = slaves[0].Name()
+	}
+	if len(slaves) > 1 || owner != diskName {
 		return fmt.Errorf("%s is on /dev/%s, not on the install target %s", partition, owner, disk)
 	}
 	return nil
@@ -318,7 +372,36 @@ func (e Elemental) UnmountPartition(part *sdkPartitions.Partition) error {
 		return nil
 	}
 	e.config.Logger.Debugf("Unmounting partition %s", part.FilesystemLabel)
-	return e.config.Mounter.Unmount(part.MountPoint)
+	return e.unmount(part.MountPoint)
+}
+
+// unmount unmounts target, retrying for a bounded time while the target is
+// busy. Any other error is returned at once.
+func (e Elemental) unmount(target string) error {
+	return retry.Do(func() error {
+		err := e.config.Mounter.Unmount(target)
+		if err != nil && !isBusy(err) {
+			return retry.Unrecoverable(err)
+		}
+		return err
+	}, retry.Config{
+		Attempts: unmountBusyAttempts,
+		Delay:    func(uint) time.Duration { return unmountBusyDelay },
+		OnRetry: func(n uint, err error) {
+			e.config.Logger.Debugf("Unmounting %s: target busy, retrying (attempt %d): %s", target, n+1, err)
+		},
+	})
+}
+
+// isBusy reports whether an unmount error means the target is still in use.
+// The mount-utils mounter shells out to umount(8), so EBUSY only shows up in
+// the command output.
+func isBusy(err error) bool {
+	if errors.Is(err, syscall.EBUSY) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "target is busy") || strings.Contains(msg, "device is busy")
 }
 
 // MountImage mounts an image with the given mount options
@@ -356,7 +439,7 @@ func (e Elemental) UnmountImage(img *sdkImages.Image) error {
 	}
 
 	e.config.Logger.Debugf("Unmounting image %s", img.Label)
-	err := e.config.Mounter.Unmount(img.MountPoint)
+	err := e.unmount(img.MountPoint)
 	if err != nil {
 		return err
 	}
@@ -455,7 +538,7 @@ func (e *Elemental) DeployImageNodirs(img *sdkImages.Image, leaveMounted bool, e
 // for a running system. This is so we can reuse this method for creating random images, not only system ones
 func (e *Elemental) deployImage(img *sdkImages.Image, leaveMounted, createDirStructure bool, excludes ...string) (info interface{}, err error) {
 	target := img.MountPoint
-	if !img.Source.IsFile() {
+	if !img.Source.IsRawImage() {
 		if img.FS != cnst.SquashFs {
 			err = e.CreateFileSystemImage(img)
 			if err != nil {
@@ -486,7 +569,7 @@ func (e *Elemental) deployImage(img *sdkImages.Image, leaveMounted, createDirStr
 		_ = e.UnmountImage(img)
 		return nil, err
 	}
-	if !img.Source.IsFile() {
+	if !img.Source.IsRawImage() {
 		if createDirStructure {
 			err = utils.CreateDirStructure(e.config.Fs, target)
 			if err != nil {
@@ -515,7 +598,7 @@ func (e *Elemental) deployImage(img *sdkImages.Image, leaveMounted, createDirStr
 			return nil, err
 		}
 	}
-	if leaveMounted && img.Source.IsFile() {
+	if leaveMounted && img.Source.IsRawImage() {
 		err = e.MountImage(img, "rw")
 		if err != nil {
 			return nil, err
@@ -530,15 +613,46 @@ func (e *Elemental) deployImage(img *sdkImages.Image, leaveMounted, createDirStr
 	return info, nil
 }
 
+// pinToDigest returns "<repository>@<digest>" for the digest the registry
+// serves for ref right now. A reference that already is a digest is returned as
+// given.
+func (e *Elemental) pinToDigest(ref string) (string, error) {
+	parsed, err := name.ParseReference(ref)
+	if err != nil {
+		return "", err
+	}
+	if _, ok := parsed.(name.Digest); ok {
+		return ref, nil
+	}
+	resolver, ok := e.config.ImageExtractor.(sdkImages.DigestResolver)
+	if !ok {
+		return "", fmt.Errorf("the image extractor cannot resolve %s to a digest", ref)
+	}
+	digest, err := resolver.ResolveDigest(ref)
+	if err != nil {
+		return "", err
+	}
+	return parsed.Context().Name() + "@" + digest, nil
+}
+
 // DumpSource sets the image data according to the image source type
 func (e *Elemental) DumpSource(target string, imgSrc *sdkImages.ImageSource, excludes ...string) (info interface{}, err error) { // nolint:gocyclo
 	e.config.Logger.Infof("Copying %s source to %s", imgSrc.Value(), target)
 
 	if imgSrc.IsDocker() {
+		ref := imgSrc.Value()
 		if e.config.Cosign {
-			e.config.Logger.Infof("Running cosign verification for %s", imgSrc.Value())
+			// Verify and extract one digest. Passing the tag to both steps
+			// would resolve it twice, and the second time it can name another
+			// image, or the extractor can prefer one from the local daemon.
+			ref, err = e.pinToDigest(ref)
+			if err != nil {
+				e.config.Logger.Errorf("Could not resolve %s to a digest: %s", imgSrc.Value(), err)
+				return nil, err
+			}
+			e.config.Logger.Infof("Running cosign verification for %s", ref)
 			out, err := utils.CosignVerify(
-				e.config.Fs, e.config.Runner, imgSrc.Value(),
+				e.config.Fs, e.config.Runner, ref,
 				e.config.CosignPubKey,
 			)
 			if err != nil {
@@ -546,7 +660,7 @@ func (e *Elemental) DumpSource(target string, imgSrc *sdkImages.ImageSource, exc
 				return nil, err
 			}
 		}
-		err = e.config.ImageExtractor.ExtractImage(imgSrc.Value(), target, e.config.Platform.String(), excludes...)
+		err = e.config.ImageExtractor.ExtractImage(ref, target, e.config.Platform.String(), excludes...)
 		if err != nil {
 			return nil, err
 		}
@@ -583,11 +697,56 @@ func (e *Elemental) DumpSource(target string, imgSrc *sdkImages.ImageSource, exc
 		if err != nil {
 			return nil, err
 		}
+	} else if imgSrc.IsSSH() {
+		if err := e.fetchSSHImage(target, imgSrc); err != nil {
+			return nil, err
+		}
+	} else if imgSrc.IsP2P() {
+		if err := e.fetchP2PImage(target, imgSrc); err != nil {
+			return nil, err
+		}
 	} else {
 		return nil, fmt.Errorf("unknown image source type")
 	}
 	e.config.Logger.Infof("Finished copying %s into %s", imgSrc.Value(), target)
 	return info, nil
+}
+
+// fetchSSHImage copies the image another node serves over SSH into target.
+// A partial file is removed, an image that failed verification must never be
+// mistaken for an image that was only copied.
+func (e *Elemental) fetchSSHImage(target string, imgSrc *sdkImages.ImageSource) (err error) {
+	t, err := imgSrc.SSHTarget()
+	if err != nil {
+		return err
+	}
+	var opts sdkImages.SSHSourceOptions
+	if e.config.SSHSource != nil {
+		opts = *e.config.SSHSource
+	}
+	if err = fsutils.MkdirAll(e.config.Fs, filepath.Dir(target), cnst.DirPerm); err != nil {
+		return err
+	}
+	f, err := e.config.Fs.OpenFile(target, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			_ = e.config.Fs.Remove(target)
+		}
+	}()
+	_, err = fetchSSH(context.Background(), sshimage.Options{
+		SSHSourceOptions: opts,
+		Logger:           e.config.Logger,
+	}, t, f)
+	if err != nil {
+		e.config.Logger.Errorf("Could not fetch %s: %s", imgSrc.String(), err)
+	}
+	return err
 }
 
 // imageFromArchive reads a local image archive. It understands the docker save
@@ -1034,9 +1193,23 @@ func (e Elemental) FindKernelInitrd(rootDir string) (kernel string, initrd strin
 	return kernel, initrd, nil
 }
 
-// DeactivateDevice deactivates unmounted the block devices present within the system.
+// DeactivateDevices deactivates unmounted the block devices present within the system.
 // Useful to deactivate LVM volumes, if any, related to the target device.
-func (e Elemental) DeactivateDevices() error {
+//
+// A device-mapper target (a multipath map, for example) is the one device that
+// must stay: blkdeactivate removes every map it can, the target included, and
+// the install would then stop at a disk that no longer exists. For such a target
+// only the partition maps of an earlier install are removed.
+func (e Elemental) DeactivateDevices(target string) error {
+	if target != "" && isDeviceMapper(target) {
+		e.config.Logger.Infof("%s is a device-mapper disk, not running blkdeactivate as it would remove it", target)
+		out, err := e.config.Runner.Run("kpartx", "-d", target)
+		if err != nil {
+			// Nothing to remove on a blank disk; a busy partition shows up when partitioning.
+			e.config.Logger.Debugf("kpartx -d %s: %s: %s", target, err, string(out))
+		}
+		return nil
+	}
 	out, err := e.config.Runner.Run(
 		"blkdeactivate", "--lvmoptions", "retry,wholevg",
 		"--dmoptions", "force,retry", "--errors",

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"maps"
 	"net/http"
 	"slices"
@@ -354,7 +355,8 @@ func groupName(groupID string, nodes []*store.ManagedNode) string {
 // still-Pending command via GetCommands), the command is atomically claimed
 // Pending→Delivered first and only pushed if this call won the claim. When the
 // node is offline we do NOT claim, leaving the command Pending for the next poll
-// or reconnect. Errors are best-effort: the command is persisted either way.
+// or reconnect. When the write fails the claim is released, so the command is
+// Pending again for the next poll or reconnect.
 func (h *CommandHandler) PushCommand(ctx context.Context, cmd *store.NodeCommand) {
 	if h.hub == nil || !h.hub.IsOnline(cmd.ManagedNodeID) {
 		return
@@ -365,7 +367,6 @@ func (h *CommandHandler) PushCommand(ctx context.Context, cmd *store.NodeCommand
 		// claimed it and will deliver it; don't push a duplicate.
 		return
 	}
-	store.MarkResetDelivered(ctx, h.nodes, cmd)
 	payload := struct {
 		ID      string            `json:"id"`
 		Command string            `json:"command"`
@@ -375,7 +376,20 @@ func (h *CommandHandler) PushCommand(ctx context.Context, cmd *store.NodeCommand
 		Command: cmd.Command,
 		Args:    cmd.Args,
 	}
-	_ = h.hub.SendCommand(cmd.ManagedNodeID, payload)
+	if err := h.hub.SendCommand(cmd.ManagedNodeID, payload); err != nil {
+		releaseClaim(ctx, h.commands, cmd.ID, err)
+		return
+	}
+	store.MarkResetDelivered(ctx, h.nodes, cmd)
+}
+
+// releaseClaim puts a command whose push failed with sendErr back to Pending,
+// so a claim that never reached the node does not strand it in Delivered.
+func releaseClaim(ctx context.Context, commands store.CommandStore, id string, sendErr error) {
+	log.Printf("push command %s: %v", id, sendErr)
+	if _, err := commands.ReleaseClaim(ctx, id); err != nil {
+		log.Printf("release claim on command %s: %v", id, err)
+	}
 }
 
 // Delete handles DELETE /api/v1/nodes/:nodeID/commands/:commandID.

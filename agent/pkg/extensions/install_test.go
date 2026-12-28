@@ -10,6 +10,7 @@ import (
 	agentConfig "github.com/kairos-io/kairos/v4/agent/pkg/config"
 	installer "github.com/kairos-io/kairos/v4/agent/pkg/extensions"
 	v1mock "github.com/kairos-io/kairos/v4/agent/tests/mocks"
+	sdkextensions "github.com/kairos-io/kairos/v4/sdk/extensions"
 	sdkConfig "github.com/kairos-io/kairos/v4/sdk/types/config"
 	extensiontypes "github.com/kairos-io/kairos/v4/sdk/types/extensions"
 	sdkLogger "github.com/kairos-io/kairos/v4/sdk/types/logger"
@@ -115,7 +116,7 @@ func TestResolveURIForACatalogName(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := installer.ResolveURI(cfg, catalogs, tt.requested)
+			got, err := installer.ResolveURI(cfg, catalogs, tt.requested, sdkextensions.Host{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -129,7 +130,7 @@ func TestResolveURIForACatalogName(t *testing.T) {
 func TestResolveURIRejectsAVersionOnAReference(t *testing.T) {
 	cfg, _, _ := testConfig(t, nil)
 
-	_, err := installer.ResolveURI(cfg, nil, extensiontypes.Extension{Name: "oci://ghcr.io/example/tools", Version: "1.0.0"})
+	_, err := installer.ResolveURI(cfg, nil, extensiontypes.Extension{Name: "oci://ghcr.io/example/tools", Version: "1.0.0"}, sdkextensions.Host{})
 	if err == nil || !strings.Contains(err.Error(), "cannot also take version") {
 		t.Fatalf("error = %v, want it to refuse a version on a reference", err)
 	}
@@ -150,7 +151,7 @@ func TestFetchCatalogsSkipsUnreachableOnes(t *testing.T) {
 	}
 
 	// The extension still resolves through the catalog that answered.
-	if _, err := installer.ResolveURI(cfg, catalogs, extensiontypes.Extension{Name: "in-house"}); err != nil {
+	if _, err := installer.ResolveURI(cfg, catalogs, extensiontypes.Extension{Name: "in-house"}, sdkextensions.Host{}); err != nil {
 		t.Fatalf("ResolveURI(in-house): %v", err)
 	}
 }

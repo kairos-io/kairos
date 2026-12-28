@@ -163,12 +163,21 @@ var _ = Describe("detecting a verity signature partition", func() {
 
 var _ = Describe("skipping an extension this boot cannot verify", func() {
 	BeforeEach(buildExtensionImages)
+	BeforeEach(func() {
+		old := doesKernelRequireVeritySignatures
+		doesKernelRequireVeritySignatures = func() bool { return false }
+		DeferCleanup(func() { doesKernelRequireVeritySignatures = old })
+	})
 
 	// The regression this guards: the image satisfies root=verity+absent, so
-	// the policy check keeps it, the boot then fails to set it up with ENOKEY,
-	// and a refresh being all or nothing costs the node every other extension.
-	// kairos-io/kairos#5004.
-	It("skips a signed extension on a GRUB boot, which has no certificates", func() {
+	// the policy check keeps it, and systemd activates it by root hash unless
+	// the kernel requires signatures. kairos-io/kairos#5004.
+	It("keeps a signed extension on a GRUB boot when the kernel allows unsigned verity", func() {
+		Expect(hasUnverifiableSignature(false, signedWork)).To(BeFalse())
+	})
+
+	It("skips a signed extension on a GRUB boot when the kernel requires signatures", func() {
+		doesKernelRequireVeritySignatures = func() bool { return true }
 		Expect(hasUnverifiableSignature(false, signedWork)).To(BeTrue())
 	})
 
@@ -190,6 +199,11 @@ var _ = Describe("skipping an extension this boot cannot verify", func() {
 
 var _ = Describe("the check the extension sweep actually runs", func() {
 	BeforeEach(buildExtensionImages)
+	BeforeEach(func() {
+		old := doesKernelRequireVeritySignatures
+		doesKernelRequireVeritySignatures = func() bool { return false }
+		DeferCleanup(func() { doesKernelRequireVeritySignatures = old })
+	})
 
 	// passes stands in for systemd-dissect accepting the image. That is the
 	// real answer for work.sysext.raw on a GRUB boot: it is verity and signed,
@@ -197,7 +211,12 @@ var _ = Describe("the check the extension sweep actually runs", func() {
 	passes := func(bool, string) bool { return true }
 	rejects := func(bool, string) bool { return false }
 
-	It("skips a signed image a GRUB boot cannot activate, even though it passes the policy", func() {
+	It("keeps a signed image on a GRUB boot when the kernel does not require signatures", func() {
+		Expect(activatableExtensionCheck(false, passes)(signedWork)).To(BeTrue())
+	})
+
+	It("skips a signed image on a GRUB boot when the kernel requires signatures", func() {
+		doesKernelRequireVeritySignatures = func() bool { return true }
 		Expect(activatableExtensionCheck(false, passes)(signedWork)).To(BeFalse())
 	})
 

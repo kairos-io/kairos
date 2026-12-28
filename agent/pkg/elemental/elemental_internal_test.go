@@ -18,6 +18,12 @@ var _ = Describe("checkPartitionOnDisk (kairos-io/kairos#5731)", Label("partitio
 		Expect(os.MkdirAll(target, 0o755)).To(Succeed())
 		Expect(os.Symlink(target, filepath.Join(sysClassBlock, part))).To(Succeed())
 	}
+	// linkMap creates the entry of a device-mapper map on top of disk.
+	linkMap := func(name, disk string) {
+		target := filepath.Join(root, "sys/devices/virtual/block", name)
+		Expect(os.MkdirAll(filepath.Join(target, "slaves", disk), 0o755)).To(Succeed())
+		Expect(os.Symlink(target, filepath.Join(sysClassBlock, name))).To(Succeed())
+	}
 	device := func(name string) string {
 		p := filepath.Join(devDir, name)
 		Expect(os.WriteFile(p, nil, 0o644)).To(Succeed())
@@ -49,6 +55,22 @@ var _ = Describe("checkPartitionOnDisk (kairos-io/kairos#5731)", Label("partitio
 	It("rejects a partition of another disk with the same name", func() {
 		err := checkPartitionOnDisk(sysClassBlock, device("sdb2"), device("sda"))
 		Expect(err).To(MatchError(ContainSubstring("is on /dev/sdb, not on the install target")))
+	})
+
+	It("accepts a kpartx partition of a device-mapper target", func() {
+		linkMap("dm-0", "sda")
+		linkMap("dm-1", "dm-0")
+		mpath := filepath.Join(devDir, "mpatha")
+		Expect(os.Symlink(device("dm-0"), mpath)).To(Succeed())
+		Expect(checkPartitionOnDisk(sysClassBlock, device("dm-1"), mpath)).To(Succeed())
+	})
+
+	It("rejects a kpartx partition of another device-mapper disk", func() {
+		linkMap("dm-0", "sda")
+		linkMap("dm-2", "sdb")
+		linkMap("dm-3", "dm-2")
+		err := checkPartitionOnDisk(sysClassBlock, device("dm-3"), device("dm-0"))
+		Expect(err).To(MatchError(ContainSubstring("is on /dev/dm-2, not on the install target")))
 	})
 
 	It("rejects a device with no sysfs entry", func() {

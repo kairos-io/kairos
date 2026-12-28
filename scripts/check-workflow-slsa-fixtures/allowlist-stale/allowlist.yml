@@ -1,0 +1,3 @@
+- workflow: wf.yaml
+  job: login
+  reason: It used to log in to a cloud.

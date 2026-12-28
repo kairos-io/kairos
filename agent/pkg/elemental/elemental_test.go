@@ -19,6 +19,7 @@ package elemental_test
 import (
 	"archive/tar"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -43,7 +44,9 @@ import (
 	cnst "github.com/kairos-io/kairos/v4/agent/pkg/constants"
 	"github.com/kairos-io/kairos/v4/agent/pkg/elemental"
 	v1 "github.com/kairos-io/kairos/v4/agent/pkg/implementations/spec"
+	"github.com/kairos-io/kairos/v4/agent/pkg/p2p"
 	"github.com/kairos-io/kairos/v4/agent/pkg/partitioner"
+	"github.com/kairos-io/kairos/v4/agent/pkg/sshimage"
 	"github.com/kairos-io/kairos/v4/agent/pkg/utils"
 	fsutils "github.com/kairos-io/kairos/v4/agent/pkg/utils/fs"
 	v1mock "github.com/kairos-io/kairos/v4/agent/tests/mocks"
@@ -106,6 +109,30 @@ func countOpenFDsForPath(path string) int {
 		}
 	}
 	return count
+}
+
+// noResolveExtractor hides the DigestResolver of the extractor it wraps.
+type noResolveExtractor struct{ sdkImages.ImageExtractor }
+
+// busyMounter fails the first busy Unmount calls with the error umount(8)
+// gives for a target in use, then unmounts through the wrapped mounter.
+// err, when set, is returned instead of the busy error.
+type busyMounter struct {
+	*v1mock.ErrorMounter
+	busy  int
+	err   error
+	calls int
+}
+
+func (b *busyMounter) Unmount(target string) error {
+	b.calls++
+	if b.err != nil {
+		return b.err
+	}
+	if b.calls <= b.busy {
+		return fmt.Errorf("unmount failed: exit status 32\nUnmounting arguments: %s\nOutput: umount: %s: target is busy.\n", target, target)
+	}
+	return b.ErrorMounter.Unmount(target)
 }
 
 var _ = Describe("Elemental", Label("elemental"), func() {
@@ -301,6 +328,16 @@ var _ = Describe("Elemental", Label("elemental"), func() {
 			err := el.UnmountPartitions(parts.PartitionsByMountPoint(true))
 			Expect(err).NotTo(BeNil())
 		})
+
+		It("Retries unmounting a busy partition", func() {
+			DeferCleanup(elemental.SetUnmountBusyDelay(0))
+			busy := &busyMounter{ErrorMounter: mounter, busy: 3}
+			config.Mounter = busy
+			Expect(el.UnmountPartition(parts.State)).To(Succeed())
+			Expect(busy.calls).To(Equal(4))
+			notMnt, _ := mounter.IsLikelyNotMountPoint(parts.State.MountPoint)
+			Expect(notMnt).To(BeTrue())
+		})
 	})
 	Describe("MountImage", Label("MountImage", "mount", "image"), func() {
 		var el *elemental.Elemental
@@ -386,6 +423,43 @@ var _ = Describe("Elemental", Label("elemental"), func() {
 		It("Fails to unset a loop device", Label("loop"), func() {
 			syscall.ReturnValue = 10
 			Expect(el.UnmountImage(img)).NotTo(BeNil())
+		})
+
+		Context("when the mountpoint is busy", func() {
+			BeforeEach(func() {
+				DeferCleanup(elemental.SetUnmountBusyDelay(0))
+			})
+
+			It("Retries until the unmount succeeds", func() {
+				busy := &busyMounter{ErrorMounter: mounter, busy: 3}
+				config.Mounter = busy
+				Expect(el.UnmountImage(img)).To(Succeed())
+				Expect(busy.calls).To(Equal(4))
+				Expect(img.LoopDevice).To(Equal(""))
+			})
+
+			It("Gives up after a bounded number of attempts", func() {
+				busy := &busyMounter{ErrorMounter: mounter, busy: elemental.UnmountBusyAttempts + 10}
+				config.Mounter = busy
+				err := el.UnmountImage(img)
+				Expect(err).To(MatchError(ContainSubstring("target is busy")))
+				Expect(busy.calls).To(Equal(elemental.UnmountBusyAttempts))
+				Expect(img.LoopDevice).NotTo(BeEmpty())
+			})
+
+			It("Retries on a plain EBUSY error", func() {
+				busy := &busyMounter{ErrorMounter: mounter, err: sc.EBUSY}
+				config.Mounter = busy
+				Expect(el.UnmountImage(img)).To(MatchError(sc.EBUSY))
+				Expect(busy.calls).To(Equal(elemental.UnmountBusyAttempts))
+			})
+
+			It("Does not retry other errors", func() {
+				busy := &busyMounter{ErrorMounter: mounter, err: errors.New("unmount failed: exit status 32\nOutput: umount: /x: not mounted.")}
+				config.Mounter = busy
+				Expect(el.UnmountImage(img)).To(MatchError(ContainSubstring("not mounted")))
+				Expect(busy.calls).To(Equal(1))
+			})
 		})
 	})
 	Describe("CreateFileSystemImage", Label("CreateFileSystemImage", "image"), func() {
@@ -566,6 +640,67 @@ var _ = Describe("Elemental", Label("elemental"), func() {
 				Expect(fs.WriteFile("/dev/data", partitioner.FAT32BootSector(16346), 0o644)).To(Succeed())
 
 				Expect(el.PartitionAndFormatDevice(install)).To(Succeed())
+			})
+		})
+		Describe("device-mapper target", func() {
+			var restoreDM func()
+
+			BeforeEach(func() {
+				restoreDM = func() {}
+				install.PartTable = sdkConstants.GPT
+				install.Firmware = sdkConstants.BIOS
+				Expect(install.Partitions.SetFirmwarePartitions(sdkConstants.BIOS, sdkConstants.GPT)).To(BeNil())
+			})
+
+			AfterEach(func() {
+				restoreDM()
+			})
+
+			It("creates the partition devices with kpartx after udev settles", func() {
+				restoreDM = elemental.SetIsDeviceMapper(func(string) bool { return true })
+				Expect(el.PartitionAndFormatDevice(install)).To(Succeed())
+				Expect(runner.Cmds()).To(ContainElements(
+					[]string{"udevadm", "settle"},
+					[]string{"kpartx", "-a", install.Target},
+				))
+				cmds := runner.Cmds()
+				kpartx := -1
+				for idx, cmd := range cmds {
+					if len(cmd) > 0 && cmd[0] == "kpartx" {
+						kpartx = idx
+					}
+				}
+				Expect(kpartx).To(BeNumerically(">", 0))
+				Expect(kpartx).To(BeNumerically("<", len(cmds)-1))
+				Expect(cmds[kpartx-1]).To(Equal([]string{"udevadm", "settle"}))
+				Expect(cmds[kpartx+1]).To(Equal([]string{"udevadm", "settle"}))
+				for _, cmd := range cmds[:kpartx] {
+					Expect(cmd[0]).ToNot(HavePrefix("mkfs"))
+				}
+			})
+
+			It("fails when kpartx fails", func() {
+				restoreDM = elemental.SetIsDeviceMapper(func(string) bool { return true })
+				runner.SideEffect = func(cmd string, args ...string) ([]byte, error) {
+					if cmd == "kpartx" {
+						return []byte("device busy"), errors.New("exit status 1")
+					}
+					return []byte{}, nil
+				}
+				err := el.PartitionAndFormatDevice(install)
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring("device-mapper disk " + install.Target))
+				for _, cmd := range runner.Cmds() {
+					Expect(cmd[0]).ToNot(HavePrefix("mkfs"))
+				}
+			})
+
+			It("does not run kpartx on another disk", func() {
+				restoreDM = elemental.SetIsDeviceMapper(func(string) bool { return false })
+				Expect(el.PartitionAndFormatDevice(install)).To(Succeed())
+				for _, cmd := range runner.Cmds() {
+					Expect(cmd[0]).ToNot(Equal("kpartx"))
+				}
 			})
 		})
 		It("Preserves PARTLABEL on an extra partition when persistent has a fixed size (kairos-io/kairos#4257)", func() {
@@ -837,6 +972,17 @@ var _ = Describe("Elemental", Label("elemental"), func() {
 		It("Deploys an image from a directory and leaves it unmounted", func() {
 			Expect(el.DeployImage(img, false)).To(BeNil())
 		})
+		It("Passes the excludes to the image extractor for a docker source", Label("docker"), func() {
+			img.Source = sdkImages.NewDockerSrc("docker/image:latest")
+			_, err := el.DeployImage(img, true, "/var/lib/foo", "/home")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(extractor.WasCalledWithExtractCall(v1mock.ExtractCall{
+				ImageRef:    "docker/image:latest",
+				Destination: img.MountPoint,
+				PlatformRef: config.Platform.String(),
+				Excludes:    []string{"/var/lib/foo", "/home"},
+			})).To(BeTrue(), fmt.Sprintf("%+v", extractor.ClientCalls))
+		})
 		It("Deploys an squashfs image from a directory", func() {
 			img.FS = cnst.SquashFs
 			Expect(el.DeployImage(img, false)).To(BeNil())
@@ -967,6 +1113,55 @@ var _ = Describe("Elemental", Label("elemental"), func() {
 			_, err = el.DeployImage(img, true)
 			Expect(err).NotTo(BeNil())
 		})
+		Describe("with an ssh source", Label("ssh"), func() {
+			var sshSrc *sdkImages.ImageSource
+			var fetched []string
+			BeforeEach(func() {
+				var err error
+				sshSrc, err = sdkImages.NewSrcFromURI("ssh://root@node1:2222/active")
+				Expect(err).ToNot(HaveOccurred())
+				config.SSHSource = &sdkImages.SSHSourceOptions{IdentityFile: "/k", KnownHostsFile: "/kh"}
+				fetched = nil
+				DeferCleanup(elemental.SetFetchSSH(func(_ context.Context, o sshimage.Options, t sdkImages.SSHTarget, dst *os.File) (sshimage.Header, error) {
+					fetched = append(fetched, t.Addr()+"|"+o.IdentityFile+"|"+o.KnownHostsFile)
+					_, err := dst.WriteString("image")
+					return sshimage.Header{}, err
+				}))
+				destDir, err := fsutils.TempDir(fs, "", "elemental")
+				Expect(err).To(BeNil())
+				img.Source = sshSrc
+				img.MountPoint = destDir
+			})
+			It("downloads straight into the image file, labels and mounts it", func() {
+				_, err := el.DeployImage(img, true)
+				Expect(err).To(BeNil())
+				Expect(fetched).To(Equal([]string{"node1:2222|/k|/kh"}))
+				b, err := fs.ReadFile(img.File)
+				Expect(err).To(BeNil())
+				Expect(string(b)).To(Equal("image"))
+				// a ready made filesystem is not created again
+				for _, c := range runner.Cmds() {
+					Expect(c[0]).ToNot(HavePrefix("mkfs"))
+				}
+				Expect(runner.CmdsMatch([][]string{{"tune2fs", "-L", img.Label, img.File}})).To(BeNil())
+			})
+			It("does not leave a file behind when the download fails", func() {
+				DeferCleanup(elemental.SetFetchSSH(func(_ context.Context, _ sshimage.Options, _ sdkImages.SSHTarget, dst *os.File) (sshimage.Header, error) {
+					_, _ = dst.WriteString("part")
+					return sshimage.Header{}, sshimage.ErrVerification
+				}))
+				_, err := el.DeployImage(img, true)
+				Expect(err).To(MatchError(sshimage.ErrVerification))
+				exists, _ := fsutils.Exists(fs, img.File)
+				Expect(exists).To(BeFalse())
+			})
+			It("fetches with the defaults of ssh when no options were read", func() {
+				config.SSHSource = nil
+				_, err := el.DeployImage(img, true)
+				Expect(err).To(BeNil())
+				Expect(fetched).To(Equal([]string{"node1:2222||"}))
+			})
+		})
 		It("Fails creating the squashfs filesystem", func() {
 			cmdFail = "mksquashfs"
 			img.FS = cnst.SquashFs
@@ -978,6 +1173,67 @@ var _ = Describe("Elemental", Label("elemental"), func() {
 			cmdFail = "mkfs.ext2"
 			_, err := el.DeployImage(img, true)
 			Expect(err).NotTo(BeNil())
+		})
+		Describe("with a p2p source", Label("p2p"), func() {
+			var p2pSrc *sdkImages.ImageSource
+			var fetched []p2p.FetchConfig
+			BeforeEach(func() {
+				var err error
+				p2pSrc, err = sdkImages.NewSrcFromURI("p2p://10.0.0.2,10.0.0.3/active")
+				Expect(err).ToNot(HaveOccurred())
+				config.P2PSource = &sdkImages.P2POptions{Experimental: true, Bind: "10.0.0.9", Allow: []string{"10.0.0.0/24"}, UploadLimit: 100}
+				fetched = nil
+				DeferCleanup(elemental.SetFetchP2PForTest(func(_ context.Context, c p2p.FetchConfig) (*p2p.Result, error) {
+					fetched = append(fetched, c)
+					Expect(fs.WriteFile(c.DestPath, []byte("image"), 0o600)).To(Succeed())
+					return &p2p.Result{Size: 5, Peers: []p2p.PeerStat{{Addr: "10.0.0.2", Bytes: 5, Chunks: 1}}}, nil
+				}))
+				destDir, err := fsutils.TempDir(fs, "", "elemental")
+				Expect(err).To(BeNil())
+				img.Source = p2pSrc
+				img.MountPoint = destDir
+			})
+			It("downloads straight into the image file, labels and mounts it", func() {
+				_, err := el.DeployImage(img, true)
+				Expect(err).To(BeNil())
+				Expect(fetched).To(HaveLen(1))
+				Expect(fetched[0].DestPath).To(Equal(img.File))
+				Expect(fetched[0].Target.Peers).To(Equal([]string{"10.0.0.2:42069", "10.0.0.3:42069"}))
+				Expect(fetched[0].Target.Image).To(Equal("active"))
+				Expect(fetched[0].NetConfig.ListenHost).To(Equal("10.0.0.9"))
+				Expect(fetched[0].NetConfig.UploadBytesPerSec).To(Equal(100 * 1024))
+				Expect(fetched[0].NetConfig.Allow).To(HaveLen(1))
+				// the install never offers the image to others: that is the seeding service's job
+				Expect(fetched[0].Serve).To(BeFalse())
+				Expect(fetched[0].Auth.Insecure).To(BeFalse())
+				// a ready made filesystem is not created again
+				for _, c := range runner.Cmds() {
+					Expect(c[0]).ToNot(HavePrefix("mkfs"))
+				}
+				Expect(runner.CmdsMatch([][]string{{"tune2fs", "-L", img.Label, img.File}})).To(BeNil())
+			})
+			It("hands the limits and the insecure opt in of the block to the fetch", func() {
+				config.P2PSource.Insecure = true
+				config.P2PSource.MaxImageSize = 100
+				_, err := el.DeployImage(img, true)
+				Expect(err).To(BeNil())
+				Expect(fetched[0].Auth.Insecure).To(BeTrue())
+				Expect(fetched[0].Auth.MaxImageSize).To(BeEquivalentTo(100 << 20))
+			})
+			It("fetches with the defaults when no options were read", func() {
+				config.P2PSource = nil
+				_, err := el.DeployImage(img, true)
+				Expect(err).To(BeNil())
+				Expect(fetched[0].NetConfig.ListenHost).To(BeEmpty())
+			})
+			It("fails the deployment when the fetch fails, and never labels or mounts", func() {
+				DeferCleanup(elemental.SetFetchP2PForTest(func(context.Context, p2p.FetchConfig) (*p2p.Result, error) {
+					return nil, errors.New("sha256 mismatch")
+				}))
+				_, err := el.DeployImage(img, true)
+				Expect(err).To(MatchError(ContainSubstring("sha256 mismatch")))
+				Expect(runner.CmdsMatch([][]string{{"tune2fs", "-L", img.Label, img.File}})).ToNot(BeNil())
+			})
 		})
 		It("Fails mounting the image", func() {
 			mounter.ErrorOnMount = true
@@ -1026,14 +1282,63 @@ var _ = Describe("Elemental", Label("elemental"), func() {
 			config.Cosign = true
 			_, err := e.DumpSource(destDir, sdkImages.NewDockerSrc("docker/image:latest"))
 			Expect(err).To(BeNil())
-			Expect(runner.CmdsMatch([][]string{{"cosign", "verify", "docker/image:latest"}})).To(BeNil())
+			Expect(extractor.ResolveCalls).To(Equal([]string{"docker/image:latest"}))
+		})
+		It("Verifies and extracts the digest the tag resolved to, not the tag", Label("docker", "cosign"), func() {
+			config.Cosign = true
+			_, err := e.DumpSource(destDir, sdkImages.NewDockerSrc("docker/image:latest"))
+			Expect(err).To(BeNil())
+			pinned := "index.docker.io/docker/image@" + v1mock.FakeDigest
+			Expect(runner.CmdsMatch([][]string{{"cosign", "verify", pinned}})).To(BeNil())
+			Expect(extractor.ClientCalls).To(HaveLen(1))
+			Expect(extractor.ClientCalls[0].ImageRef).To(Equal(pinned))
+		})
+		It("Keeps the registry and port of the source when pinning", Label("docker", "cosign"), func() {
+			config.Cosign = true
+			_, err := e.DumpSource(destDir, sdkImages.NewDockerSrc("localhost:5000/a/b:v1"))
+			Expect(err).To(BeNil())
+			pinned := "localhost:5000/a/b@" + v1mock.FakeDigest
+			Expect(runner.CmdsMatch([][]string{{"cosign", "verify", pinned}})).To(BeNil())
+			Expect(extractor.ClientCalls[0].ImageRef).To(Equal(pinned))
+		})
+		It("Does not resolve the tag when cosign is off", Label("docker"), func() {
+			_, err := e.DumpSource(destDir, sdkImages.NewDockerSrc("docker/image:latest"))
+			Expect(err).To(BeNil())
+			Expect(extractor.ResolveCalls).To(BeEmpty())
+			Expect(extractor.ClientCalls[0].ImageRef).To(Equal("docker/image:latest"))
+		})
+		It("Verifies a reference that already is a digest as given", Label("docker", "cosign"), func() {
+			config.Cosign = true
+			ref := "docker.io/docker/image@sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+			_, err := e.DumpSource(destDir, sdkImages.NewDockerSrc(ref))
+			Expect(err).To(BeNil())
+			Expect(extractor.ResolveCalls).To(BeEmpty())
+			Expect(runner.CmdsMatch([][]string{{"cosign", "verify", ref}})).To(BeNil())
+			Expect(extractor.ClientCalls[0].ImageRef).To(Equal(ref))
+		})
+		It("Fails without verifying or extracting when the tag does not resolve", Label("docker", "cosign"), func() {
+			config.Cosign = true
+			extractor.DigestSideEffect = func(string) (string, error) { return "", errors.New("resolve error") }
+			_, err := e.DumpSource(destDir, sdkImages.NewDockerSrc("docker/image:latest"))
+			Expect(err).To(MatchError(ContainSubstring("resolve error")))
+			Expect(runner.Cmds()).To(BeEmpty())
+			Expect(extractor.ClientCalls).To(BeEmpty())
+		})
+		It("Fails when the extractor cannot resolve digests", Label("docker", "cosign"), func() {
+			config.Cosign = true
+			config.ImageExtractor = noResolveExtractor{extractor}
+			_, err := e.DumpSource(destDir, sdkImages.NewDockerSrc("docker/image:latest"))
+			Expect(err).To(HaveOccurred())
+			Expect(runner.Cmds()).To(BeEmpty())
+			Expect(extractor.ClientCalls).To(BeEmpty())
 		})
 		It("Fails cosign validation", Label("cosign"), func() {
 			runner.ReturnError = errors.New("cosign error")
 			config.Cosign = true
 			_, err := e.DumpSource(destDir, sdkImages.NewDockerSrc("docker/image:latest"))
 			Expect(err).NotTo(BeNil())
-			Expect(runner.CmdsMatch([][]string{{"cosign", "verify", "docker/image:latest"}})).To(BeNil())
+			Expect(runner.CmdsMatch([][]string{{"cosign", "verify", "index.docker.io/docker/image@" + v1mock.FakeDigest}})).To(BeNil())
+			Expect(extractor.ClientCalls).To(BeEmpty())
 		})
 		It("Unpacks a docker save archive to target", Label("docker"), func() {
 			runner.ClearCmds()
@@ -1644,12 +1949,27 @@ var _ = Describe("Elemental", Label("elemental"), func() {
 	Describe("DeactivateDevices", Label("blkdeactivate"), func() {
 		It("calls blkdeactivat", func() {
 			el := elemental.NewElemental(config)
-			err := el.DeactivateDevices()
+			err := el.DeactivateDevices("/dev/sda")
 			Expect(err).ShouldNot(HaveOccurred())
 			Expect(runner.CmdsMatch([][]string{{
 				"blkdeactivate", "--lvmoptions", "retry,wholevg",
 				"--dmoptions", "force,retry", "--errors",
 			}})).To(BeNil())
+		})
+		It("keeps a device-mapper target alive instead of calling blkdeactivate", func() {
+			defer elemental.SetIsDeviceMapper(func(string) bool { return true })()
+			el := elemental.NewElemental(config)
+			Expect(el.DeactivateDevices("/dev/mapper/mpatha")).To(Succeed())
+			Expect(runner.CmdsMatch([][]string{{"kpartx", "-d", "/dev/mapper/mpatha"}})).To(BeNil())
+		})
+		It("does not fail on a device-mapper target when kpartx -d fails", func() {
+			defer elemental.SetIsDeviceMapper(func(string) bool { return true })()
+			runner.ReturnError = errors.New("kpartx failure")
+			el := elemental.NewElemental(config)
+			Expect(el.DeactivateDevices("/dev/mapper/mpatha")).To(Succeed())
+			for _, cmd := range runner.Cmds() {
+				Expect(cmd[0]).ToNot(Equal("blkdeactivate"))
+			}
 		})
 	})
 })
