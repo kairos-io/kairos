@@ -1,71 +1,61 @@
 package mcp
 
 import (
-	"strings"
-	"testing"
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
 
 	"gopkg.in/yaml.v3"
 )
 
-func TestRenderCloudConfig(t *testing.T) {
-	got, err := renderCloudConfig("/dev/sda", "oci:quay.io/kairos/test:v1", FinishReboot, "")
-	if err != nil {
-		t.Fatalf("renderCloudConfig: %v", err)
-	}
+func installBlock(doc string) map[string]any {
+	GinkgoHelper()
 
-	if !strings.HasPrefix(got, "#cloud-config\n") {
-		t.Fatalf("no cloud-config header:\n%s", got)
-	}
+	var parsed map[string]any
+	Expect(yaml.Unmarshal([]byte(doc), &parsed)).To(Succeed(), "the rendered config does not parse:\n%s", doc)
 
-	install := installBlock(t, got)
-	if install["device"] != "/dev/sda" {
-		t.Errorf("device = %v", install["device"])
-	}
-	if install["source"] != "oci:quay.io/kairos/test:v1" {
-		t.Errorf("source = %v", install["source"])
-	}
-	if install["reboot"] != true {
-		t.Errorf("reboot = %v, want true", install["reboot"])
-	}
-	if install["poweroff"] == true {
-		t.Error("poweroff is set as well as reboot")
-	}
+	install, ok := parsed["install"].(map[string]any)
+	Expect(ok).To(BeTrue(), "no install block in:\n%s", doc)
+
+	return install
 }
 
-func TestRenderCloudConfigPoweroff(t *testing.T) {
-	got, err := renderCloudConfig("/dev/sda", "", FinishPoweroff, "")
-	if err != nil {
-		t.Fatalf("renderCloudConfig: %v", err)
-	}
+var _ = Describe("renderCloudConfig", func() {
+	It("renders the device, source and reboot as an install block", func() {
+		got, err := renderCloudConfig("/dev/sda", "oci:quay.io/kairos/test:v1", FinishReboot, "")
+		Expect(err).ToNot(HaveOccurred())
+		Expect(got).To(HavePrefix("#cloud-config\n"))
 
-	install := installBlock(t, got)
-	if install["poweroff"] != true {
-		t.Errorf("poweroff = %v, want true", install["poweroff"])
-	}
-	if install["reboot"] == true {
-		t.Error("reboot is set as well as poweroff")
-	}
-}
+		install := installBlock(got)
+		Expect(install).To(HaveKeyWithValue("device", "/dev/sda"))
+		Expect(install).To(HaveKeyWithValue("source", "oci:quay.io/kairos/test:v1"))
+		Expect(install).To(HaveKeyWithValue("reboot", true))
+		Expect(install).ToNot(HaveKeyWithValue("poweroff", true), "poweroff is set as well as reboot")
+	})
 
-// An install with no users would fail the agent's own validation, so say so
-// rather than leaving the agent to hit it.
-func TestRenderCloudConfigSaysNoUsersWhenNoneWereAskedFor(t *testing.T) {
-	got, err := renderCloudConfig("/dev/sda", "", FinishNone, "")
-	if err != nil {
-		t.Fatalf("renderCloudConfig: %v", err)
-	}
+	It("renders poweroff without reboot", func() {
+		got, err := renderCloudConfig("/dev/sda", "", FinishPoweroff, "")
+		Expect(err).ToNot(HaveOccurred())
 
-	// nousers is the key kairos-agent's own validation reads
-	// (agent/pkg/config/config.go), so it is the key that has to be written.
-	if install := installBlock(t, got); install["nousers"] != true {
-		t.Errorf("nousers is not set:\n%s", got)
-	}
-}
+		install := installBlock(got)
+		Expect(install).To(HaveKeyWithValue("poweroff", true))
+		Expect(install).ToNot(HaveKeyWithValue("reboot", true), "reboot is set as well as poweroff")
+	})
 
-// The caller's own YAML is what makes this useful: users, SSH keys and yip
-// stages are not modelled here and must pass straight through.
-func TestRenderCloudConfigMergesTheCallersYAML(t *testing.T) {
-	extra := `
+	// An install with no users would fail the agent's own validation, so say so
+	// rather than leaving the agent to hit it.
+	It("says no users when none were asked for", func() {
+		got, err := renderCloudConfig("/dev/sda", "", FinishNone, "")
+		Expect(err).ToNot(HaveOccurred())
+
+		// nousers is the key kairos-agent's own validation reads
+		// (agent/pkg/config/config.go), so it is the key that has to be written.
+		Expect(installBlock(got)).To(HaveKeyWithValue("nousers", true), "nousers is not set:\n%s", got)
+	})
+
+	// The caller's own YAML is what makes this useful: users, SSH keys and yip
+	// stages are not modelled here and must pass straight through.
+	It("merges the caller's YAML", func() {
+		extra := `
 stages:
   network:
     - users:
@@ -74,159 +64,84 @@ stages:
           ssh_authorized_keys: ["github:someone"]
 `
 
-	got, err := renderCloudConfig("/dev/sda", "", FinishNone, extra)
-	if err != nil {
-		t.Fatalf("renderCloudConfig: %v", err)
-	}
+		got, err := renderCloudConfig("/dev/sda", "", FinishNone, extra)
+		Expect(err).ToNot(HaveOccurred())
 
-	if !strings.Contains(got, "github:someone") {
-		t.Errorf("the caller's SSH key was dropped:\n%s", got)
-	}
-	if install := installBlock(t, got); install["device"] != "/dev/sda" {
-		t.Errorf("device = %v, want the confirmed device", install["device"])
-	}
-	// The caller asked for a user, so do not also declare there are none.
-	if install := installBlock(t, got); install["nousers"] == true {
-		t.Errorf("nousers is set even though the caller created a user:\n%s", got)
-	}
-}
+		Expect(got).To(ContainSubstring("github:someone"), "the caller's SSH key was dropped")
+		install := installBlock(got)
+		Expect(install).To(HaveKeyWithValue("device", "/dev/sda"), "want the confirmed device")
+		// The caller asked for a user, so do not also declare there are none.
+		Expect(install).ToNot(HaveKeyWithValue("nousers", true), "nousers is set even though the caller created a user:\n%s", got)
+	})
 
-// The device is the parameter that was confirmed. A cloud_config that names
-// another one must not be able to move the install there.
-func TestRenderCloudConfigCannotBeRedirectedByTheCallersYAML(t *testing.T) {
-	extra := "install:\n  device: /dev/sdb\n  reboot: true\n"
+	// The device is the parameter that was confirmed. A cloud_config that names
+	// another one must not be able to move the install there.
+	It("cannot be redirected by the caller's YAML", func() {
+		extra := "install:\n  device: /dev/sdb\n  reboot: true\n"
 
-	got, err := renderCloudConfig("/dev/sda", "", FinishNone, extra)
-	if err != nil {
-		t.Fatalf("renderCloudConfig: %v", err)
-	}
+		got, err := renderCloudConfig("/dev/sda", "", FinishNone, extra)
+		Expect(err).ToNot(HaveOccurred())
 
-	if install := installBlock(t, got); install["device"] != "/dev/sda" {
-		t.Fatalf("device = %v, want /dev/sda: the caller's YAML redirected the install", install["device"])
-	}
-	if strings.Contains(got, "/dev/sdb") {
-		t.Errorf("the other device is still in the config:\n%s", got)
-	}
-	if install := installBlock(t, got); install["reboot"] != false {
-		t.Errorf("reboot = %v, want false: the caller's YAML changed the finish action", install["reboot"])
-	}
-}
+		install := installBlock(got)
+		Expect(install).To(HaveKeyWithValue("device", "/dev/sda"), "the caller's YAML redirected the install")
+		Expect(got).ToNot(ContainSubstring("/dev/sdb"), "the other device is still in the config")
+		Expect(install).To(HaveKeyWithValue("reboot", false), "the caller's YAML changed the finish action")
+	})
 
-// reboot and poweroff are omitempty, so the confirmed finish action renders no
-// key at all when it is "none". Unless it is written back explicitly, the
-// caller's own value is what the machine ends up obeying.
-func TestRenderCloudConfigFinishActionCannotBeOverriddenByTheCallersYAML(t *testing.T) {
-	for _, tc := range []struct {
-		name             string
-		extra            string
-		finish           string
-		reboot, poweroff bool
-	}{
-		{
-			name:  "poweroff asked for in the YAML, finish action none",
-			extra: "install:\n  poweroff: true\n",
+	// reboot and poweroff are omitempty, so the confirmed finish action renders
+	// no key at all when it is "none". Unless it is written back explicitly, the
+	// caller's own value is what the machine ends up obeying.
+	DescribeTable("keeps the finish action out of the caller's reach",
+		func(extra, finish string, reboot, poweroff bool) {
+			got, err := renderCloudConfig("/dev/sda", "", finish, extra)
+			Expect(err).ToNot(HaveOccurred())
+
+			install := installBlock(got)
+			Expect(install).To(HaveKeyWithValue("reboot", reboot), "for finish action %q:\n%s", finish, got)
+			Expect(install).To(HaveKeyWithValue("poweroff", poweroff), "for finish action %q:\n%s", finish, got)
 		},
-		{
-			name:  "reboot asked for in the YAML, finish action none",
-			extra: "install:\n  reboot: true\n",
-		},
-		{
-			name:     "reboot asked for in the YAML, finish action poweroff",
-			extra:    "install:\n  reboot: true\n",
-			finish:   FinishPoweroff,
-			poweroff: true,
-		},
-		{
-			name:   "poweroff asked for in the YAML, finish action reboot",
-			extra:  "install:\n  poweroff: true\n",
-			finish: FinishReboot,
-			reboot: true,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			finish := tc.finish
-			if finish == "" {
-				finish = FinishNone
-			}
+		Entry("poweroff asked for in the YAML, finish action none",
+			"install:\n  poweroff: true\n", FinishNone, false, false),
+		Entry("reboot asked for in the YAML, finish action none",
+			"install:\n  reboot: true\n", FinishNone, false, false),
+		Entry("reboot asked for in the YAML, finish action poweroff",
+			"install:\n  reboot: true\n", FinishPoweroff, false, true),
+		Entry("poweroff asked for in the YAML, finish action reboot",
+			"install:\n  poweroff: true\n", FinishReboot, true, false),
+	)
 
-			got, err := renderCloudConfig("/dev/sda", "", finish, tc.extra)
-			if err != nil {
-				t.Fatalf("renderCloudConfig: %v", err)
-			}
+	// An omitted source is the one key the caller's YAML may still set: writing
+	// an empty string in its place would override the source kairos-agent
+	// resolves for itself. A source that was passed still wins.
+	It("lets the caller's source stand only when none was given", func() {
+		extra := "install:\n  source: oci:quay.io/kairos/from-yaml:v1\n"
 
-			install := installBlock(t, got)
-			if install["reboot"] != tc.reboot {
-				t.Errorf("reboot = %v, want %v for finish action %q:\n%s",
-					install["reboot"], tc.reboot, finish, got)
-			}
-			if install["poweroff"] != tc.poweroff {
-				t.Errorf("poweroff = %v, want %v for finish action %q:\n%s",
-					install["poweroff"], tc.poweroff, finish, got)
-			}
-		})
-	}
-}
+		got, err := renderCloudConfig("/dev/sda", "", FinishNone, extra)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(installBlock(got)).To(HaveKeyWithValue("source", "oci:quay.io/kairos/from-yaml:v1"),
+			"an omitted source must not blank out the caller's")
 
-// An omitted source is the one key the caller's YAML may still set: writing an
-// empty string in its place would override the source kairos-agent resolves for
-// itself. A source that was passed still wins.
-func TestRenderCloudConfigSourceOnlyWinsWhenGiven(t *testing.T) {
-	extra := "install:\n  source: oci:quay.io/kairos/from-yaml:v1\n"
+		got, err = renderCloudConfig("/dev/sda", "oci:quay.io/kairos/confirmed:v1", FinishNone, extra)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(installBlock(got)).To(HaveKeyWithValue("source", "oci:quay.io/kairos/confirmed:v1"),
+			"want the source the tool was called with")
+	})
 
-	got, err := renderCloudConfig("/dev/sda", "", FinishNone, extra)
-	if err != nil {
-		t.Fatalf("renderCloudConfig: %v", err)
-	}
-	if install := installBlock(t, got); install["source"] != "oci:quay.io/kairos/from-yaml:v1" {
-		t.Errorf("source = %v, want the caller's: an omitted source must not blank it out", install["source"])
-	}
+	// Install options this tool does not model still have to be settable, or the
+	// agent cannot do anything the TUI can.
+	It("keeps other install keys", func() {
+		extra := "install:\n  grub-entry-name: Kairos\n  skip-copy-kcrypt: true\n"
 
-	got, err = renderCloudConfig("/dev/sda", "oci:quay.io/kairos/confirmed:v1", FinishNone, extra)
-	if err != nil {
-		t.Fatalf("renderCloudConfig: %v", err)
-	}
-	if install := installBlock(t, got); install["source"] != "oci:quay.io/kairos/confirmed:v1" {
-		t.Errorf("source = %v, want the source the tool was called with", install["source"])
-	}
-}
+		got, err := renderCloudConfig("/dev/sda", "", FinishNone, extra)
+		Expect(err).ToNot(HaveOccurred())
 
-// Install options this tool does not model still have to be settable, or the
-// agent cannot do anything the TUI can.
-func TestRenderCloudConfigKeepsOtherInstallKeys(t *testing.T) {
-	extra := "install:\n  grub-entry-name: Kairos\n  skip-copy-kcrypt: true\n"
+		install := installBlock(got)
+		Expect(install).To(HaveKeyWithValue("grub-entry-name", "Kairos"))
+		Expect(install).To(HaveKeyWithValue("device", "/dev/sda"))
+	})
 
-	got, err := renderCloudConfig("/dev/sda", "", FinishNone, extra)
-	if err != nil {
-		t.Fatalf("renderCloudConfig: %v", err)
-	}
-
-	install := installBlock(t, got)
-	if install["grub-entry-name"] != "Kairos" {
-		t.Errorf("grub-entry-name was dropped: %v", install["grub-entry-name"])
-	}
-	if install["device"] != "/dev/sda" {
-		t.Errorf("device = %v, want /dev/sda", install["device"])
-	}
-}
-
-func TestRenderCloudConfigRejectsBrokenYAML(t *testing.T) {
-	if _, err := renderCloudConfig("/dev/sda", "", FinishNone, "\tnot: [valid"); err == nil {
-		t.Fatal("expected an error for YAML that does not parse, got none")
-	}
-}
-
-func installBlock(t *testing.T, doc string) map[string]any {
-	t.Helper()
-
-	var parsed map[string]any
-	if err := yaml.Unmarshal([]byte(doc), &parsed); err != nil {
-		t.Fatalf("the rendered config does not parse: %v\n%s", err, doc)
-	}
-
-	install, ok := parsed["install"].(map[string]any)
-	if !ok {
-		t.Fatalf("no install block in:\n%s", doc)
-	}
-
-	return install
-}
+	It("rejects broken YAML", func() {
+		_, err := renderCloudConfig("/dev/sda", "", FinishNone, "\tnot: [valid")
+		Expect(err).To(HaveOccurred(), "expected an error for YAML that does not parse")
+	})
+})

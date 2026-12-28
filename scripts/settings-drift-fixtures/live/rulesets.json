@@ -1,0 +1,119 @@
+{
+  "status": 200,
+  "body": [
+    {
+      "id": 2504938,
+      "name": "main",
+      "target": "branch",
+      "source_type": "Organization",
+      "source": "kairos-io",
+      "enforcement": "active",
+      "node_id": "RRS_lACkVXNlcs4GtV9IzgAmOOo",
+      "_links": {
+        "self": {
+          "href": "https://api.github.com/repos/kairos-io/kairos/rulesets/2504938"
+        },
+        "html": {
+          "href": "https://github.com/kairos-io/kairos/rules/2504938"
+        }
+      },
+      "created_at": "2024-11-05T08:36:05.883Z",
+      "updated_at": "2026-11-18T16:27:09.510Z"
+    },
+    {
+      "id": 25877169,
+      "name": "lock-master-merges",
+      "target": "branch",
+      "source_type": "Repository",
+      "source": "kairos-io/kairos",
+      "enforcement": "disabled",
+      "node_id": "RRS_lACqUmVwb3NpdG9yec4XUCF-zgGK2rE",
+      "_links": {
+        "self": {
+          "href": "https://api.github.com/repos/kairos-io/kairos/rulesets/25877169"
+        },
+        "html": {
+          "href": "https://github.com/kairos-io/kairos/rules/25877169"
+        }
+      },
+      "created_at": "2026-10-26T12:15:55.385Z",
+      "updated_at": "2026-10-26T14:25:56.586Z"
+    },
+    {
+      "id": 27564118,
+      "name": "main",
+      "target": "branch",
+      "source_type": "Repository",
+      "source": "kairos-io/kairos",
+      "enforcement": "active",
+      "node_id": "RRS_lACqUmVwb3NpdG9yec4XUCF-zgGkmFY",
+      "_links": {
+        "self": {
+          "href": "https://api.github.com/repos/kairos-io/kairos/rulesets/27564118"
+        },
+        "html": {
+          "href": "https://github.com/kairos-io/kairos/rules/27564118"
+        }
+      },
+      "created_at": "2026-11-18T16:28:42.480Z",
+      "updated_at": "2026-12-02T12:57:30.390Z"
+    },
+    {
+      "id": 26435249,
+      "name": "main-merge-queue",
+      "target": "branch",
+      "source_type": "Repository",
+      "source": "kairos-io/kairos",
+      "enforcement": "active",
+      "node_id": "RRS_lACqUmVwb3NpdG9yec4XUCF-zgGTXrE",
+      "_links": {
+        "self": {
+          "href": "https://api.github.com/repos/kairos-io/kairos/rulesets/26435249"
+        },
+        "html": {
+          "href": "https://github.com/kairos-io/kairos/rules/26435249"
+        }
+      },
+      "created_at": "2026-11-03T08:48:37.797Z",
+      "updated_at": "2026-12-02T12:57:32.426Z"
+    },
+    {
+      "id": 28471821,
+      "name": "release-tags-immutable",
+      "target": "tag",
+      "source_type": "Repository",
+      "source": "kairos-io/kairos",
+      "enforcement": "active",
+      "node_id": "RRS_lACqUmVwb3NpdG9yec4XUCF-zgGycg0",
+      "_links": {
+        "self": {
+          "href": "https://api.github.com/repos/kairos-io/kairos/rulesets/28471821"
+        },
+        "html": {
+          "href": "https://github.com/kairos-io/kairos/rules/28471821"
+        }
+      },
+      "created_at": "2026-12-01T11:38:40.867Z",
+      "updated_at": "2026-12-01T11:38:40.937Z"
+    },
+    {
+      "id": 5025564,
+      "name": "releases",
+      "target": "branch",
+      "source_type": "Repository",
+      "source": "kairos-io/kairos",
+      "enforcement": "active",
+      "node_id": "RRS_lACqUmVwb3NpdG9yec4XUCF-zgBMrxw",
+      "_links": {
+        "self": {
+          "href": "https://api.github.com/repos/kairos-io/kairos/rulesets/5025564"
+        },
+        "html": {
+          "href": "https://github.com/kairos-io/kairos/rules/5025564"
+        }
+      },
+      "created_at": "2025-04-23T13:48:19.645Z",
+      "updated_at": "2026-12-01T13:18:38.581Z"
+    }
+  ]
+}

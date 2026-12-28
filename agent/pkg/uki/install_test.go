@@ -108,7 +108,7 @@ var _ = Describe("Uki install action", func() {
 
 	AfterEach(func() {
 		if CurrentSpecReport().Failed() {
-			GinkgoWriter.Printf(memLog.String())
+			GinkgoWriter.Print(memLog.String())
 		}
 		cleanup()
 	})

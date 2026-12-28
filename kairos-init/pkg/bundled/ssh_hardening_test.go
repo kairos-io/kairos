@@ -72,4 +72,10 @@ var _ = Describe("SshdHardeningConfig (kairos-io/kairos#5545)", func() {
 		filtered := bundled.FilterSshdAlgorithms(bundled.SshdHardeningConfig, everything([]string{"some-other-kex"}))
 		Expect(filtered).To(Equal(bundled.SshdHardeningConfig))
 	})
+
+	It("offers only 256-bit ciphers (kairos-io/kairos#6278)", func() {
+		Expect(sshdDirective(bundled.SshdHardeningConfig, "Ciphers")).To(Equal([]string{
+			"aes256-gcm@openssh.com", "chacha20-poly1305@openssh.com", "aes256-ctr",
+		}))
+	})
 })

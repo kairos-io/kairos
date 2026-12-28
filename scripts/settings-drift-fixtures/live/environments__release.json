@@ -1,0 +1,41 @@
+{
+  "status": 200,
+  "body": {
+    "id": 26840864622,
+    "node_id": "EN_kwDOF1Ahfs8AAAAGP9cXbg",
+    "name": "release",
+    "url": "https://api.github.com/repos/kairos-io/kairos/environments/release",
+    "html_url": "https://github.com/kairos-io/kairos/deployments/activity_log?environments_filter=release",
+    "created_at": "2026-11-10T14:32:34Z",
+    "updated_at": "2026-11-10T14:32:34Z",
+    "can_admins_bypass": true,
+    "protection_rules": [
+      {
+        "id": 71958583,
+        "node_id": "GA_kwDOF1Ahfs4ESgA3",
+        "type": "branch_policy"
+      },
+      {
+        "id": 71958644,
+        "node_id": "GA_kwDOF1Ahfs4ESgB0",
+        "type": "required_reviewers",
+        "prevent_self_review": false,
+        "reviewers": [
+          {
+            "type": "Team",
+            "reviewer": {
+              "name": "Maintainers",
+              "id": 6637545,
+              "slug": "maintainers",
+              "type": "organization"
+            }
+          }
+        ]
+      }
+    ],
+    "deployment_branch_policy": {
+      "protected_branches": false,
+      "custom_branch_policies": true
+    }
+  }
+}

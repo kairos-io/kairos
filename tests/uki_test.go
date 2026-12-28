@@ -94,6 +94,12 @@ var _ = Describe("kairos UKI test", Label("uki"), Ordered, func() {
 				Expect(err).ToNot(HaveOccurred(), out)
 			})
 
+			By("Checking the recovery hostname resolves locally", func() {
+				out, err := vm.Sudo("getent hosts cos-recovery")
+				Expect(err).ToNot(HaveOccurred(), out)
+				Expect(out).To(ContainSubstring("127.0.0.1"))
+			})
+
 			By("Checking sysext was not copied during boot", func() {
 				out, err := vm.Sudo("stat /.extra/sysext")
 				Expect(err).To(HaveOccurred(), out)
@@ -130,6 +136,96 @@ var _ = Describe("kairos UKI test", Label("uki"), Ordered, func() {
 			Expect(selectedEntry).To(Equal(fmt.Sprintf("%s.conf", strings.TrimSpace(os.Getenv("EXPECTED_SINGLE_ENTRY")))))
 		})
 	})
+	// UNTRUSTED_UPGRADE_IMAGE is the same OS as UPGRADE_IMAGE, signed with a key
+	// that is not in the machine's Secure Boot db. The agent refuses it, and a
+	// refusal has to leave the EFI partition as it was.
+	Describe("Uki refused upgrade tests", Label("uki", "install-upgrade", "refused-upgrade"), func() {
+		// Every file on the EFI partition except the random seed, which
+		// systemd-boot rewrites on each boot.
+		const efiChecksums = "cd /efi && find . -type f ! -path ./loader/random-seed -exec sha256sum {} + | sort -k2"
+
+		var untrustedImage string
+
+		BeforeAll(func() {
+			untrustedImage = os.Getenv("UNTRUSTED_UPGRADE_IMAGE")
+			if untrustedImage == "" {
+				Fail("UNTRUSTED_UPGRADE_IMAGE environment variable is needed for the refused UKI upgrade test")
+			}
+			if os.Getenv("UPGRADE_IMAGE") == "" || os.Getenv("EXPECTED_NEW_VERSION") == "" {
+				Fail("UPGRADE_IMAGE and EXPECTED_NEW_VERSION environment variables are needed for the refused UKI upgrade test")
+			}
+		})
+
+		BeforeEach(func() {
+			datasource = CreateDatasource("assets/uki-install.yaml")
+			Expect(os.Setenv("DATASOURCE", datasource)).ToNot(HaveOccurred())
+			_, vm = startVM()
+			vm.EventuallyConnects(300)
+		})
+		AfterEach(func() {
+			Expect(os.Remove(datasource)).ToNot(HaveOccurred())
+		})
+
+		It("refuses images signed by an untrusted key, leaves the EFI partition untouched and still upgrades to a trusted image", func() {
+			By("Checking SecureBoot is enabled", func() {
+				out, err := vm.Sudo(`dmesg|grep -i secure| grep -i enabled`)
+				Expect(err).ToNot(HaveOccurred(), out)
+			})
+			// The agent refuses to upgrade from the live media, so the
+			// installed system has to be up first.
+			waitForInstallAndReboot(vm)
+
+			By("refusing an active upgrade", func() {
+				before, err := vm.Sudo(efiChecksums)
+				Expect(err).ToNot(HaveOccurred(), before)
+
+				out, err := vm.Sudo(fmt.Sprintf("kairos-agent --debug upgrade --source oci:%s", untrustedImage))
+				Expect(err).To(HaveOccurred(), out)
+				Expect(out).To(ContainSubstring("could not find a signature in EFIVars DB that matches the artifact"))
+
+				after, err := vm.Sudo(efiChecksums)
+				Expect(err).ToNot(HaveOccurred(), after)
+				Expect(after).To(Equal(before), "a refused upgrade changed files on the EFI partition")
+			})
+
+			By("refusing a recovery upgrade", func() {
+				before, err := vm.Sudo(efiChecksums)
+				Expect(err).ToNot(HaveOccurred(), before)
+
+				out, err := vm.Sudo(fmt.Sprintf("kairos-agent --debug upgrade --recovery --source oci:%s", untrustedImage))
+				Expect(err).To(HaveOccurred(), out)
+				Expect(out).To(ContainSubstring("could not find a signature in EFIVars DB that matches the artifact"))
+
+				after, err := vm.Sudo(efiChecksums)
+				Expect(err).ToNot(HaveOccurred(), after)
+				Expect(after).To(Equal(before), "a refused recovery upgrade changed files on the EFI partition")
+			})
+
+			// The refusals above must not get in the way of a good upgrade, and
+			// the system has to boot from what the upgrade installed.
+			By("upgrading to an image signed by a trusted key", func() {
+				out, err := vm.Sudo(fmt.Sprintf("kairos-agent --debug upgrade --source oci:%s", os.Getenv("UPGRADE_IMAGE")))
+				Expect(err).ToNot(HaveOccurred(), out)
+				vm.Reboot()
+				vm.EventuallyConnects(600)
+
+				out, err = vm.Sudo("kairos-agent state")
+				Expect(err).ToNot(HaveOccurred(), out)
+				Expect(out).To(ContainSubstring("boot: active_boot"))
+
+				out, err = vm.Sudo(`dmesg|grep -i secure| grep -i enabled`)
+				Expect(err).ToNot(HaveOccurred(), "Secure Boot is not enabled after the upgrade: "+out)
+
+				out, err = vm.Sudo("cat /etc/kairos-release")
+				Expect(err).ToNot(HaveOccurred(), out)
+				Expect(out).To(MatchRegexp(fmt.Sprintf("KAIROS_VERSION=\"?%s\"?", os.Getenv("EXPECTED_NEW_VERSION"))))
+
+				out, err = vm.Sudo("ls /efi/.kairos-upgrade-staging /efi/.kairos-upgrade-backup")
+				Expect(err).To(HaveOccurred(), "an upgrade left its staging or backup directory behind: "+out)
+			})
+		})
+	})
+
 	Describe("Uki boot assessment tests", Label("uki", "boot-assessment"), func() {
 		BeforeEach(func() {
 			datasource = CreateDatasource("assets/uki-assessment.yaml")
@@ -181,6 +277,33 @@ func removeSpecialChars(str string) string {
 	}, str)
 }
 
+// waitForInstallAndReboot waits for the install that started on the live media
+// to finish, ejects the ISO and waits for the installed system to come up.
+func waitForInstallAndReboot(vm VM) {
+	By("installing kairos", func() {
+		// Install has already started, so we can use Eventually here to track the logs
+		Eventually(func() string {
+			out, err := vm.Sudo("journalctl -t kairos-agent")
+			Expect(err).ToNot(HaveOccurred(), out)
+			return out
+		}, 5*time.Minute, 30*time.Second).Should(And(
+			ContainSubstring("Running after-install hook"),
+			ContainSubstring("Encrypting partitions"),
+			ContainSubstring("Successfully encrypted partition"),
+			ContainSubstring("Done executing stage 'kairos-uki-install.after.after'"),
+			ContainSubstring("Unmounting disk partitions"),
+		))
+		vm.Sudo("sync")
+		time.Sleep(10 * time.Second)
+	})
+	By("Ejecting Cdrom", func() {
+		Expect(vm.DetachCD()).To(Succeed())
+	})
+	By("waiting for VM to reboot", func() {
+		vm.Reboot(1200)
+	})
+}
+
 func genericTests(vm VM) {
 	By("Checking SecureBoot is enabled", func() {
 		out, err := vm.Sudo(`dmesg|grep -i secure| grep -i enabled`)
@@ -202,28 +325,7 @@ func genericTests(vm VM) {
 		Expect(out).ToNot(MatchRegexp(`\son\s/oem\b`), out)
 		Expect(out).ToNot(MatchRegexp(`\son\s/usr/local\b`), out)
 	})
-	By("installing kairos", func() {
-		// Install has already started, so we can use Eventually here to track the logs
-		Eventually(func() string {
-			out, err := vm.Sudo("journalctl -t kairos-agent")
-			Expect(err).ToNot(HaveOccurred(), out)
-			return out
-		}, 5*time.Minute, 30*time.Second).Should(And(
-			ContainSubstring("Running after-install hook"),
-			ContainSubstring("Encrypting partitions"),
-			ContainSubstring("Successfully encrypted partition"),
-			ContainSubstring("Done executing stage 'kairos-uki-install.after.after'"),
-			ContainSubstring("Unmounting disk partitions"),
-		))
-		vm.Sudo("sync")
-		time.Sleep(10 * time.Second)
-	})
-	By("Ejecting Cdrom", func() {
-		vm.DetachCD()
-	})
-	By("waiting for VM to reboot", func() {
-		vm.Reboot(1200)
-	})
+	waitForInstallAndReboot(vm)
 	By("Checking that rootfs is mounted RO", func() {
 		out, err := vm.Sudo("findmnt /")
 		Expect(err).ToNot(HaveOccurred(), out)

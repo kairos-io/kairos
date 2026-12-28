@@ -169,14 +169,33 @@ type httpSource struct {
 	cfg *sdkConfig.Config
 }
 
+// Download fetches the extension into a temporary file next to the
+// destination and renames it over the destination only once the transfer
+// completed, so a failed download leaves an extension already installed under
+// that name untouched and no truncated image behind.
 func (h httpSource) Download(s string) error {
 	name, err := extensionFileNameFromURI(h.uri)
 	if err != nil {
 		return err
 	}
 	target := filepath.Join(s, name)
+	partial := filepath.Join(s, "."+name+".partial")
+	if _, err := h.cfg.Fs.Lstat(partial); err == nil {
+		if err := h.cfg.Fs.Remove(partial); err != nil {
+			return fmt.Errorf("failed to remove leftover file %s: %w", partial, err)
+		}
+	}
+
 	h.cfg.Logger.Logger.Debug().Str("uri", h.uri).Str("target", target).Msg("Downloading system extension")
-	return h.cfg.Client.GetURL(sdkLogger.NewNullLogger(), h.uri, target)
+	if err := h.cfg.Client.GetURL(sdkLogger.NewNullLogger(), h.uri, partial); err != nil {
+		_ = h.cfg.Fs.Remove(partial)
+		return fmt.Errorf("failed to download %s: %w", h.uri, err)
+	}
+	if err := h.cfg.Fs.Rename(partial, target); err != nil {
+		_ = h.cfg.Fs.Remove(partial)
+		return fmt.Errorf("failed to move %s to %s: %w", partial, target, err)
+	}
+	return nil
 }
 
 // extensionFileNameFromURI derives the on-disk filename for a downloaded
@@ -284,7 +303,10 @@ func fetchCatalog(cfg *sdkConfig.Config, url string) (extensions.Catalog, error)
 // ExtensionURI turns one requested extension into a URI the install path can
 // download, resolving a bare name against catalogs. An absolute path becomes a
 // `file:` URI; a URI is passed through untouched.
-func ResolveURI(cfg *sdkConfig.Config, catalogs extensions.Catalogs, requested extensiontypes.Extension) (string, error) {
+//
+// A bare name takes the newest tag that fits host, and a pinned version that
+// does not fit it is an error. A reference is never matched against the host.
+func ResolveURI(cfg *sdkConfig.Config, catalogs extensions.Catalogs, requested extensiontypes.Extension, host extensions.Host) (string, error) {
 	if requested.IsReference() {
 		if requested.Version != "" {
 			return "", fmt.Errorf("extension %q refers to one image, it cannot also take version %q", requested.Name, requested.Version)
@@ -295,7 +317,7 @@ func ResolveURI(cfg *sdkConfig.Config, catalogs extensions.Catalogs, requested e
 		return requested.Name, nil
 	}
 
-	resolved, shadowed, err := catalogs.Resolve(requested.Name, requested.Version, cfg.Platform.GolangArch)
+	resolved, shadowed, err := catalogs.Resolve(requested.Name, requested.Version, cfg.Platform.GolangArch, host)
 	if err != nil {
 		return "", err
 	}
@@ -335,7 +357,19 @@ func ResolveURI(cfg *sdkConfig.Config, catalogs extensions.Catalogs, requested e
 // target, so "nothing was installed" named a state the node was not in: the
 // images staged before the clash stayed on disk and were merged on the next
 // boot. See kairos-io/kairos#5370.
+//
+// Names are resolved for the node the agent runs on, see DetectHost.
 func InstallDeclared(cfg *sdkConfig.Config, requested extensiontypes.Extensions, target string) ([]string, error) {
+	var host extensions.Host
+	if requestedNeedsCatalog(requested) {
+		host = DetectHost(cfg)
+	}
+	return InstallDeclaredFor(cfg, requested, target, host)
+}
+
+// InstallDeclaredFor is InstallDeclared for an explicit host, so what a name
+// resolves to does not depend on the machine the code runs on.
+func InstallDeclaredFor(cfg *sdkConfig.Config, requested extensiontypes.Extensions, target string, host extensions.Host) ([]string, error) {
 	if len(requested) == 0 {
 		return nil, nil
 	}
@@ -353,7 +387,7 @@ func InstallDeclared(cfg *sdkConfig.Config, requested extensiontypes.Extensions,
 		return nil, err
 	}
 
-	staged, err := stageDeclared(cfg, catalogs, requested, target)
+	staged, err := stageDeclared(cfg, catalogs, requested, target, host)
 	defer func() {
 		for _, entry := range staged {
 			if removeErr := cfg.Fs.RemoveAll(entry.staging); removeErr != nil {
@@ -383,11 +417,11 @@ type stagedExtension struct {
 //
 // The staged entries are returned on the error path too, so the caller can
 // remove the directories that were created before the failure.
-func stageDeclared(cfg *sdkConfig.Config, catalogs extensions.Catalogs, requested extensiontypes.Extensions, target string) ([]stagedExtension, error) {
+func stageDeclared(cfg *sdkConfig.Config, catalogs extensions.Catalogs, requested extensiontypes.Extensions, target string, host extensions.Host) ([]stagedExtension, error) {
 	var staged []stagedExtension
 	stagedBy := map[string]string{}
 	for i, extension := range requested {
-		uri, err := ResolveURI(cfg, catalogs, extension)
+		uri, err := ResolveURI(cfg, catalogs, extension, host)
 		if err != nil {
 			return staged, fmt.Errorf("resolve extension %s: %w", extension, err)
 		}

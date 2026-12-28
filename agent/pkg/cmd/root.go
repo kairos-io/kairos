@@ -28,12 +28,14 @@ import (
 	"github.com/kairos-io/kairos/v4/sdk/bundles"
 	events "github.com/kairos-io/kairos/v4/sdk/bus"
 	"github.com/kairos-io/kairos/v4/sdk/collector"
+	sdkextensions "github.com/kairos-io/kairos/v4/sdk/extensions"
 	"github.com/kairos-io/kairos/v4/sdk/kcrypt"
 	"github.com/kairos-io/kairos/v4/sdk/machine"
 	"github.com/kairos-io/kairos/v4/sdk/schema"
 	"github.com/kairos-io/kairos/v4/sdk/state"
 	sdkConfig "github.com/kairos-io/kairos/v4/sdk/types/config"
 	extensiontypes "github.com/kairos-io/kairos/v4/sdk/types/extensions"
+	sdkImages "github.com/kairos-io/kairos/v4/sdk/types/images"
 	sdkLogger "github.com/kairos-io/kairos/v4/sdk/types/logger"
 	sdkUtils "github.com/kairos-io/kairos/v4/sdk/utils"
 	"github.com/kairos-io/kairos/v4/sdk/versioneer"
@@ -203,7 +205,7 @@ func usageError(cmd *cobra.Command, msg string) error {
 }
 
 func addSourceFlag(flags *pflag.FlagSet, source *string) {
-	flags.StringVar(source, "source", "", "Source for upgrade. Composed of `type:address`. Accepts `file:`,`dir:` `oci:`,or `ocifile:` for the type of source.\nFor example `ocifile:/var/share/myimage.tar`, `dir:/tmp/extracted` or `oci:repo/image:tag`")
+	flags.StringVar(source, "source", "", "Source for upgrade. Composed of `type:address`. Accepts `file:`,`dir:` `oci:`,`ocifile:`, `ssh:` or `p2p://` (experimental, see `kairos-agent p2p --help`) for the type of source.\nFor example `ocifile:/var/share/myimage.tar`, `dir:/tmp/extracted`, `oci:repo/image:tag` or `ssh://root@10.0.0.5` to take the image another node booted from (needs upgrade.ssh-source in the cloud config)")
 }
 
 func addAllowInsecureRegistriesFlag(flags *pflag.FlagSet, insecure *bool) {
@@ -228,16 +230,29 @@ func checkUpgrade(source string) error {
 	if err := validateSource(source); err != nil {
 		return err
 	}
-	if bootFromLiveMedia() {
-		return fmt.Errorf("cannot upgrade from live media/unknown boot state")
+	if r, err := state.NewRuntime(); err == nil {
+		if err := upgradeRefusal(r.BootState); err != nil {
+			return err
+		}
 	}
 
 	return checkRoot()
 }
 
+// upgradeArgs accepts at most one positional, the source. Flags are only read
+// up to the first positional, so anything after the source would otherwise
+// be dropped without a word, --dry-run included.
+func upgradeArgs(cmd *cobra.Command, args []string) error {
+	if len(args) <= 1 {
+		return nil
+	}
+	return usageError(cmd, fmt.Sprintf("upgrade takes at most one source argument, got %d: %q; put flags such as --dry-run or --recovery before the source", len(args), args))
+}
+
 func newUpgradeCmd(global *globalFlags) *cobra.Command {
 	var (
 		image, source, bootEntry string
+		p2pFlagsSet              func()
 		recovery, insecure       bool
 		dryRun                   bool
 		excludePaths             []string
@@ -250,7 +265,7 @@ func newUpgradeCmd(global *globalFlags) *cobra.Command {
 Manually upgrade a kairos node Active image. Does not upgrade the passive image. It upgrades the recovery image when the --recovery flag is passed.
 
 To specify a version, pass it as argument using the --source flag. Passing just the Kairos version as the first argument is no longer supported. If you speficy a positional argument, it will be treated
-as a value for the --source flag.
+as a value for the --source flag. Flags go before it: anything after the positional argument is refused.
 
 You can also specify the upgrade image by setting "upgrade.system.uri" for the active image or "upgrade.recovery-system.uri" for the recovery image, in the cloud config.
 
@@ -258,14 +273,16 @@ To pull from a registry served over plain HTTP or presenting an untrusted/self-s
 
 To check what an upgrade would do before running it, pass the --dry-run flag. It resolves the source (including the cloud config), the image size and where the transition image would be written, checks that the image manifest can be fetched from the registry, prints a summary and exits without changing the system.
 
-To retrieve all the available versions, use "kairos upgrade list-releases". Use the --registry flag to specify a custom registry to retrieve the versions from, otherwise it will default to quay.io/kairos.
+To retrieve all the available versions, use "kairos agent upgrade list-releases". Use the --registry flag to specify a custom registry to retrieve the versions from, otherwise it will default to quay.io/kairos.
 
-$ kairos upgrade list-releases
+$ kairos agent upgrade list-releases
 
 See https://kairos.io/docs/upgrade/manual/ for documentation.
 
 `,
+		Args: upgradeArgs,
 		PreRunE: func(*cobra.Command, []string) error {
+			p2pFlagsSet()
 			return checkUpgrade(source)
 		},
 		RunE: func(_ *cobra.Command, args []string) error {
@@ -308,9 +325,20 @@ See https://kairos.io/docs/upgrade/manual/ for documentation.
 	addSourceFlag(flags, &source)
 	flags.StringVar(&bootEntry, "boot-entry", "", "Specify a systemd-boot entry to upgrade (other than active/passive/recovery). The value should match the name of the '.efi' file.")
 	flags.BoolVar(&recovery, constants.BootRecovery, false, "Upgrade recovery")
-	flags.StringSliceVar(&excludePaths, "exclude-path", nil, "Paths to exclude from the upgrade process. Can be specified multiple times.")
+	flags.StringSliceVar(&excludePaths, "exclude-path", nil, "Path in the new image to leave out of the upgrade, from the image root, e.g. /var/lib/foo or etc/*.conf. A leading / is optional, an excluded directory drops its contents, and * and ? are globs that do not cross /. Can be specified multiple times.")
 	addAllowInsecureRegistriesFlag(flags, &insecure)
 	flags.BoolVar(&dryRun, "dry-run", false, "Resolve the upgrade and print a summary of what would be done, without changing the system")
+	var p2pFlags agent.ExtraConfigP2PSource
+	flags.BoolVar(&p2pFlags.Experimental, "experimental-p2p", false, "EXPERIMENTAL: opt in to the p2p:// source (or set p2p-source.experimental in the cloud config)")
+	flags.StringVar(&p2pFlags.Bind, "p2p-bind", "", "EXPERIMENTAL: local IP to bind the p2p client to")
+	flags.StringSliceVar(&p2pFlags.Allow, "p2p-allow-cidr", nil, "EXPERIMENTAL: networks p2p peers must belong to (default: the listed peers, or the local subnet when discovering)")
+	flags.IntVar(&p2pFlags.Port, "p2p-port", 0, "EXPERIMENTAL: p2p port while downloading (0 = random)")
+	flags.BoolVar(&p2pFlags.Insecure, "p2p-insecure", false, "EXPERIMENTAL, DANGEROUS: allow a p2p source without a ?pin= or ?sha256= pin")
+	p2pFlagsSet = func() {
+		if p2pFlags.Experimental || p2pFlags.Insecure || p2pFlags.Bind != "" || p2pFlags.Port != 0 || len(p2pFlags.Allow) > 0 {
+			agent.UpgradeP2PFlags = &p2pFlags
+		}
+	}
 
 	cmd.AddCommand(newListReleasesCmd())
 	return cmd
@@ -456,6 +484,41 @@ change between releases.
 
 	cmd.Flags().StringVar(&contextFile, "context-file", "", "Path (inside the target chroot) to the JSON-serialized FinalizeContext the host wrote")
 	_ = cmd.MarkFlagRequired("context-file")
+	return cmd
+}
+
+func newVerifyImagesCmd() *cobra.Command {
+	var dirs []string
+
+	cmd := &cobra.Command{
+		Use:   "verify-images",
+		Short: "check the OS images against their recorded sha256",
+		Long: `
+Checks the active, passive and recovery images against the <image>.sha256 files
+kairos-agent writes next to them when image-checksum.create is on, and prints the
+expected (stored) and actual (computed) sha256 of each. It only reads: nothing is
+mounted, written or removed.
+
+By default it looks in the cOS directory of the state and recovery partitions the
+booted system has mounted. Use --dir to check another directory.
+
+An image with a mismatch, or a checksum file or image that cannot be read, fails
+the command. An image with no checksum, or one that was replaced after its checksum
+was written, is reported and skipped unless image-checksum.require is on, which makes
+it a failure too, as it is for immucore at boot. The image-checksum.* keys are read
+from the cloud config and the kernel cmdline.
+
+The exit code is non-zero when any image failed.`,
+		Args: cobra.NoArgs,
+		PreRunE: func(*cobra.Command, []string) error {
+			return checkRoot()
+		},
+		RunE: func(c *cobra.Command, _ []string) error {
+			return agent.VerifyImages(c.OutOrStdout(), dirs)
+		},
+	}
+
+	cmd.Flags().StringArrayVar(&dirs, "dir", nil, "Directory holding the images to check. Can be given more than once. Defaults to the cOS directory of the mounted state and recovery partitions.")
 	return cmd
 }
 
@@ -848,7 +911,7 @@ func newInstallCmd() *cobra.Command {
 		Long: `
 Starts kairos in pairing mode.
 
-It will print out a QR code which can be used with "kairos register" to send over a configuration and bootstraping a kairos node.
+It will print out a QR code which can be used with "kairos provider register" to send over a configuration and bootstraping a kairos node.
 
 See also https://kairos.io/docs/installation/qrcode/ for documentation.
 
@@ -891,8 +954,8 @@ func newRecoveryCmd() *cobra.Command {
 		Long: `
 Starts kairos recovery mode.
 
-In recovery mode a QR code will be printed out on the screen which should be used in conjunction with "kairos bridge". Pass by the QR code as snapshot
-to the bridge to connect over the machine which runs the "kairos recovery" command.
+In recovery mode a QR code will be printed out on the screen which should be used in conjunction with "kairos provider bridge". Pass by the QR code as snapshot
+to the bridge to connect over the machine which runs the "kairos agent recovery" command.
 
 See also https://kairos.io/after_install/recovery_mode/ for documentation.
 
@@ -903,7 +966,7 @@ This command is meant to be used from the boot GRUB menu, but can likely be used
 	}
 }
 
-func newResetCmd() *cobra.Command {
+func newResetCmd(global *globalFlags) *cobra.Command {
 	var reboot, unattended, resetOem bool
 
 	cmd := &cobra.Command{
@@ -927,7 +990,7 @@ This command is meant to be used from the boot GRUB menu, but can likely be used
 			// The persistent partition is formatted by default during reset
 			// (pkg/config/spec.go NewResetSpec sets FormatPersistent: true),
 			// so there's no useful CLI knob to surface here.
-			return agent.Reset(reboot, unattended, resetOem, constants.GetUserConfigDirs()...)
+			return agent.Reset(reboot, unattended, resetOem, global.strictValidation, constants.GetUserConfigDirs()...)
 		},
 	}
 
@@ -1712,8 +1775,8 @@ func sysextConfextCommands(extType string) []*cobra.Command {
 	enableFlags.add(enable.Flags(),
 		"Enable the system extension for the active boot entry",
 		"Enable the system extension for the passive boot entry",
-		"List the system extensions for the recovery boot entry",
-		"List the system extensions for the common boot entry (applies to all boot states)")
+		"Enable the system extension for the recovery boot entry",
+		"Enable the system extension for the common boot entry (applies to all boot states)")
 	enable.Flags().BoolVar(&enableNow, "now", false, "Enable the system extension now and reload systemd-sysext")
 
 	var disableFlags bootStateFlags
@@ -1759,8 +1822,8 @@ func sysextConfextCommands(extType string) []*cobra.Command {
 	disableFlags.add(disable.Flags(),
 		"Disable the system extension for the active boot entry",
 		"Disable the system extension for the passive boot entry",
-		"List the system extensions for the recovery boot entry",
-		"List the system extensions for the common boot entry (applies to all boot states)")
+		"Disable the system extension for the recovery boot entry",
+		"Disable the system extension for the common boot entry (applies to all boot states)")
 	disable.Flags().BoolVar(&disableNow, "now", false, "Disable the system extension now and reload systemd-sysext")
 
 	var (
@@ -1782,7 +1845,7 @@ func sysextConfextCommands(extType string) []*cobra.Command {
 				return fmt.Errorf("--catalog is only supported for sysext")
 			}
 			if catalogVersion != "" && extType != "sysext" {
-				return fmt.Errorf("--version requires --catalog")
+				return fmt.Errorf("--version is only supported for sysext")
 			}
 			requested := args[0]
 			cfg, err := agentConfig.Scan(collector.Directories(constants.GetUserConfigDirs()...), collector.NoLogs)
@@ -1849,7 +1912,7 @@ func installCatalogOrURIExtension(cfg *sdkConfig.Config, catalogURLs []string, r
 	// and the catalogs are not fetched: an install from a local file or a
 	// registry has to work without access to any index.
 	if extension.IsReference() {
-		uri, err := installer.ResolveURI(cfg, nil, extension)
+		uri, err := installer.ResolveURI(cfg, nil, extension, sdkextensions.Host{})
 		if err != nil {
 			return err
 		}
@@ -1866,7 +1929,7 @@ func installCatalogExtension(cfg *sdkConfig.Config, catalogURLs []string, name, 
 	if err != nil {
 		return err
 	}
-	uri, err := installer.ResolveURI(cfg, catalogs, extensiontypes.Extension{Name: name, Version: version})
+	uri, err := installer.ResolveURI(cfg, catalogs, extensiontypes.Extension{Name: name, Version: version}, installer.DetectHost(cfg))
 	if err != nil {
 		return err
 	}
@@ -1952,6 +2015,7 @@ The kairos agent is a component to abstract away node ops, providing a common fe
 		newUpgradeCmd(&global),
 		newUpgradeFinalizeCmd(),
 		newNotifyCmd(),
+		newVerifyImagesCmd(),
 		newStartCmd(),
 		newInstallBundleCmd(),
 		newUUIDCmd(),
@@ -1962,7 +2026,7 @@ The kairos agent is a component to abstract away node ops, providing a common fe
 		newManualInstallCmd(&global),
 		newInstallCmd(),
 		newRecoveryCmd(),
-		newResetCmd(),
+		newResetCmd(&global),
 		newValidateCmd(),
 		newPrintSchemaCmd(),
 		newRunStageCmd(&global),
@@ -1976,6 +2040,7 @@ The kairos agent is a component to abstract away node ops, providing a common fe
 		newLogsCmd(),
 		newKcryptCmd(),
 		newPhoneHomeCmd(),
+		newP2PCmd(),
 	)
 
 	stopFlagsAtFirstArgument(root)
@@ -2121,29 +2186,39 @@ func validateSource(source string) error {
 		return nil
 	}
 
-	r, err := regexp.Compile(`^oci:|^dir:|^file:|^ocifile:`)
+	// An ssh source goes through the parser the config uses, so the CLI and the
+	// config accept the same URIs. Its errors never repeat the value, it may
+	// carry a password that was put there by mistake.
+	if strings.HasPrefix(source, "ssh:") {
+		if _, err := sdkImages.NewSrcFromURI(source); err != nil {
+			return fmt.Errorf("invalid ssh source: use ssh://[user@]host[:port][/active|/passive|/absolute/path]")
+		}
+		return nil
+	}
+
+	r, err := regexp.Compile(`^oci:|^dir:|^file:|^ocifile:|^p2p://`)
 	if err != nil {
 		return err
 	}
 	if !r.MatchString(source) {
-		return fmt.Errorf("source %s does not match any of oci:, dir:, file: or ocifile: ", source)
+		return fmt.Errorf("source %s does not match any of oci:, dir:, file:, ocifile:, ssh:// or p2p:// (experimental)", source)
 	}
 
 	return nil
 }
 
-// Check
-func bootFromLiveMedia() bool {
-	// Check if the system is booted from a LIVE media by checking if the file /run/cos/livecd is present
-	r, err := state.NewRuntime()
-	if err != nil {
-		return false
+// upgradeRefusal returns the reason a system in this boot state cannot be
+// upgraded, or nil when it can. None of these has an installed system to
+// upgrade: live media and an unknown boot state never did, and a microvm
+// guest runs a read-only image that is replaced from outside, not from within.
+func upgradeRefusal(boot state.Boot) error {
+	switch boot {
+	case state.LiveCD, state.Unknown:
+		return fmt.Errorf("cannot upgrade from live media/unknown boot state")
+	case state.MicroVM:
+		return fmt.Errorf("cannot upgrade a microvm guest: its image is read-only and shared, replace the image the guest is started from")
 	}
-	if r.BootState == state.LiveCD || r.BootState == state.Unknown {
-		return true
-	}
-
-	return false
+	return nil
 }
 
 // releaseCollector gathers the releases every provider answers with.
