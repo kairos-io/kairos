@@ -9,7 +9,7 @@ import (
 	"strings"
 
 	"github.com/Masterminds/semver/v3"
-	"github.com/google/go-github/v77/github"
+	"github.com/google/go-github/v93/github"
 	"golang.org/x/oauth2"
 )
 
@@ -25,11 +25,14 @@ func newHTTPClient(ctx context.Context, token string) *http.Client {
 // where the first item is the highest version as its sorted.
 func FindReleases(ctx context.Context, token, slug string, preReleases bool) (semver.Collection, error) {
 	hc := newHTTPClient(ctx, token)
-	cli := github.NewClient(hc)
-
 	repo := strings.Split(slug, "/")
 	if len(repo) != 2 || repo[0] == "" || repo[1] == "" {
 		return nil, fmt.Errorf("invalid slug format, expected 'owner/name': %s", slug)
+	}
+
+	cli, err := github.NewClient(github.WithHTTPClient(hc))
+	if err != nil {
+		return nil, fmt.Errorf("creating the GitHub client: %w", err)
 	}
 
 	// Get at least 30 releases
@@ -47,14 +50,17 @@ func FindReleases(ctx context.Context, token, slug string, preReleases bool) (se
 
 	var versions semver.Collection
 	for _, rel := range rels {
-		if strings.HasPrefix(*rel.Name, "v") {
-			v := semver.MustParse(*rel.Name)
-			if v.Prerelease() == "" {
-				versions = append(versions, v)
-			}
-			if v.Prerelease() != "" && preReleases {
-				versions = append(versions, v)
-			}
+		name := rel.GetName()
+		if !strings.HasPrefix(name, "v") {
+			continue
+		}
+		v, err := semver.NewVersion(name)
+		if err != nil {
+			// A release title that is not a version, like "v2.0.0 - Hotfix", is not ours to sort.
+			continue
+		}
+		if v.Prerelease() == "" || preReleases {
+			versions = append(versions, v)
 		}
 	}
 	// Return them reversed sorted so the higher is the first one in the collection!

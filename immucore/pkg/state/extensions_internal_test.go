@@ -157,8 +157,133 @@ var _ = Describe("enabling extensions from a directory", func() {
 		Expect(string(content)).To(Equal("already"))
 	})
 
+	// The boot enables the boot state's directory and then "common", so the
+	// second pass meets the link the first one left. That link points into the
+	// final namespace and does not resolve while immucore is still in the
+	// initramfs, which is the case the guard has to survive.
+	It("keeps the boot state's image when common holds the same name", func() {
+		common := "/var/lib/kairos/extensions/common"
+		Expect(os.MkdirAll(s.path(common), 0755)).To(Succeed())
+		write(s.path(source), "work.sysext.raw")
+		write(s.path(common), "work.sysext.raw")
+
+		Expect(enableExtensionsFrom(s, source, dest, "sysext", rejects())).To(Succeed())
+		Expect(enableExtensionsFrom(s, common, dest, "sysext", rejects())).To(Succeed())
+
+		target, err := os.Readlink(filepath.Join(dest, "work.sysext.raw"))
+		Expect(err).ToNot(HaveOccurred())
+		Expect(target).To(Equal(filepath.Join(source, "work.sysext.raw")))
+	})
+
+	It("leaves an already enabled image alone when its link does not resolve", func() {
+		write(s.path(source), "work.sysext.raw")
+		Expect(os.Symlink("/var/lib/kairos/extensions/common/work.sysext.raw",
+			filepath.Join(dest, "work.sysext.raw"))).To(Succeed())
+
+		Expect(enableExtensionsFrom(s, source, dest, "sysext", rejects())).To(Succeed())
+
+		target, err := os.Readlink(filepath.Join(dest, "work.sysext.raw"))
+		Expect(err).ToNot(HaveOccurred())
+		Expect(target).To(Equal("/var/lib/kairos/extensions/common/work.sysext.raw"))
+	})
+
 	It("is not an error when the directory does not exist", func() {
 		Expect(enableExtensionsFrom(s, "/var/lib/kairos/extensions/recovery", dest, "sysext", rejects())).To(Succeed())
+	})
+
+	// The shipped check is systemd-dissect, which opens the file and fails with
+	// ENOENT when it is not there. Stat stands in for that.
+	exists := func(path string) bool {
+		_, err := os.Stat(path)
+		return err == nil
+	}
+
+	// kairos-io/kairos#6399. Links written with an absolute target name a path
+	// of the final root. In the initramfs the root is /sysroot, so following
+	// the target as written leaves the sysroot and finds nothing.
+	Describe("when the entry is a link", func() {
+		stateDir := "/var/lib/kairos/extensions"
+
+		BeforeEach(func() {
+			Expect(os.MkdirAll(s.path(stateDir), 0755)).To(Succeed())
+			write(s.path(stateDir), "work.sysext.raw")
+		})
+
+		It("validates the image an absolute link names inside the sysroot", func() {
+			Expect(os.Symlink(stateDir+"/work.sysext.raw", filepath.Join(s.path(source), "work.sysext.raw"))).To(Succeed())
+
+			Expect(enableExtensionsFrom(s, source, dest, "sysext", exists)).To(Succeed())
+
+			Expect(linked("work.sysext.raw")).To(BeTrue())
+			target, err := os.Readlink(filepath.Join(dest, "work.sysext.raw"))
+			Expect(err).ToNot(HaveOccurred())
+			Expect(target).To(Equal(filepath.Join(source, "work.sysext.raw")))
+		})
+
+		It("still validates a relative link", func() {
+			Expect(os.Symlink("../work.sysext.raw", filepath.Join(s.path(source), "work.sysext.raw"))).To(Succeed())
+
+			Expect(enableExtensionsFrom(s, source, dest, "sysext", exists)).To(Succeed())
+
+			Expect(linked("work.sysext.raw")).To(BeTrue())
+		})
+
+		It("follows a chain that mixes absolute and relative links", func() {
+			Expect(os.Symlink("work.sysext.raw", filepath.Join(s.path(stateDir), "alias.sysext.raw"))).To(Succeed())
+			Expect(os.Symlink(stateDir+"/alias.sysext.raw", filepath.Join(s.path(source), "work.sysext.raw"))).To(Succeed())
+
+			Expect(enableExtensionsFrom(s, source, dest, "sysext", exists)).To(Succeed())
+
+			Expect(linked("work.sysext.raw")).To(BeTrue())
+		})
+
+		It("hands the check the resolved image, so a policy decision is made on the real file", func() {
+			Expect(os.Symlink(stateDir+"/work.sysext.raw", filepath.Join(s.path(source), "work.sysext.raw"))).To(Succeed())
+			var seen string
+
+			Expect(enableExtensionsFrom(s, source, dest, "sysext", func(path string) bool {
+				seen = path
+				return true
+			})).To(Succeed())
+
+			Expect(seen).To(Equal(s.path(stateDir, "work.sysext.raw")))
+		})
+
+		It("skips an absolute link whose image is missing", func() {
+			Expect(os.Symlink(stateDir+"/gone.sysext.raw", filepath.Join(s.path(source), "gone.sysext.raw"))).To(Succeed())
+
+			Expect(enableExtensionsFrom(s, source, dest, "sysext", exists)).To(Succeed())
+
+			Expect(linked("gone.sysext.raw")).To(BeFalse())
+		})
+
+		It("skips a link that loops back on itself", func() {
+			Expect(os.Symlink(source+"/loop.sysext.raw", filepath.Join(s.path(source), "loop.sysext.raw"))).To(Succeed())
+
+			Expect(enableExtensionsFrom(s, source, dest, "sysext", func(string) bool { return true })).To(Succeed())
+
+			Expect(linked("loop.sysext.raw")).To(BeFalse())
+		})
+
+		It("skips a relative link that climbs out of the sysroot", func() {
+			outside := GinkgoT().TempDir()
+			Expect(os.WriteFile(filepath.Join(outside, "evil.sysext.raw"), []byte("image"), 0644)).To(Succeed())
+			rel, err := filepath.Rel(s.path(source), filepath.Join(outside, "evil.sysext.raw"))
+			Expect(err).ToNot(HaveOccurred())
+			Expect(os.Symlink(rel, filepath.Join(s.path(source), "evil.sysext.raw"))).To(Succeed())
+
+			Expect(enableExtensionsFrom(s, source, dest, "sysext", func(string) bool { return true })).To(Succeed())
+
+			Expect(linked("evil.sysext.raw")).To(BeFalse())
+		})
+
+		It("links every image without resolving when the policy cannot be evaluated", func() {
+			Expect(os.Symlink(stateDir+"/gone.sysext.raw", filepath.Join(s.path(source), "gone.sysext.raw"))).To(Succeed())
+
+			Expect(enableExtensionsFrom(s, source, dest, "sysext", nil)).To(Succeed())
+
+			Expect(linked("gone.sysext.raw")).To(BeTrue())
+		})
 	})
 })
 

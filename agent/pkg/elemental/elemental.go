@@ -22,30 +22,51 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/containerd/containerd/v2/pkg/archive"
 	"github.com/diskfs/go-diskfs/partition/gpt"
 	"github.com/google/go-containerregistry/pkg/name"
+	ggcrv1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/layout"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
 	cnst "github.com/kairos-io/kairos/v4/agent/pkg/constants"
 	"github.com/kairos-io/kairos/v4/agent/pkg/partitioner"
+	"github.com/kairos-io/kairos/v4/agent/pkg/sshimage"
 	"github.com/kairos-io/kairos/v4/agent/pkg/utils"
 	fsutils "github.com/kairos-io/kairos/v4/agent/pkg/utils/fs"
 	"github.com/kairos-io/kairos/v4/agent/pkg/utils/loop"
 	sdkConstants "github.com/kairos-io/kairos/v4/sdk/constants"
+	"github.com/kairos-io/kairos/v4/sdk/retry"
 	sdkConfig "github.com/kairos-io/kairos/v4/sdk/types/config"
 	sdkImages "github.com/kairos-io/kairos/v4/sdk/types/images"
 	sdkPartitions "github.com/kairos-io/kairos/v4/sdk/types/partitions"
 	sdkSpec "github.com/kairos-io/kairos/v4/sdk/types/spec"
+	sdkImage "github.com/kairos-io/kairos/v4/sdk/utils/image"
 )
+
+// fetchSSH is a variable so tests can fetch without a server.
+var fetchSSH = sshimage.Fetch
+
+// An unmount that fails because the target is busy is retried every
+// unmountBusyDelay, up to unmountBusyAttempts times (about 5 s in total).
+const unmountBusyAttempts = 100
+
+var unmountBusyDelay = 50 * time.Millisecond
 
 // Elemental is the struct meant to self-contain most utils and actions related to Elemental, like installing or applying selinux
 type Elemental struct {
 	config *sdkConfig.Config
+	// squashStaging maps the unpacked tree of a squashfs image deployed with
+	// leaveMounted to the MountPoint the image had before. UnmountImage
+	// builds the squashfs from that tree and removes it.
+	squashStaging map[string]string
 }
 
 func NewElemental(config *sdkConfig.Config) *Elemental {
@@ -69,7 +90,8 @@ func (e *Elemental) PartitionAndFormatDevice(i sdkSpec.SharedInstallSpec) error 
 		return fmt.Errorf("disk %s does not exist", i.GetTarget())
 	}
 
-	disk, err := partitioner.NewDisk(i.GetTarget(), partitioner.WithLogger(e.config.Logger))
+	deviceMapper := isDeviceMapper(i.GetTarget())
+	disk, err := partitioner.NewDisk(i.GetTarget(), partitioner.WithLogger(e.config.Logger), partitioner.WithDeviceMapper(deviceMapper))
 	if err != nil {
 		return err
 	}
@@ -94,24 +116,24 @@ func (e *Elemental) PartitionAndFormatDevice(i sdkSpec.SharedInstallSpec) error 
 		return err
 	}
 
-	// Try to make the kernel re-read the partition table a couple of times
-	const rereadAttempts = 5
-	for attempt := 0; attempt < rereadAttempts; attempt++ {
-		err = disk.ReReadPartitionTable()
-		if err == nil {
-			break
+	// The kernel does not scan a device-mapper disk for partitions, so there
+	// is no table to re-read there: kpartx creates the partition devices below.
+	if !deviceMapper {
+		// Try to make the kernel re-read the partition table a couple of times,
+		// backing off a bit more on every attempt before retrying.
+		attempt := 0
+		err = retry.Do(func() error {
+			rerr := disk.ReReadPartitionTable()
+			if rerr != nil {
+				e.config.Logger.Debugf("Reread table attempt %d failed: %s", attempt+1, rerr)
+				attempt++
+			}
+			return rerr
+		}, retry.Config{Attempts: 5, Delay: retry.Linear(1*time.Second, 0)})
+		if err != nil {
+			e.config.Logger.Errorf("Reread table: %s", err)
+			return err
 		}
-		e.config.Logger.Debugf("Reread table attempt %d failed: %s", attempt+1, err)
-		if attempt < rereadAttempts-1 {
-			// Back off a bit more on every attempt before retrying
-			wait := time.Duration(attempt+1) * time.Second
-			e.config.Logger.Debugf("Waiting %s before next attempt", wait)
-			time.Sleep(wait)
-		}
-	}
-	if err != nil {
-		e.config.Logger.Errorf("Reread table: %s", err)
-		return err
 	}
 
 	table, err := disk.GetPartitionTable()
@@ -130,6 +152,11 @@ func (e *Elemental) PartitionAndFormatDevice(i sdkSpec.SharedInstallSpec) error 
 	_, err = e.config.Runner.Run("udevadm", "settle")
 	if err != nil {
 		e.config.Logger.Errorf("Udevadm settle failed: %s", err)
+	}
+	if deviceMapper {
+		if err := e.createDeviceMapperPartitions(i.GetTarget()); err != nil {
+			return err
+		}
 	}
 	// Partitions are in order so we can format them via that
 	parts = i.GetPartitions()
@@ -177,6 +204,27 @@ func (e *Elemental) PartitionAndFormatDevice(i sdkSpec.SharedInstallSpec) error 
 	}
 	return nil
 }
+
+// createDeviceMapperPartitions creates the partition devices of a
+// device-mapper disk from the table on disk. udev runs its own kpartx on the
+// disk once the table writer closes it, and two kpartx runs on the same map
+// at once make the kernel reject one of them, so udev is waited for first.
+func (e *Elemental) createDeviceMapperPartitions(target string) error {
+	if _, err := e.config.Runner.Run("udevadm", "settle"); err != nil {
+		e.config.Logger.Errorf("Udevadm settle failed: %s", err)
+	}
+	out, err := e.config.Runner.Run("kpartx", "-a", target)
+	if err != nil {
+		e.config.Logger.Errorf("kpartx failed creating the partitions of %s: %s: %s", target, err, string(out))
+		return fmt.Errorf("creating the partitions of device-mapper disk %s: %w", target, err)
+	}
+	if _, err := e.config.Runner.Run("udevadm", "settle"); err != nil {
+		e.config.Logger.Errorf("Udevadm settle failed: %s", err)
+	}
+	return nil
+}
+
+var isDeviceMapper = partitioner.IsDeviceMapper
 
 var partLabelDevice = func(name string) (string, error) {
 	return filepath.EvalSymlinks(fmt.Sprintf("/dev/disk/by-partlabel/%s", name))
@@ -279,7 +327,36 @@ func (e Elemental) UnmountPartition(part *sdkPartitions.Partition) error {
 		return nil
 	}
 	e.config.Logger.Debugf("Unmounting partition %s", part.FilesystemLabel)
-	return e.config.Mounter.Unmount(part.MountPoint)
+	return e.unmount(part.MountPoint)
+}
+
+// unmount unmounts target, retrying for a bounded time while the target is
+// busy. Any other error is returned at once.
+func (e Elemental) unmount(target string) error {
+	return retry.Do(func() error {
+		err := e.config.Mounter.Unmount(target)
+		if err != nil && !isBusy(err) {
+			return retry.Unrecoverable(err)
+		}
+		return err
+	}, retry.Config{
+		Attempts: unmountBusyAttempts,
+		Delay:    func(uint) time.Duration { return unmountBusyDelay },
+		OnRetry: func(n uint, err error) {
+			e.config.Logger.Debugf("Unmounting %s: target busy, retrying (attempt %d): %s", target, n+1, err)
+		},
+	})
+}
+
+// isBusy reports whether an unmount error means the target is still in use.
+// The mount-utils mounter shells out to umount(8), so EBUSY only shows up in
+// the command output.
+func isBusy(err error) bool {
+	if errors.Is(err, syscall.EBUSY) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "target is busy") || strings.Contains(msg, "device is busy")
 }
 
 // MountImage mounts an image with the given mount options
@@ -306,6 +383,9 @@ func (e Elemental) MountImage(img *sdkImages.Image, opts ...string) error {
 
 // UnmountImage unmounts the given image or does nothing if not mounted
 func (e Elemental) UnmountImage(img *sdkImages.Image) error {
+	if prevMountPoint, ok := e.squashStaging[img.MountPoint]; ok {
+		return e.packSquashStaging(img, prevMountPoint)
+	}
 	// Using IsLikelyNotMountPoint seams to be safe as we are not checking
 	// for bind mounts here
 	if notMnt, _ := e.config.Mounter.IsLikelyNotMountPoint(img.MountPoint); notMnt {
@@ -314,7 +394,7 @@ func (e Elemental) UnmountImage(img *sdkImages.Image) error {
 	}
 
 	e.config.Logger.Debugf("Unmounting image %s", img.Label)
-	err := e.config.Mounter.Unmount(img.MountPoint)
+	err := e.unmount(img.MountPoint)
 	if err != nil {
 		return err
 	}
@@ -324,6 +404,37 @@ func (e Elemental) UnmountImage(img *sdkImages.Image) error {
 	}
 	img.LoopDevice = ""
 	return err
+}
+
+// DiscardImage is UnmountImage for an image whose contents are being thrown
+// away: a squashfs tree kept by DeployImage is removed without building the
+// squashfs, and img.MountPoint is put back. Any other image is unmounted
+// through UnmountImage.
+func (e Elemental) DiscardImage(img *sdkImages.Image) error {
+	prevMountPoint, ok := e.squashStaging[img.MountPoint]
+	if !ok {
+		return e.UnmountImage(img)
+	}
+	tree := img.MountPoint
+	delete(e.squashStaging, tree)
+	img.MountPoint = prevMountPoint
+	e.config.Logger.Debugf("Discarding unpacked squashfs tree %s", tree)
+	return e.config.Fs.RemoveAll(tree)
+}
+
+// packSquashStaging builds img.File from the unpacked tree at img.MountPoint,
+// removes the tree and puts back the MountPoint the image had before deploy.
+func (e Elemental) packSquashStaging(img *sdkImages.Image, prevMountPoint string) error {
+	tree := img.MountPoint
+	delete(e.squashStaging, tree)
+	img.MountPoint = prevMountPoint
+	defer e.config.Fs.RemoveAll(tree) // nolint:errcheck
+	return e.createSquashFS(tree, img.File)
+}
+
+func (e Elemental) createSquashFS(source, file string) error {
+	squashOptions := append(cnst.GetDefaultSquashfsOptions(), e.config.SquashFsCompressionConfig...)
+	return utils.CreateSquashFS(e.config.Runner, e.config.Logger, source, file, squashOptions)
 }
 
 // CreateFileSystemImage creates the image file for config.target
@@ -374,12 +485,15 @@ func (e *Elemental) DeployImageNodirs(img *sdkImages.Image, leaveMounted bool, e
 }
 
 // deployImage is the real function that does the actual work
-// Set leaveMounted to leave the image mounted, otherwise it unmounts before returning
+// Set leaveMounted to leave the image mounted, otherwise it unmounts before returning.
+// For a squashfs image built from a non-file source, leaveMounted keeps the
+// unpacked tree and points img.MountPoint at it; UnmountImage then builds the
+// squashfs from that tree, so changes made to it in between end up in the image.
 // Set createDirStructure to create the directory structure in the target, which creates the expected dirs
 // for a running system. This is so we can reuse this method for creating random images, not only system ones
 func (e *Elemental) deployImage(img *sdkImages.Image, leaveMounted, createDirStructure bool, excludes ...string) (info interface{}, err error) {
 	target := img.MountPoint
-	if !img.Source.IsFile() {
+	if !img.Source.IsRawImage() {
 		if img.FS != cnst.SquashFs {
 			err = e.CreateFileSystemImage(img)
 			if err != nil {
@@ -392,11 +506,15 @@ func (e *Elemental) deployImage(img *sdkImages.Image, leaveMounted, createDirStr
 			}
 		} else {
 			target = utils.GetTempDir(e.config, "")
-			err := fsutils.MkdirAll(e.config.Fs, target, cnst.DirPerm)
+			err = fsutils.MkdirAll(e.config.Fs, target, cnst.DirPerm)
 			if err != nil {
 				return nil, err
 			}
-			defer e.config.Fs.RemoveAll(target) // nolint:errcheck
+			defer func() {
+				if !leaveMounted || err != nil {
+					_ = e.config.Fs.RemoveAll(target)
+				}
+			}()
 		}
 	} else {
 		target = img.File
@@ -406,7 +524,7 @@ func (e *Elemental) deployImage(img *sdkImages.Image, leaveMounted, createDirStr
 		_ = e.UnmountImage(img)
 		return nil, err
 	}
-	if !img.Source.IsFile() {
+	if !img.Source.IsRawImage() {
 		if createDirStructure {
 			err = utils.CreateDirStructure(e.config.Fs, target)
 			if err != nil {
@@ -414,8 +532,15 @@ func (e *Elemental) deployImage(img *sdkImages.Image, leaveMounted, createDirStr
 			}
 		}
 		if img.FS == cnst.SquashFs {
-			squashOptions := append(cnst.GetDefaultSquashfsOptions(), e.config.SquashFsCompressionConfig...)
-			err = utils.CreateSquashFS(e.config.Runner, e.config.Logger, target, img.File, squashOptions)
+			if leaveMounted {
+				if e.squashStaging == nil {
+					e.squashStaging = map[string]string{}
+				}
+				e.squashStaging[target] = img.MountPoint
+				img.MountPoint = target
+				return info, nil
+			}
+			err = e.createSquashFS(target, img.File)
 			if err != nil {
 				return nil, err
 			}
@@ -428,7 +553,7 @@ func (e *Elemental) deployImage(img *sdkImages.Image, leaveMounted, createDirStr
 			return nil, err
 		}
 	}
-	if leaveMounted && img.Source.IsFile() {
+	if leaveMounted && img.Source.IsRawImage() {
 		err = e.MountImage(img, "rw")
 		if err != nil {
 			return nil, err
@@ -443,15 +568,46 @@ func (e *Elemental) deployImage(img *sdkImages.Image, leaveMounted, createDirStr
 	return info, nil
 }
 
+// pinToDigest returns "<repository>@<digest>" for the digest the registry
+// serves for ref right now. A reference that already is a digest is returned as
+// given.
+func (e *Elemental) pinToDigest(ref string) (string, error) {
+	parsed, err := name.ParseReference(ref)
+	if err != nil {
+		return "", err
+	}
+	if _, ok := parsed.(name.Digest); ok {
+		return ref, nil
+	}
+	resolver, ok := e.config.ImageExtractor.(sdkImages.DigestResolver)
+	if !ok {
+		return "", fmt.Errorf("the image extractor cannot resolve %s to a digest", ref)
+	}
+	digest, err := resolver.ResolveDigest(ref)
+	if err != nil {
+		return "", err
+	}
+	return parsed.Context().Name() + "@" + digest, nil
+}
+
 // DumpSource sets the image data according to the image source type
 func (e *Elemental) DumpSource(target string, imgSrc *sdkImages.ImageSource, excludes ...string) (info interface{}, err error) { // nolint:gocyclo
 	e.config.Logger.Infof("Copying %s source to %s", imgSrc.Value(), target)
 
 	if imgSrc.IsDocker() {
+		ref := imgSrc.Value()
 		if e.config.Cosign {
-			e.config.Logger.Infof("Running cosign verification for %s", imgSrc.Value())
+			// Verify and extract one digest. Passing the tag to both steps
+			// would resolve it twice, and the second time it can name another
+			// image, or the extractor can prefer one from the local daemon.
+			ref, err = e.pinToDigest(ref)
+			if err != nil {
+				e.config.Logger.Errorf("Could not resolve %s to a digest: %s", imgSrc.Value(), err)
+				return nil, err
+			}
+			e.config.Logger.Infof("Running cosign verification for %s", ref)
 			out, err := utils.CosignVerify(
-				e.config.Fs, e.config.Runner, imgSrc.Value(),
+				e.config.Fs, e.config.Runner, ref,
 				e.config.CosignPubKey,
 			)
 			if err != nil {
@@ -459,96 +615,30 @@ func (e *Elemental) DumpSource(target string, imgSrc *sdkImages.ImageSource, exc
 				return nil, err
 			}
 		}
-		err = e.config.ImageExtractor.ExtractImage(imgSrc.Value(), target, e.config.Platform.String(), excludes...)
+		err = e.config.ImageExtractor.ExtractImage(ref, target, e.config.Platform.String(), excludes...)
 		if err != nil {
 			return nil, err
 		}
 	} else if imgSrc.IsOCIFile() {
-		// Extract OCI image from tar file
 		e.config.Logger.Infof("Loading OCI image from tar file %s", imgSrc.Value())
 
-		// Accounting for different image save conventions between tools, load the image from the tar file
-		// First attempt: Try to load without specifying a tag
-		img, err := tarball.ImageFromPath(imgSrc.Value(), nil)
-		// Second attempt: If that fails, try with a oci-image:latest tag convention
-		if err != nil {
-			e.config.Logger.Infof("Trying to load with explicit oci-image:latest tag: %v", err)
-			tag, tagErr := name.NewTag("oci-image:latest")
-			if tagErr != nil {
-				e.config.Logger.Errorf("Failed to create tag reference: %v", tagErr)
-				return nil, fmt.Errorf("failed to create tag reference: %w", tagErr)
-			}
-
-			img, err = tarball.ImageFromPath(imgSrc.Value(), &tag)
-			if err != nil {
-				// Third attempt: Try to extract the tar file directly
-				e.config.Logger.Infof("Trying to extract tar file directly: %v", err)
-
-				// Create a temporary directory to extract the tar file
-				tmpDir, err := fsutils.TempDir(e.config.Fs, "", "ocitar-extract")
-				if err != nil {
-					e.config.Logger.Errorf("Failed to create temporary directory: %v", err)
-					return nil, fmt.Errorf("failed to create temporary directory: %w", err)
-				}
-				defer func() { _ = e.config.Fs.RemoveAll(tmpDir) }()
-
-				// Extract the tar file to the temporary directory
-				e.config.Logger.Infof("Extracting tar file to temporary directory: %s", tmpDir)
-				// TODO: update to use native golang tar
-				if out, err := e.config.Runner.Run("tar", "-xf", imgSrc.Value(), "-C", tmpDir); err != nil {
-					e.config.Logger.Errorf("Failed to extract tar file: %v\n%s", err, string(out))
-					return nil, fmt.Errorf("failed to extract tar file: %w", err)
-				}
-
-				// Copy the extracted contents to the target
-				e.config.Logger.Infof("Copying extracted contents to target: %s", target)
-				if err := utils.SyncData(e.config.Logger, e.config.Runner, e.config.Fs, tmpDir, target, excludes...); err != nil {
-					e.config.Logger.Errorf("Failed to copy extracted contents: %v", err)
-					return nil, fmt.Errorf("failed to copy extracted contents: %w", err)
-				}
-
-				// Successfully extracted and copied the contents
-				return nil, nil
-			}
-		}
-
+		img, release, err := e.imageFromArchive(imgSrc.Value())
 		if err != nil {
 			e.config.Logger.Errorf("Failed to load image from tar file: %v", err)
-			return nil, fmt.Errorf("failed to load image from tar file: %w", err)
+			return nil, err
 		}
+		defer release()
 
-		// Extract the image contents to the target
-		reader := mutate.Extract(img)
-
-		var options archive.ApplyOpt
-		if len(excludes) > 0 {
-			// Create a map to hold exclude patterns for faster lookup
-			excludeMap := make(map[string]struct{})
-			for _, exclude := range excludes {
-				excludeMap[exclude] = struct{}{}
-			}
-
-			// Create a Filter option to exclude files during extraction
-			options = archive.WithFilter(func(hdr *tar.Header) (bool, error) {
-				if _, found := excludeMap[hdr.Name]; found {
-					e.config.Logger.Infof("Excluding file from extraction: %s", hdr.Name)
-					return false, nil
-				}
-				return true, nil
-			})
-			// Extract with filter
-			_, err = archive.Apply(context.Background(), target, reader, options)
-		} else {
-			// No filter
-			_, err = archive.Apply(context.Background(), target, reader)
-		}
-
-		if err != nil {
+		if err := e.applyImageToTarget(img, target, excludes...); err != nil {
 			e.config.Logger.Errorf("Failed to extract image contents: %v", err)
 			return nil, fmt.Errorf("failed to extract image contents: %w", err)
 		}
 	} else if imgSrc.IsDir() {
-		mergedExcludes := append(excludes, "/mnt", "/proc", "/sys", "/dev", "/tmp", "/host", "/run")
+		mergedExcludes := make([]string, 0, len(excludes)+len(cnst.SourceDirExcludes))
+		for _, exclude := range excludes {
+			mergedExcludes = append(mergedExcludes, path.Clean("/"+exclude))
+		}
+		mergedExcludes = append(mergedExcludes, cnst.SourceDirExcludes...)
 		err = utils.SyncData(e.config.Logger, e.config.Runner, e.config.Fs, imgSrc.Value(), target, mergedExcludes...)
 		if err != nil {
 			return nil, err
@@ -562,6 +652,14 @@ func (e *Elemental) DumpSource(target string, imgSrc *sdkImages.ImageSource, exc
 		if err != nil {
 			return nil, err
 		}
+	} else if imgSrc.IsSSH() {
+		if err := e.fetchSSHImage(target, imgSrc); err != nil {
+			return nil, err
+		}
+	} else if imgSrc.IsP2P() {
+		if err := e.fetchP2PImage(target, imgSrc); err != nil {
+			return nil, err
+		}
 	} else {
 		return nil, fmt.Errorf("unknown image source type")
 	}
@@ -569,11 +667,281 @@ func (e *Elemental) DumpSource(target string, imgSrc *sdkImages.ImageSource, exc
 	return info, nil
 }
 
-// CopyCloudConfig will check if there is a cloud init in the config and store it on the target
+// fetchSSHImage copies the image another node serves over SSH into target.
+// A partial file is removed, an image that failed verification must never be
+// mistaken for an image that was only copied.
+func (e *Elemental) fetchSSHImage(target string, imgSrc *sdkImages.ImageSource) (err error) {
+	t, err := imgSrc.SSHTarget()
+	if err != nil {
+		return err
+	}
+	var opts sdkImages.SSHSourceOptions
+	if e.config.SSHSource != nil {
+		opts = *e.config.SSHSource
+	}
+	if err = fsutils.MkdirAll(e.config.Fs, filepath.Dir(target), cnst.DirPerm); err != nil {
+		return err
+	}
+	f, err := e.config.Fs.OpenFile(target, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			_ = e.config.Fs.Remove(target)
+		}
+	}()
+	_, err = fetchSSH(context.Background(), sshimage.Options{
+		SSHSourceOptions: opts,
+		Logger:           e.config.Logger,
+	}, t, f)
+	if err != nil {
+		e.config.Logger.Errorf("Could not fetch %s: %s", imgSrc.String(), err)
+	}
+	return err
+}
+
+// imageFromArchive reads a local image archive. It understands the docker save
+// layout, which keeps manifest.json at the root of the archive, and the OCI
+// layout, which an engine backed by the containerd image store writes instead.
+//
+// An archive that is neither is an error. Such an archive still unpacks, but
+// what it unpacks to is image metadata rather than a root filesystem, so
+// copying it into the target would hand the caller an unusable tree under a
+// success.
+//
+// The image reads its layers lazily, so the caller has to call the returned
+// release once it is done with it and not before.
+func (e *Elemental) imageFromArchive(archivePath string) (ggcrv1.Image, func(), error) {
+	noop := func() {}
+
+	img, dockerErr := tarball.ImageFromPath(archivePath, nil)
+	if dockerErr == nil {
+		return img, noop, e.checkArchivePlatform(archivePath, img)
+	}
+
+	// Some tools save an image without a repository tag. Ask for the
+	// conventional one before giving up on the docker layout.
+	tag, err := name.NewTag("oci-image:latest")
+	if err != nil {
+		return nil, noop, fmt.Errorf("failed to create tag reference: %w", err)
+	}
+	if img, err = tarball.ImageFromPath(archivePath, &tag); err == nil {
+		return img, noop, e.checkArchivePlatform(archivePath, img)
+	}
+
+	e.config.Logger.Infof("%s is not a docker image archive (%v), reading it as an OCI layout", archivePath, dockerErr)
+	img, release, ociErr := e.imageFromOCILayoutArchive(archivePath)
+	if ociErr == nil {
+		return img, release, nil
+	}
+
+	return nil, noop, fmt.Errorf(
+		"reading %s as an image archive: not a docker archive (%w), not an OCI layout (%v)",
+		archivePath, dockerErr, ociErr,
+	)
+}
+
+// checkArchivePlatform refuses a docker save archive whose image config names
+// an OS or architecture other than the one this run targets. The OCI layout
+// path does the same through imageFromIndex. An archive whose config names
+// neither is accepted, since a save of an image built without that metadata is
+// legitimate and there is nothing to compare.
+func (e *Elemental) checkArchivePlatform(archivePath string, img ggcrv1.Image) error {
+	if e.config.Platform == nil {
+		return nil
+	}
+
+	cfg, err := img.ConfigFile()
+	if err != nil {
+		return fmt.Errorf("reading the image config of %s: %w", archivePath, err)
+	}
+
+	if (cfg.OS != "" && cfg.OS != e.config.Platform.OS) ||
+		(cfg.Architecture != "" && cfg.Architecture != e.config.Platform.GolangArch) {
+		return fmt.Errorf(
+			"%s holds an image for %s/%s, not for %s",
+			archivePath, cfg.OS, cfg.Architecture, e.platformName(),
+		)
+	}
+
+	return nil
+}
+
+// imageFromOCILayoutArchive unpacks an archive into a temporary directory and
+// reads the result as an OCI layout. The layout stays on disk until the
+// returned release is called, because that is where the image reads its layers
+// from.
+func (e *Elemental) imageFromOCILayoutArchive(archivePath string) (ggcrv1.Image, func(), error) {
+	noop := func() {}
+
+	tmpDir, err := fsutils.TempDir(e.config.Fs, "", "ocitar-extract")
+	if err != nil {
+		return nil, noop, fmt.Errorf("creating a temporary directory: %w", err)
+	}
+	release := func() { _ = e.config.Fs.RemoveAll(tmpDir) }
+
+	// tar and the layout reader both work on the real filesystem, so they need
+	// the path the configured filesystem maps this directory to.
+	extractDir, err := e.config.Fs.RawPath(tmpDir)
+	if err != nil {
+		release()
+		return nil, noop, fmt.Errorf("resolving %s: %w", tmpDir, err)
+	}
+
+	e.config.Logger.Infof("Extracting %s to %s", archivePath, extractDir)
+	if out, err := e.config.Runner.Run("tar", "-xf", archivePath, "-C", extractDir); err != nil {
+		release()
+		return nil, noop, fmt.Errorf("extracting %s: %w: %s", archivePath, err, string(out))
+	}
+
+	index, err := layout.ImageIndexFromPath(extractDir)
+	if err != nil {
+		release()
+		return nil, noop, err
+	}
+
+	img, err := e.imageFromIndex(index)
+	if err != nil {
+		release()
+		return nil, noop, err
+	}
+
+	return img, release, nil
+}
+
+// imageFromIndex picks the image to deploy out of an index. An index that
+// carries more than one image, as a multi-architecture save does, is resolved
+// by the platform this run targets.
+func (e *Elemental) imageFromIndex(index ggcrv1.ImageIndex) (ggcrv1.Image, error) {
+	manifest, err := index.IndexManifest()
+	if err != nil {
+		return nil, fmt.Errorf("reading the index manifest: %w", err)
+	}
+
+	var candidates []ggcrv1.Image
+	seen := map[string]struct{}{}
+	for _, descriptor := range manifest.Manifests {
+		// `docker save img:v1 img:latest` writes one entry per tag, both at
+		// the same digest. Resolving it twice would leave two candidates for
+		// one image and make the ambiguity error below fire on a layout that
+		// is not ambiguous.
+		digest := descriptor.Digest.String()
+		if _, repeat := seen[digest]; repeat {
+			continue
+		}
+		seen[digest] = struct{}{}
+
+		var img ggcrv1.Image
+
+		switch {
+		case descriptor.MediaType.IsIndex():
+			nested, err := index.ImageIndex(descriptor.Digest)
+			if err != nil {
+				return nil, fmt.Errorf("reading the nested index %s: %w", descriptor.Digest, err)
+			}
+			if img, err = e.imageFromIndex(nested); err != nil {
+				return nil, err
+			}
+		case descriptor.MediaType.IsImage():
+			if img, err = index.Image(descriptor.Digest); err != nil {
+				return nil, fmt.Errorf("reading the image %s: %w", descriptor.Digest, err)
+			}
+		default:
+			continue
+		}
+
+		if e.platformMatches(descriptor.Platform) {
+			return img, nil
+		}
+
+		// A descriptor that names a platform and does not match this run is
+		// not a fallback. Deploying it would fill the slot with a rootfs for
+		// the wrong architecture and report success, which is the failure
+		// this whole function exists to stop. Only a descriptor that says
+		// nothing about its platform stays a candidate.
+		if descriptor.Platform != nil {
+			continue
+		}
+
+		candidates = append(candidates, img)
+	}
+
+	switch len(candidates) {
+	case 0:
+		return nil, fmt.Errorf("the OCI layout holds no image for %s", e.platformName())
+	case 1:
+		return candidates[0], nil
+	default:
+		return nil, fmt.Errorf(
+			"the OCI layout holds %d images and none of them is built for %s",
+			len(candidates), e.platformName(),
+		)
+	}
+}
+
+// platformName is the platform this run targets, for an error message. A run
+// with no platform set is a programming error rather than a user one, so it
+// gets a word instead of an empty string.
+func (e *Elemental) platformName() string {
+	if e.config.Platform == nil {
+		return "the platform of this run"
+	}
+	return e.config.Platform.String()
+}
+
+// platformMatches reports whether a manifest descriptor names the platform this
+// run targets. A descriptor with no platform matches nothing: a save of a
+// single image usually omits it, and that case is covered by there being only
+// one candidate.
+func (e *Elemental) platformMatches(descriptorPlatform *ggcrv1.Platform) bool {
+	if descriptorPlatform == nil || e.config.Platform == nil {
+		return false
+	}
+
+	return descriptorPlatform.OS == e.config.Platform.OS &&
+		descriptorPlatform.Architecture == e.config.Platform.GolangArch
+}
+
+// applyImageToTarget unpacks the layers of an image onto target, dropping any
+// entry that sdkImage.Excluded matches against excludes.
+func (e *Elemental) applyImageToTarget(img ggcrv1.Image, target string, excludes ...string) error {
+	reader := mutate.Extract(img)
+	defer func() { _ = reader.Close() }()
+
+	if len(excludes) == 0 {
+		_, err := archive.Apply(context.Background(), target, reader)
+		return err
+	}
+
+	filter := archive.WithFilter(func(hdr *tar.Header) (bool, error) {
+		excluded, err := sdkImage.Excluded(hdr.Name, excludes...)
+		if err != nil {
+			return false, err
+		}
+		if excluded {
+			e.config.Logger.Debugf("Excluding file from extraction: %s", hdr.Name)
+			return false, nil
+		}
+		return true, nil
+	})
+
+	_, err := archive.Apply(context.Background(), target, reader, filter)
+	return err
+}
+
+// CopyCloudConfig will check if there is a cloud init in the config and store it on the target.
+// Files are named 9<index>_custom.yaml with the index zero-padded to the width
+// of the highest one, so they sort in list order and the last entry, the
+// launch cloud-config, is applied last. Up to ten entries keep 90..99.
 func (e *Elemental) CopyCloudConfig(cloudInit []string) (err error) {
 	e.config.Logger.Infof("List of cloud inits to copy: %+v\n", cloudInit)
+	width := len(strconv.Itoa(len(cloudInit) - 1))
 	for i, ci := range cloudInit {
-		customConfig := filepath.Join(cnst.OEMDir, fmt.Sprintf("9%d_custom.yaml", i))
+		customConfig := filepath.Join(cnst.OEMDir, fmt.Sprintf("9%0*d_custom.yaml", width, i))
 		e.config.Logger.Infof("Starting copying cloud config file %s to %s", ci, customConfig)
 		err = utils.GetSource(e.config, ci, customConfig)
 		if err != nil {
@@ -691,6 +1059,21 @@ func (e *Elemental) GetIso(iso string) (tmpDir string, err error) {
 	return tmpDir, err
 }
 
+// UnmountIso unmounts the rootfs and the ISO that GetIso mounted in tmpDir, in that order.
+// A failed unmount does not stop the next one, and every error is returned.
+func (e *Elemental) UnmountIso(tmpDir string) error {
+	var errs []error
+	for _, mnt := range []string{filepath.Join(tmpDir, "rootfs"), filepath.Join(tmpDir, "iso")} {
+		if notMnt, _ := e.config.Mounter.IsLikelyNotMountPoint(mnt); notMnt {
+			continue
+		}
+		if err := e.config.Mounter.Unmount(mnt); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // UpdateSourcesFormDownloadedISO checks a downaloaded and mounted ISO in workDir and updates the active and recovery image
 // descriptions to use the squashed rootfs from the downloaded ISO.
 func (e Elemental) UpdateSourcesFormDownloadedISO(workDir string, activeImg *sdkImages.Image, recoveryImg *sdkImages.Image) error {
@@ -765,9 +1148,23 @@ func (e Elemental) FindKernelInitrd(rootDir string) (kernel string, initrd strin
 	return kernel, initrd, nil
 }
 
-// DeactivateDevice deactivates unmounted the block devices present within the system.
+// DeactivateDevices deactivates unmounted the block devices present within the system.
 // Useful to deactivate LVM volumes, if any, related to the target device.
-func (e Elemental) DeactivateDevices() error {
+//
+// A device-mapper target (a multipath map, for example) is the one device that
+// must stay: blkdeactivate removes every map it can, the target included, and
+// the install would then stop at a disk that no longer exists. For such a target
+// only the partition maps of an earlier install are removed.
+func (e Elemental) DeactivateDevices(target string) error {
+	if target != "" && isDeviceMapper(target) {
+		e.config.Logger.Infof("%s is a device-mapper disk, not running blkdeactivate as it would remove it", target)
+		out, err := e.config.Runner.Run("kpartx", "-d", target)
+		if err != nil {
+			// Nothing to remove on a blank disk; a busy partition shows up when partitioning.
+			e.config.Logger.Debugf("kpartx -d %s: %s: %s", target, err, string(out))
+		}
+		return nil
+	}
 	out, err := e.config.Runner.Run(
 		"blkdeactivate", "--lvmoptions", "retry,wholevg",
 		"--dmoptions", "force,retry", "--errors",

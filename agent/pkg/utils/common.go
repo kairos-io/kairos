@@ -245,10 +245,13 @@ func Shutdown(runner sdkRunner.Runner, delay time.Duration) error {
 // CosignVerify runs a cosign validation for the give image and given public key. If no
 // key is provided then it attempts a keyless validation (experimental feature).
 func CosignVerify(fs sdkFs.KairosFS, runner sdkRunner.Runner, image string, publicKey string) (string, error) {
-	args := []string{}
+	// "verify" is a subcommand, not an implied default: cosign with a bare
+	// image argument exits with "unknown command". The key flag is "--key";
+	// "-key" is read as the shorthand cluster -k -e -y, which cosign rejects.
+	args := []string{"verify"}
 
 	if publicKey != "" {
-		args = append(args, "-key", publicKey)
+		args = append(args, "--key", publicKey)
 	} else {
 		os.Setenv("COSIGN_EXPERIMENTAL", "1")
 		defer os.Unsetenv("COSIGN_EXPERIMENTAL")
@@ -626,12 +629,21 @@ func SystemdBootConfWriter(fs sdkFs.KairosFS, filePath string, conf map[string]s
 
 // CheckFailedInstallation checks if the state file if present, and if it is, it will return true and the error with the file content indicating why we should abort the installation
 func CheckFailedInstallation(stateFile string) (bool, error) {
+	return checkFailSentinel(stateFile, "installation")
+}
+
+// CheckFailedUpgrade checks if the state file is present, and if it is, it will return true and the error with the file content indicating why we should abort the upgrade
+func CheckFailedUpgrade(stateFile string) (bool, error) {
+	return checkFailSentinel(stateFile, "upgrade")
+}
+
+func checkFailSentinel(stateFile, operation string) (bool, error) {
 	if _, err := os.Stat(stateFile); err == nil {
 		content, err := os.ReadFile(stateFile)
 		if err != nil {
 			return true, err
 		}
-		return true, fmt.Errorf("installation failed: %s", string(content))
+		return true, fmt.Errorf("%s failed: %s", operation, string(content))
 	}
 	return false, nil
 }

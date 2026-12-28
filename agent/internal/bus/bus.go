@@ -63,9 +63,9 @@ func (b *Bus) HasRegisteredPlugins() bool {
 	return len(b.Plugins) > 0
 }
 
-// Publish sends the event to every registered provider and returns the first
-// failure it meets: the publishing error, or the errors the providers
-// themselves reported.
+// Publish sends the event to every registered provider and returns the
+// publishing error, if any, joined with the errors the providers themselves
+// reported.
 //
 // A provider that fails must not end the process: that would skip every other
 // provider and every deferred cleanup the caller has in flight, in the middle
@@ -80,14 +80,11 @@ func (b *Bus) Publish(event pluggable.EventType, obj interface{}) (*pluggable.Ma
 	b.mu.Unlock()
 
 	m, err := b.Manager.Publish(event, obj)
-	if err != nil {
-		return m, err
-	}
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	return m, errors.Join(b.providerErrs...)
+	return m, errors.Join(append([]error{err}, b.providerErrs...)...)
 }
 
 // Initialize loads the providers found in paths, or in the default provider
