@@ -226,6 +226,22 @@ var _ = Describe("Rolling batches", func() {
 		Expect(body["nodeIDs"]).To(ConsistOf(agents[1].id))
 	})
 
+	It("rejects a batch over a node with a single-node upgrade in flight", func() {
+		online(2)
+		resp := adminPost(testServerURL, "/api/v1/nodes/"+agents[1].id+"/commands", testAdminPassword,
+			map[string]any{"command": "upgrade", "args": map[string]string{"source": "oci:example"}})
+		Expect(resp.StatusCode).To(Equal(http.StatusCreated))
+		resp.Body.Close()
+
+		resp = adminPost(testServerURL, "/api/v1/groups/"+groupID+"/commands", testAdminPassword,
+			map[string]any{"command": "reboot"})
+
+		Expect(resp.StatusCode).To(Equal(http.StatusConflict))
+		var body map[string]any
+		decodeJSON(resp, &body)
+		Expect(body["nodeIDs"]).To(ConsistOf(agents[1].id))
+	})
+
 	Describe("a reboot batch", func() {
 		var first, batchID string
 

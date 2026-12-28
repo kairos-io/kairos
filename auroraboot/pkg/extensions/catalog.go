@@ -24,7 +24,7 @@ const rawMediaType types.MediaType = "application/vnd.kairos.sysext.raw"
 // configures none of its own: the hadron-layers index Kairos publishes, which
 // is also the default the agent reads on the node. A build that wants another
 // index states it, and then this one is not consulted at all.
-const DefaultCatalog = "https://kairos-io.github.io/hadron-layers/releases.json"
+const DefaultCatalog = "https://hadron-linux.io/layers/releases.json"
 
 var requestPart = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]*$`)
 
@@ -114,11 +114,16 @@ func ParseRequests(values []string) ([]Request, error) {
 
 // Materialize resolves requests and writes their raw images to destination.
 //
+// host is the system the images are for, the kernel and Hadron version of the
+// base image: a bare name resolves to the newest tag that fits it, and a
+// version that does not fit is an error before anything is pulled. The zero
+// Host filters nothing.
+//
 // The catalogs are searched in order, so the first one publishing a name wins
 // and an operator can put their own index ahead of the default one. A
 // FileScheme request names an image that is already on disk and is copied
 // instead, so a build made up of those alone reads no catalog at all.
-func Materialize(ctx context.Context, catalogSources []string, requests []Request, architecture string, destination string, insecure bool) ([]string, error) {
+func Materialize(ctx context.Context, catalogSources []string, requests []Request, architecture string, host sdkextensions.Host, destination string, insecure bool) ([]string, error) {
 	if len(requests) == 0 {
 		return nil, nil
 	}
@@ -168,11 +173,16 @@ func Materialize(ctx context.Context, catalogSources []string, requests []Reques
 
 	var catalogs sdkextensions.Catalogs
 	if fromCatalog {
-		loaded, err := loadCatalogs(ctx, catalogSources)
+		loaded, err := LoadCatalogs(ctx, catalogSources)
 		if err != nil {
 			return nil, err
 		}
 		catalogs = loaded
+		// Resolve everything before the first image is pulled, so an
+		// extension that does not fit the base fails the build at once.
+		if err := CheckRequests(catalogs, requests, architecture, host); err != nil {
+			return nil, err
+		}
 	}
 
 	if err := os.MkdirAll(destination, 0o755); err != nil {
@@ -205,7 +215,7 @@ func Materialize(ctx context.Context, catalogSources []string, requests []Reques
 
 		// Shadowed repositories are the later catalogs publishing the same
 		// name, which a build does not act on: the first one already won.
-		resolved, _, resolveErr := catalogs.Resolve(request.Name, request.Version, architecture)
+		resolved, _, resolveErr := catalogs.Resolve(request.Name, request.Version, architecture, host)
 		if resolveErr != nil {
 			return nil, fmt.Errorf("resolve extension %q: %w", request.Name, resolveErr)
 		}
@@ -275,10 +285,27 @@ func Catalogs(sources []string) []string {
 	return sources
 }
 
-// loadCatalogs reads every configured catalog, in the order given. A build
+// CheckRequests resolves every catalog request against catalogs for host
+// without pulling anything, and reports the first one that cannot be
+// resolved: an unknown name, a version the catalogs do not publish, one that
+// does not fit the host, or no image for the architecture. A request for a
+// local image is not checked, it names no catalog entry.
+func CheckRequests(catalogs sdkextensions.Catalogs, requests []Request, architecture string, host sdkextensions.Host) error {
+	for _, request := range requests {
+		if _, isFile := request.FilePath(); isFile {
+			continue
+		}
+		if _, _, err := catalogs.Resolve(request.Name, request.Version, architecture, host); err != nil {
+			return fmt.Errorf("resolve extension %q: %w", request.Name, err)
+		}
+	}
+	return nil
+}
+
+// LoadCatalogs reads every configured catalog, in the order given. A build
 // states the catalogs it wants, so one that cannot be read is an error rather
 // than a catalog to skip.
-func loadCatalogs(ctx context.Context, sources []string) (sdkextensions.Catalogs, error) {
+func LoadCatalogs(ctx context.Context, sources []string) (sdkextensions.Catalogs, error) {
 	sources = Catalogs(sources)
 	catalogs := make(sdkextensions.Catalogs, 0, len(sources))
 	for _, source := range sources {
@@ -294,6 +321,11 @@ func loadCatalogs(ctx context.Context, sources []string) (sdkextensions.Catalogs
 // openCatalogSource is the seam tests use to see which source a build asked
 // for without reaching the network.
 var openCatalogSource = openCatalog
+
+// LoadCatalog reads one catalog from an http(s) URL or a file.
+func LoadCatalog(ctx context.Context, source string) (sdkextensions.Catalog, error) {
+	return loadCatalog(ctx, source)
+}
 
 func loadCatalog(ctx context.Context, source string) (sdkextensions.Catalog, error) {
 	reader, err := openCatalogSource(ctx, source)

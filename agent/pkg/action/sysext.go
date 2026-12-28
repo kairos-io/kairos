@@ -381,13 +381,14 @@ func InstallExtension(cfg *sdkConfig.Config, uri, extType string) error {
 	return installer.Install(cfg, uri, target)
 }
 
-// InstallCatalogExtension resolves and installs a system extension from a catalog.
-func InstallCatalogExtension(cfg *sdkConfig.Config, reader io.Reader, name, version, architecture string) (extensions.Resolved, error) {
+// InstallCatalogExtension resolves and installs a system extension from a
+// catalog, picking the tag that fits host.
+func InstallCatalogExtension(cfg *sdkConfig.Config, reader io.Reader, name, version, architecture string, host extensions.Host) (extensions.Resolved, error) {
 	catalog, err := extensions.Parse(reader)
 	if err != nil {
 		return extensions.Resolved{}, err
 	}
-	resolved, err := catalog.Resolve(name, version, architecture)
+	resolved, err := catalog.Resolve(name, version, architecture, host)
 	if err != nil {
 		return extensions.Resolved{}, err
 	}

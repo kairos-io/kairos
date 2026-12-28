@@ -436,7 +436,6 @@ func (h *AgentHandler) sendPendingCommands(nodeID string, conn *wsConn) {
 		if !claimed {
 			continue
 		}
-		store.MarkResetDelivered(ctx, h.Nodes, cmd)
 
 		cmdMsg := commandData{
 			ID:      cmd.ID,
@@ -446,19 +445,31 @@ func (h *AgentHandler) sendPendingCommands(nodeID string, conn *wsConn) {
 		data, err := json.Marshal(cmdMsg)
 		if err != nil {
 			log.Printf("ws: failed to marshal command %s: %v", cmd.ID, err)
+			h.releaseClaim(ctx, cmd.ID)
 			continue
 		}
 		msg := wsMessage{Type: "command", Data: data}
 		msgBytes, err := json.Marshal(msg)
 		if err != nil {
 			log.Printf("ws: failed to marshal ws message for command %s: %v", cmd.ID, err)
+			h.releaseClaim(ctx, cmd.ID)
 			continue
 		}
 
 		if err := conn.writeMessage(websocket.TextMessage, msgBytes); err != nil {
 			log.Printf("ws: failed to send pending command %s to node %s: %v", cmd.ID, nodeID, err)
+			h.releaseClaim(ctx, cmd.ID)
 			break
 		}
+		store.MarkResetDelivered(ctx, h.Nodes, cmd)
+	}
+}
+
+// releaseClaim puts a claimed command that never reached the node back to
+// Pending, so the next poll or reconnect delivers it.
+func (h *AgentHandler) releaseClaim(ctx context.Context, id string) {
+	if _, err := h.Commands.ReleaseClaim(ctx, id); err != nil {
+		log.Printf("ws: failed to release claim on command %s: %v", id, err)
 	}
 }
 

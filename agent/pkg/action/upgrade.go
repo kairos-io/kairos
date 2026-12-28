@@ -167,6 +167,11 @@ func (u *UpgradeAction) Run() (err error) {
 		return err
 	}
 
+	if toFail, err := utils.CheckFailedUpgrade(constants.FailUpgradeFileSentinel); toFail {
+		u.Error("Aborting upgrade: %s", err)
+		return err
+	}
+
 	u.Info("deploying image %s to %s", upgradeImg.Source.Value(), upgradeImg.File)
 	_, err = e.DeployImage(&upgradeImg, true, u.spec.ExcludedPaths...)
 	if err != nil {

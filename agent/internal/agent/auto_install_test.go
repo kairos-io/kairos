@@ -198,6 +198,7 @@ var _ = Describe("agent.install on unattended installs", func() {
 			Expect(err).ToNot(HaveOccurred())
 			Expect(string(sent)).To(HavePrefix(string(events.EventInstall) + "\n"))
 			Expect(string(sent)).To(ContainSubstring("/dev/fromconfig"))
+			Expect(string(sent)).To(ContainSubstring(`\"type\":\"auto\"`))
 
 			Expect(*got).ToNot(BeNil())
 			Expect((*got).Install.Device).To(Equal("/dev/fromprovider"))
@@ -294,10 +295,24 @@ var _ = Describe("agent.install on unattended installs", func() {
 			sent, err := os.ReadFile(received)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(string(sent)).To(HavePrefix(string(events.EventInstall) + "\n"))
+			Expect(string(sent)).To(ContainSubstring(`\"type\":\"manual\"`))
 
 			Expect(*got).ToNot(BeNil())
 			Expect((*got).Install.Device).To(Equal("/dev/fromprovider"))
 			Expect((*got).Debug).To(BeTrue())
+		})
+
+		It("tells the providers the install is interactive when the installer started it", func() {
+			fakeInstallProvider(providerDir, received, map[string]string{})
+			bus.Manager.Initialize(providerDir)
+			stubInstall()
+			GinkgoT().Setenv(events.EnvInstallType, events.InstallTypeInteractive)
+
+			Expect(ManualInstall(configFile, "", "", false, false, false, false, false)).To(Succeed())
+
+			sent, err := os.ReadFile(received)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(string(sent)).To(ContainSubstring(`\"type\":\"interactive\"`))
 		})
 
 		It("installs the scanned config unchanged when there are no providers", func() {

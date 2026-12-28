@@ -79,6 +79,7 @@ const (
 	RunningStateDir              = "/run/initramfs/cos-state" // TODO: converge this constant with StateDir/RecoveryDir in dracut module from cos-toolkit
 	RunningRecoveryStateDir      = "/run/initramfs/isoscan"   // TODO: converge this constant with StateDir/RecoveryDir in dracut module from cos-toolkit
 	FailInstallationFileSentinel = "/run/cos/fail_installation"
+	FailUpgradeFileSentinel      = "/run/cos/fail_upgrade"
 	ActiveImgName                = "active"
 	PassiveImgName               = "passive"
 	RecoveryImgName              = "recovery"
@@ -132,6 +133,13 @@ const (
 	Rsync       = "rsync"
 
 	UkiEfiDir = "/efi"
+	// UkiUpgradeStagingDir is the directory on the EFI partition where an
+	// upgrade source is unpacked until it has been checked. Its name starts
+	// with a dot so that nothing reads it as a boot entry.
+	UkiUpgradeStagingDir = ".kairos-upgrade-staging"
+	// UkiUpgradeBackupDir holds the files an upgrade replaces until it has
+	// replaced them all, so that a failure part way can put them back.
+	UkiUpgradeBackupDir = ".kairos-upgrade-backup"
 
 	// Upgrade-finalize handoff constants. See the block comment on
 	// UpgradeAction.handoffFinalizeToTarget for the shape of the handoff.

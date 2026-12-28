@@ -1133,7 +1133,7 @@ func NewUkiUpgradeSpec(cfg *sdkConfig.Config) (*spec.UpgradeUkiSpec, error) {
 	// sizes, which are also in MiB.
 	var stat unix.Statfs_t
 	_ = unix.Statfs(spec.EfiPartition.MountPoint, &stat)
-	freeSize := stat.Bfree * uint64(stat.Bsize) / 1024 / 1024
+	freeSize := stat.Bfree*uint64(stat.Bsize)/1024/1024 + staleUpgradeStagingMiB(spec.EfiPartition.MountPoint)
 	cfg.Logger.Debugf("Partition on mountpoint %s has %dMiB free", spec.EfiPartition.MountPoint, freeSize)
 	// Check if the source is over the free size
 	if spec.Active.Size > uint(freeSize) {

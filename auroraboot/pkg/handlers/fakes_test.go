@@ -274,6 +274,22 @@ func (f *fakeNodeStore) AdvanceReset(_ context.Context, nodeID string, fromState
 	}
 	return false, nil
 }
+func (f *fakeNodeStore) RecordAttestation(_ context.Context, nodeID string, att store.NodeAttestation) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, n := range f.nodes {
+		if n.ID != nodeID {
+			continue
+		}
+		if n.TPMHash != "" && n.TPMHash != att.TPMHash {
+			return false, nil
+		}
+		att.ApplyTo(n)
+		return true, nil
+	}
+	return false, nil
+}
+
 func (f *fakeNodeStore) StampResetProgress(_ context.Context, nodeID string) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -469,6 +485,19 @@ func (f *fakeCommandStore) ClaimForDelivery(_ context.Context, id string) (bool,
 	for _, cmd := range f.cmds {
 		if cmd.ID == id && cmd.Phase == store.CommandPending && !commandExpired(cmd) {
 			cmd.Phase = store.CommandDelivered
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (f *fakeCommandStore) ReleaseClaim(_ context.Context, id string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, cmd := range f.cmds {
+		if cmd.ID == id && cmd.Phase == store.CommandDelivered {
+			cmd.Phase = store.CommandPending
+			cmd.DeliveredAt = nil
 			return true, nil
 		}
 	}
