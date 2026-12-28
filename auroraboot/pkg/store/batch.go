@@ -127,6 +127,10 @@ type BatchStore interface {
 	List(ctx context.Context, f BatchFilter) ([]*CommandBatch, int, error)
 	// BusyNodes returns the IDs among nodeIDs that have a row in a non-final state.
 	BusyNodes(ctx context.Context, nodeIDs []string) ([]string, error)
+	// RebootingNodes returns the IDs among nodeIDs that have an upgrade, reset
+	// or reboot command Pending, Delivered or Running and not expired at now,
+	// or an upgrade pending or a reset pending or in-progress.
+	RebootingNodes(ctx context.Context, nodeIDs []string, now time.Time) ([]string, error)
 	// Advance brings one batch up to date at now and returns the commands it
 	// created, for the caller to push after the transaction committed.
 	Advance(ctx context.Context, batchID string, now time.Time) ([]*NodeCommand, error)

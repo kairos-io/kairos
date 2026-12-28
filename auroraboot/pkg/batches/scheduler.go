@@ -35,7 +35,9 @@ type StartRequest struct {
 	RebootTimeoutSeconds int // > 0
 }
 
-// ErrNodesBusy lists nodes that are already in a batch that has not finished with them.
+// ErrNodesBusy lists nodes that are already in a batch that has not finished
+// with them or, when a batch starts, that have an upgrade, reset or reboot in
+// flight.
 type ErrNodesBusy struct{ NodeIDs []string }
 
 func (e *ErrNodesBusy) Error() string {
@@ -104,6 +106,10 @@ func (s *Scheduler) Start(ctx context.Context, req StartRequest) (*store.Command
 		s.startMu.Unlock()
 		return nil, err
 	}
+	if err := s.checkNotRebooting(ctx, ids); err != nil {
+		s.startMu.Unlock()
+		return nil, err
+	}
 
 	b := &store.CommandBatch{
 		ID:                   uuid.NewString(),
@@ -146,6 +152,21 @@ func (s *Scheduler) checkIdle(ctx context.Context, nodeIDs []string) error {
 	busy, err := s.store.BusyNodes(ctx, nodeIDs)
 	if err != nil {
 		return fmt.Errorf("checking busy nodes: %w", err)
+	}
+	if len(busy) > 0 {
+		return &ErrNodesBusy{NodeIDs: busy}
+	}
+	return nil
+}
+
+// checkNotRebooting returns *ErrNodesBusy when one of nodeIDs has an
+// upgrade, reset or reboot in flight outside a batch. A batch settles a node
+// from the lifecycle state such a command shares, so it must not start over
+// one. Callers hold startMu.
+func (s *Scheduler) checkNotRebooting(ctx context.Context, nodeIDs []string) error {
+	busy, err := s.store.RebootingNodes(ctx, nodeIDs, s.clock())
+	if err != nil {
+		return fmt.Errorf("checking rebooting nodes: %w", err)
 	}
 	if len(busy) > 0 {
 		return &ErrNodesBusy{NodeIDs: busy}

@@ -64,7 +64,7 @@ func (i *InstallAction) Run() (err error) {
 	} else {
 		// Deactivate any active volume on target
 		progress.EmitStep(agentrun.StepPartition)
-		err = e.DeactivateDevices()
+		err = e.DeactivateDevices(i.spec.Target)
 		if err != nil {
 			i.cfg.Logger.Errorf("deactivating devices: %s", err.Error())
 			return err

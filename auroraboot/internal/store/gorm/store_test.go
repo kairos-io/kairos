@@ -567,6 +567,52 @@ var _ = Describe("Gorm Store", func() {
 			Expect(wins).To(Equal(1))
 		})
 
+		It("releases a claim back to Pending so the command is delivered again", func() {
+			cmd := &store.NodeCommand{ManagedNodeID: node.ID, Command: store.CmdExec}
+			Expect(s.CommandCreate(ctx, cmd)).To(Succeed())
+			claimed, err := s.ClaimForDelivery(ctx, cmd.ID)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(claimed).To(BeTrue())
+
+			released, err := s.ReleaseClaim(ctx, cmd.ID)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(released).To(BeTrue())
+
+			found, err := s.CommandGetByID(ctx, cmd.ID)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(found.Phase).To(Equal(store.CommandPending))
+			Expect(found.DeliveredAt).To(BeNil())
+
+			pending, err := s.GetPending(ctx, node.ID)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(pending).To(HaveLen(1))
+			claimed, err = s.ClaimForDelivery(ctx, cmd.ID)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(claimed).To(BeTrue())
+		})
+
+		It("does not release a command that is not Delivered", func() {
+			for _, phase := range []string{store.CommandPending, store.CommandRunning, store.CommandCompleted, store.CommandFailed} {
+				cmd := &store.NodeCommand{ManagedNodeID: node.ID, Command: store.CmdExec}
+				Expect(s.CommandCreate(ctx, cmd)).To(Succeed())
+				if phase != store.CommandPending {
+					Expect(s.UpdateStatus(ctx, cmd.ID, phase, "")).To(Succeed())
+				}
+
+				released, err := s.ReleaseClaim(ctx, cmd.ID)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(released).To(BeFalse(), "phase %s", phase)
+
+				found, err := s.CommandGetByID(ctx, cmd.ID)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(found.Phase).To(Equal(phase))
+			}
+
+			released, err := s.ReleaseClaim(ctx, "no-such-command")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(released).To(BeFalse())
+		})
+
 		It("updates status to completed with result and completedAt", func() {
 			cmd := &store.NodeCommand{ManagedNodeID: node.ID, Command: store.CmdExec}
 			Expect(s.CommandCreate(ctx, cmd)).To(Succeed())

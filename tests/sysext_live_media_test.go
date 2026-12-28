@@ -215,5 +215,46 @@ users:
 				Expect(strings.TrimSpace(out)).To(BeEmpty())
 			})
 		})
+
+		// kairos-io/kairos#6399. Nodes enabled with an agent that wrote the link
+		// with an absolute target must keep merging: in the initramfs that
+		// target only exists under /sysroot.
+		It("merges an extension whose active link has an absolute target", func() {
+			_ = testInstall(`#cloud-config
+users:
+- name: "kairos"
+  passwd: "kairos"
+  groups:
+    - "admin"
+`, vm)
+
+			activeLink := "/var/lib/kairos/extensions/active/" + liveMediaExtension
+
+			By("rewriting the link the way an older agent wrote it", func() {
+				out, err := vm.Sudo("ln -sfn /var/lib/kairos/extensions/" + liveMediaExtension + " " + activeLink)
+				Expect(err).ToNot(HaveOccurred(), out)
+				out, err = vm.Sudo("readlink " + activeLink)
+				Expect(err).ToNot(HaveOccurred(), out)
+				Expect(strings.TrimSpace(out)).To(HavePrefix("/"))
+			})
+
+			By("rebooting", func() {
+				vm.Sudo("sync")
+				vm.Reboot()
+				vm.EventuallyConnects(1200)
+			})
+
+			By("running a command the extension provides", func() {
+				Eventually(func() string {
+					out, _ := vm.Sudo(mergedExtensionCommand)
+					return out
+				}, 5*time.Minute, 10*time.Second).Should(ContainSubstring(mergedExtensionOutput))
+			})
+
+			By("finding no validation warning in the initramfs journal", func() {
+				out, _ := vm.Sudo("journalctl -b -t immucore | grep 'does not pass validation'")
+				Expect(strings.TrimSpace(out)).To(BeEmpty())
+			})
+		})
 	})
 })

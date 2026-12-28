@@ -1,0 +1,25 @@
+# Jobs that hold `id-token: write` without signing or attesting anything.
+# scripts/check-workflow-slsa.py (rule 3) refuses every other such job. Each
+# entry needs the workflow file, the job and the reason. An entry for a job
+# that no longer needs it fails the check, so remove it with the job.
+- workflow: scorecards.yaml
+  job: analysis
+  reason: OpenSSF Scorecard publishes its results to the public API with the OIDC token (publish_results).
+- workflow: upload-cloud-images.yaml
+  job: check-gcp
+  reason: Logs in to Google Cloud with workload identity federation, which exchanges the OIDC token.
+- workflow: upload-cloud-images.yaml
+  job: upload-gcp
+  reason: Logs in to Google Cloud with workload identity federation, which exchanges the OIDC token.
+- workflow: upload-cloud-images.yaml
+  job: check-aws
+  reason: Assumes an AWS role with the OIDC token (configure-aws-credentials).
+- workflow: upload-cloud-images.yaml
+  job: upload-aws
+  reason: Assumes an AWS role with the OIDC token (configure-aws-credentials).
+- workflow: upload-cloud-images.yaml
+  job: check-azure
+  reason: Logs in to Azure with a federated credential, which exchanges the OIDC token.
+- workflow: upload-cloud-images.yaml
+  job: upload-azure
+  reason: Logs in to Azure with a federated credential, which exchanges the OIDC token.

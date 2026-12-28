@@ -146,6 +146,10 @@ lint-workflows-actions:
 # Python-free repo. Requires: pip install pyyaml.
 # ============================================================================
 
+.PHONY: test-rulesets
+test-rulesets:
+	@scripts/rulesets-check.sh
+
 .PHONY: verify-k8s-tag
 verify-k8s-tag:
 	@python3 .github/scripts/verify_k8s_tag.py

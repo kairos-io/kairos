@@ -9,6 +9,7 @@ import (
 	"github.com/kairos-io/kairos/auroraboot/pkg/constants"
 	"github.com/kairos-io/kairos/auroraboot/pkg/extensions"
 
+	sdkextensions "github.com/kairos-io/kairos/v4/sdk/extensions"
 	"github.com/kairos-io/kairos/v4/sdk/types/logger"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -34,12 +35,12 @@ var _ = Describe("catalog extensions", func() {
 		DeferCleanup(func() { materializeExtensions = original })
 		var got []string
 		called := false
-		materializeExtensions = func(_ context.Context, catalogs []string, _ []extensions.Request, _, _ string, _ bool) ([]string, error) {
+		materializeExtensions = func(_ context.Context, catalogs []string, _ []extensions.Request, _ string, _ sdkextensions.Host, _ string, _ bool) ([]string, error) {
 			called = true
 			got = catalogs
 			return nil, nil
 		}
-		Expect(stageExtensions(context.Background(), nil, []extensions.Request{{Name: "tool"}}, "amd64", tTempDir(), false)).To(Succeed())
+		Expect(stageExtensions(context.Background(), nil, []extensions.Request{{Name: "tool"}}, "amd64", sdkextensions.Host{}, tTempDir(), false)).To(Succeed())
 		Expect(called).To(BeTrue())
 		Expect(got).To(BeEmpty())
 	})
@@ -49,17 +50,18 @@ var _ = Describe("catalog extensions", func() {
 		DeferCleanup(func() { materializeExtensions = original })
 		stagedRoot := tTempDir()
 		called := false
-		materializeExtensions = func(_ context.Context, catalogs []string, requests []extensions.Request, arch, destination string, insecure bool) ([]string, error) {
+		materializeExtensions = func(_ context.Context, catalogs []string, requests []extensions.Request, arch string, host sdkextensions.Host, destination string, insecure bool) ([]string, error) {
 			called = true
 			Expect(catalogs).To(Equal([]string{"catalog.yaml"}))
 			Expect(requests).To(Equal([]extensions.Request{{Name: "tool", Version: "v2"}}))
 			Expect(arch).To(Equal("arm64"))
+			Expect(host).To(Equal(sdkextensions.Host{Kernel: "7.3.7", Hadron: "v0.7.0"}))
 			Expect(destination).To(Equal(stagedRoot))
 			Expect(insecure).To(BeTrue())
 			return []string{filepath.Join(destination, "tool.sysext.raw")}, nil
 		}
 
-		Expect(stageExtensions(context.Background(), []string{"catalog.yaml"}, []extensions.Request{{Name: "tool", Version: "v2"}}, "arm64", stagedRoot, true)).To(Succeed())
+		Expect(stageExtensions(context.Background(), []string{"catalog.yaml"}, []extensions.Request{{Name: "tool", Version: "v2"}}, "arm64", sdkextensions.Host{Kernel: "7.3.7", Hadron: "v0.7.0"}, stagedRoot, true)).To(Succeed())
 		Expect(called).To(BeTrue())
 	})
 })

@@ -32,6 +32,9 @@ func translateBuildOptions(id string, opts builder.BuildOptions) (buildv1alpha2.
 	if opts.Outputs.MAAS {
 		return buildv1alpha2.OSArtifactSpec{}, fmt.Errorf("%w: outputs.maas is not supported by the operator backend", builder.ErrInvalidBuildOptions)
 	}
+	if opts.Outputs.StandardInstaller {
+		return buildv1alpha2.OSArtifactSpec{}, fmt.Errorf("%w: outputs.standardInstaller is not supported by the operator backend", builder.ErrInvalidBuildOptions)
+	}
 	if len(opts.Extensions) > 0 {
 		return buildv1alpha2.OSArtifactSpec{}, fmt.Errorf("%w: extensions are not supported by the operator backend", builder.ErrInvalidBuildOptions)
 	}

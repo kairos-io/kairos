@@ -27,6 +27,7 @@ import (
 	"github.com/kairos-io/kairos/auroraboot/pkg/builder"
 	"github.com/kairos-io/kairos/auroraboot/pkg/extensions"
 	"github.com/kairos-io/kairos/auroraboot/pkg/store"
+	sdkextensions "github.com/kairos-io/kairos/v4/sdk/extensions"
 	"github.com/labstack/echo/v4"
 	"golang.org/x/sync/singleflight"
 	"gopkg.in/yaml.v3"
@@ -142,6 +143,14 @@ type createArtifactRequest struct {
 	// catalog must be an http or https URL.
 	Extensions         []string `json:"extensions,omitempty"`
 	ExtensionsCatalogs []string `json:"extensionsCatalogs,omitempty"`
+	// Kernel and HadronVersion are the kernel release and the Hadron version
+	// of the base image, when the client knows them (GET
+	// /api/v1/extension-catalog/compat reports them for a base image). They
+	// let the request fail up front if a named extension does not fit that
+	// host. Optional: the build reads the real values from the image either
+	// way, and uses those to pick the tag for a bare name.
+	Kernel        string `json:"kernel,omitempty"`
+	HadronVersion string `json:"hadronVersion,omitempty"`
 }
 
 type extensionHierarchiesReq struct {
@@ -167,6 +176,8 @@ type artifactOutputs struct {
 	MAAS        bool `json:"maas"`
 	FIPS        bool `json:"fips"`
 	TrustedBoot bool `json:"trustedBoot"`
+	// StandardInstaller adds the standard installer to the Trusted Boot ISO.
+	StandardInstaller bool `json:"standardInstaller"`
 }
 
 type signingConfig struct {
@@ -344,6 +355,14 @@ func (h *ArtifactHandler) Create(c echo.Context) error {
 		}
 	}
 
+	// An extension that cannot work on the base image is as much the
+	// operator's mistake as a bad name, so it is a 400 here too when the
+	// client says what the base is. A catalog that cannot be read now is left
+	// to the build, which reads it again and reports it.
+	if err := checkExtensionsFitHost(c.Request().Context(), req, parsedExtensions); err != nil {
+		return c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
+	}
+
 	// Mint the per-build upload token before we hand opts to the builder so
 	// the operator backend's exporter Secret carries a fresh token for every
 	// build, and the store record can validate the incoming PUT /upload.
@@ -407,6 +426,8 @@ func (h *ArtifactHandler) Create(c echo.Context) error {
 		MAAS:        req.Outputs.MAAS,
 		FIPS:        req.Outputs.FIPS,
 		TrustedBoot: req.Outputs.TrustedBoot,
+
+		StandardInstaller: req.Outputs.StandardInstaller,
 	}
 	opts.Signing = builder.SigningOptions{
 		UKISecureBootKey:  ukiSBKey,
@@ -518,6 +539,7 @@ func (h *ArtifactHandler) Create(c echo.Context) error {
 			Netboot:                 req.Outputs.Netboot,
 			FIPS:                    req.Outputs.FIPS,
 			TrustedBoot:             req.Outputs.TrustedBoot,
+			StandardInstaller:       req.Outputs.StandardInstaller,
 			Arch:                    req.Arch,
 			Variant:                 req.Variant,
 			AllowInsecureRegistries: req.AllowInsecureRegistries,
@@ -2054,4 +2076,22 @@ func (h *ArtifactHandler) ResolveBundle(c echo.Context) error {
 		})
 	}
 	return c.JSON(http.StatusOK, out)
+}
+
+// checkExtensionsFitHost resolves the requested catalog extensions for the
+// host the request states, so a version that does not fit it is refused before
+// a build starts. It checks nothing when the request names no host or no
+// architecture, or when the catalogs cannot be read.
+func checkExtensionsFitHost(ctx context.Context, req createArtifactRequest, requests []extensions.Request) error {
+	host := sdkextensions.Host{Kernel: strings.TrimSpace(req.Kernel), Hadron: strings.TrimSpace(req.HadronVersion)}
+	if len(requests) == 0 || host == (sdkextensions.Host{}) || req.Arch == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	catalogs, err := extensions.LoadCatalogs(ctx, req.ExtensionsCatalogs)
+	if err != nil {
+		return nil
+	}
+	return extensions.CheckRequests(catalogs, requests, req.Arch, host)
 }

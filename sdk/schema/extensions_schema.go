@@ -9,7 +9,7 @@ import (
 // resolved against, and whether an extension has to be signed to be merged.
 type ExtensionsSchema struct {
 	_                struct{} `title:"Kairos Schema: Extensions block" description:"Node-wide settings for system and configuration extensions."`
-	Catalogs         []string `json:"catalogs,omitempty" description:"Extension indexes a bare extension name is resolved against, searched in order: the first catalog publishing the name wins. Replaces the built-in default when set." examples:"[\"https://kairos-io.github.io/hadron-layers/releases.json\"]"`
+	Catalogs         []string `json:"catalogs,omitempty" description:"Extension indexes a bare extension name is resolved against, searched in order: the first catalog publishing the name wins. Replaces the built-in default when set." examples:"[\"https://hadron-linux.io/layers/releases.json\"]"`
 	IgnoreSignatures bool     `json:"ignore_signatures,omitempty" description:"Merge extensions that carry no signature systemd can verify. Off by default: under Trusted Boot an unsigned extension is refused, which is the point of Trusted Boot."`
 }
 

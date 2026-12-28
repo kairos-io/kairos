@@ -11,6 +11,7 @@ import (
 
 	"github.com/kairos-io/kairos/v4/agent/tests/mocks"
 	"github.com/kairos-io/kairos/v4/sdk/collector"
+	sdkextensions "github.com/kairos-io/kairos/v4/sdk/extensions"
 	sdkConfig "github.com/kairos-io/kairos/v4/sdk/types/config"
 	extensiontypes "github.com/kairos-io/kairos/v4/sdk/types/extensions"
 	"github.com/kairos-io/kairos/v4/sdk/types/logger"
@@ -28,23 +29,24 @@ import (
 var _ = Describe("materializeISOExtensions", func() {
 	It("does nothing when no extensions are configured", func() {
 		called := false
-		materializeExtensionArtifacts = func(context.Context, []string, []extensions.Request, string, string, bool) ([]string, error) {
+		materializeExtensionArtifacts = func(context.Context, []string, []extensions.Request, string, sdkextensions.Host, string, bool) ([]string, error) {
 			called = true
 			return nil, nil
 		}
 		DeferCleanup(func() { materializeExtensionArtifacts = extensions.Materialize })
 
-		Expect(materializeISOExtensions(context.Background(), schema.ISO{}, "amd64", "/unused", false)).To(Succeed())
+		Expect(materializeISOExtensions(context.Background(), schema.ISO{}, "amd64", sdkextensions.Host{}, "/unused", false)).To(Succeed())
 		Expect(called).To(BeFalse())
 	})
 
 	It("uses the target architecture and ISO root directory", func() {
 		tmp := GinkgoT().TempDir()
 		requests := []extensions.Request{{Name: "foo", Version: "v1"}}
-		materializeExtensionArtifacts = func(_ context.Context, catalogs []string, got []extensions.Request, arch, destination string, insecure bool) ([]string, error) {
+		materializeExtensionArtifacts = func(_ context.Context, catalogs []string, got []extensions.Request, arch string, host sdkextensions.Host, destination string, insecure bool) ([]string, error) {
 			Expect(catalogs).To(Equal([]string{"catalog.yaml"}))
 			Expect(got).To(Equal(requests))
 			Expect(arch).To(Equal("arm64"))
+			Expect(host).To(Equal(sdkextensions.Host{Kernel: "7.3.7", Hadron: "v0.7.0"}))
 			Expect(destination).To(Equal(tmp))
 			Expect(insecure).To(BeTrue())
 			path := filepath.Join(destination, "foo.sysext.raw")
@@ -53,7 +55,7 @@ var _ = Describe("materializeISOExtensions", func() {
 		DeferCleanup(func() { materializeExtensionArtifacts = extensions.Materialize })
 
 		iso := schema.ISO{ExtensionsCatalogs: []string{"catalog.yaml"}, Extensions: requests}
-		Expect(materializeISOExtensions(context.Background(), iso, "arm64", tmp, true)).To(Succeed())
+		Expect(materializeISOExtensions(context.Background(), iso, "arm64", sdkextensions.Host{Kernel: "7.3.7", Hadron: "v0.7.0"}, tmp, true)).To(Succeed())
 		Expect(filepath.Join(tmp, "foo.sysext.raw")).To(BeAnExistingFile())
 	})
 
@@ -62,7 +64,7 @@ var _ = Describe("materializeISOExtensions", func() {
 	// declares, so without this declaration the node boots with no extension.
 	It("declares every materialized extension under install.extensions", func() {
 		tmp := GinkgoT().TempDir()
-		materializeExtensionArtifacts = func(_ context.Context, _ []string, _ []extensions.Request, _, destination string, _ bool) ([]string, error) {
+		materializeExtensionArtifacts = func(_ context.Context, _ []string, _ []extensions.Request, _ string, _ sdkextensions.Host, destination string, _ bool) ([]string, error) {
 			return []string{
 				filepath.Join(destination, "tailscale.sysext.raw"),
 				filepath.Join(destination, "drbd.sysext.raw"),
@@ -71,7 +73,7 @@ var _ = Describe("materializeISOExtensions", func() {
 		DeferCleanup(func() { materializeExtensionArtifacts = extensions.Materialize })
 
 		iso := schema.ISO{Extensions: []extensions.Request{{Name: "tailscale"}, {Name: "drbd"}}}
-		Expect(materializeISOExtensions(context.Background(), iso, "amd64", tmp, false)).To(Succeed())
+		Expect(materializeISOExtensions(context.Background(), iso, "amd64", sdkextensions.Host{}, tmp, false)).To(Succeed())
 
 		declaration, err := os.ReadFile(filepath.Join(tmp, isoExtensionsConfig))
 		Expect(err).ToNot(HaveOccurred())
@@ -98,13 +100,13 @@ var _ = Describe("materializeISOExtensions", func() {
 		tmp := GinkgoT().TempDir()
 		Expect(os.WriteFile(filepath.Join(tmp, "config.yaml"),
 			[]byte("#cloud-config\ninstall:\n  auto: true\n  extensions:\n    - name: fwupd\n"), 0o644)).To(Succeed())
-		materializeExtensionArtifacts = func(_ context.Context, _ []string, _ []extensions.Request, _, destination string, _ bool) ([]string, error) {
+		materializeExtensionArtifacts = func(_ context.Context, _ []string, _ []extensions.Request, _ string, _ sdkextensions.Host, destination string, _ bool) ([]string, error) {
 			return []string{filepath.Join(destination, "tailscale.sysext.raw")}, nil
 		}
 		DeferCleanup(func() { materializeExtensionArtifacts = extensions.Materialize })
 
 		iso := schema.ISO{Extensions: []extensions.Request{{Name: "tailscale"}}}
-		Expect(materializeISOExtensions(context.Background(), iso, "amd64", tmp, false)).To(Succeed())
+		Expect(materializeISOExtensions(context.Background(), iso, "amd64", sdkextensions.Host{}, tmp, false)).To(Succeed())
 
 		merged, err := collector.Scan(&collector.Options{ScanDir: []string{tmp}, NoLogs: true}, nil)
 		Expect(err).ToNot(HaveOccurred())
@@ -126,7 +128,7 @@ var _ = Describe("materializeISOExtensions", func() {
 
 	It("writes no declaration when no extensions are configured", func() {
 		tmp := GinkgoT().TempDir()
-		Expect(materializeISOExtensions(context.Background(), schema.ISO{}, "amd64", tmp, false)).To(Succeed())
+		Expect(materializeISOExtensions(context.Background(), schema.ISO{}, "amd64", sdkextensions.Host{}, tmp, false)).To(Succeed())
 		Expect(filepath.Join(tmp, isoExtensionsConfig)).ToNot(BeAnExistingFile())
 	})
 })
@@ -575,7 +577,7 @@ var _ = Describe("GenISO", func() {
 		Expect(os.WriteFile(ccPath, []byte("hostname: from-flag\n"), 0o600)).To(Succeed())
 
 		var recorded string
-		materializeExtensionArtifacts = func(_ context.Context, _ []string, _ []extensions.Request, _, destination string, _ bool) ([]string, error) {
+		materializeExtensionArtifacts = func(_ context.Context, _ []string, _ []extensions.Request, _ string, _ sdkextensions.Host, destination string, _ bool) ([]string, error) {
 			b, err := os.ReadFile(filepath.Join(destination, "config.yaml"))
 			Expect(err).ToNot(HaveOccurred())
 			recorded = string(b)
@@ -594,5 +596,36 @@ var _ = Describe("GenISO", func() {
 		Expect(err).To(MatchError(ContainSubstring("stop here")))
 		Expect(recorded).To(ContainSubstring("from-flag"))
 		Expect(recorded).ToNot(ContainSubstring("users-own"))
+	})
+
+	// An extension that is a kernel module only loads on the kernel it was
+	// built for, and the kernel that matters is the one in the rootfs the ISO
+	// is made from, not the build host's.
+	It("resolves the extensions for the kernel and Hadron version of the rootfs", func() {
+		dst := GinkgoT().TempDir()
+		src := GinkgoT().TempDir()
+		Expect(os.MkdirAll(filepath.Join(src, "etc"), 0o755)).To(Succeed())
+		Expect(os.WriteFile(filepath.Join(src, "etc", "os-release"), []byte("ID=hadron\nVERSION_ID=\"v0.7.0\"\n"), 0o644)).To(Succeed())
+		Expect(os.MkdirAll(filepath.Join(src, "usr", "lib", "modules", "7.3.5-hadron"), 0o755)).To(Succeed())
+		ccPath := filepath.Join(GinkgoT().TempDir(), "cc.yaml")
+		Expect(os.WriteFile(ccPath, []byte("hostname: probe\n"), 0o600)).To(Succeed())
+
+		var got sdkextensions.Host
+		materializeExtensionArtifacts = func(_ context.Context, _ []string, _ []extensions.Request, _ string, host sdkextensions.Host, _ string, _ bool) ([]string, error) {
+			got = host
+			return nil, errors.New("stop here")
+		}
+		DeferCleanup(func() { materializeExtensionArtifacts = extensions.Materialize })
+
+		iso := schema.ISO{OverrideName: "probe", Extensions: []extensions.Request{{Name: "drbd"}}}
+		err := GenISO(
+			func() string { return src },
+			func() string { return dst },
+			func() string { return ccPath },
+			iso, "amd64", false, nil,
+		)(context.Background())
+
+		Expect(err).To(MatchError(ContainSubstring("stop here")))
+		Expect(got).To(Equal(sdkextensions.Host{Kernel: "7.3.5-hadron", Hadron: "v0.7.0"}))
 	})
 })
