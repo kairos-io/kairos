@@ -169,7 +169,7 @@ jobs:
   # name keeps this ISO out of the `kairos-hadron-*` pattern of size-diff.
   sysext-artifact:
     needs: changes
-    if: needs.changes.outputs.kairos == 'true'
+    if: needs.changes.outputs.factory == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read

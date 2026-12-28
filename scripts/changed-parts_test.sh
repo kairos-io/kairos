@@ -45,6 +45,32 @@ check "web UI and a root workflow" "true true" auroraboot/ui/src/App.tsx .github
 check "web UI and root Markdown" "false true" auroraboot/ui/src/App.tsx README.md
 check "no files at all runs everything" "true true"
 
+# check_factory <name> <expected "factory"> <file>...
+check_factory() {
+  local name="$1" want="$2"
+  shift 2
+  local got
+  got="$(printf '%s\n' "$@" | "$SCRIPT" | sed -n 's/^factory=//p')"
+  if [ "$got" = "$want" ]; then
+    echo "ok   $name"
+    passed=$((passed + 1))
+  else
+    echo "FAIL $name: want '$want', got '$got'"
+    failed=$((failed + 1))
+  fi
+}
+
+check_factory "factory workflow only" true .github/workflows/reusable-factory.yaml
+check_factory "factory caller _build-iso.yaml" true .github/workflows/_build-iso.yaml
+check_factory "pr.yaml" true .github/workflows/pr.yaml
+check_factory "_changes.yaml" true .github/workflows/_changes.yaml
+check_factory "this script" true scripts/changed-parts.sh
+check_factory "agent Go file only" false agent/main.go
+check_factory "an unrelated workflow" false .github/workflows/release.yaml
+check_factory "Markdown only" false README.md
+check_factory "agent Go file and the factory" true agent/main.go .github/workflows/reusable-factory.yaml
+check_factory "no files at all runs everything" true
+
 # With a base commit the script lists the changed files itself, and it must see
 # both sides of a rename: moving a file out of auroraboot/ui/ into the docs
 # reaches AuroraBoot even though the destination is inert. The expected answer
