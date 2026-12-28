@@ -379,6 +379,37 @@ var _ = Describe("Utils extra coverage", Label("utils"), func() {
 		})
 	})
 
+	Describe("CheckFailedUpgrade", Label("upgrade"), func() {
+		It("returns false when the state file does not exist", func() {
+			failed, err := utils.CheckFailedUpgrade("/no/such/state/file")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(failed).To(BeFalse())
+		})
+		It("returns true and the content when the state file exists", func() {
+			temp, err := os.CreateTemp("", "kairos-failed-upgrade")
+			Expect(err).ToNot(HaveOccurred())
+			DeferCleanup(func() { _ = os.Remove(temp.Name()) })
+			_, err = temp.WriteString("maintenance window closed")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(temp.Close()).To(Succeed())
+
+			failed, err := utils.CheckFailedUpgrade(temp.Name())
+			Expect(failed).To(BeTrue())
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(Equal("upgrade failed: maintenance window closed"))
+		})
+		It("returns true and an error when the state file cannot be read", func() {
+			dir, err := os.MkdirTemp("", "kairos-failed-upgrade-dir")
+			Expect(err).ToNot(HaveOccurred())
+			DeferCleanup(func() { _ = os.RemoveAll(dir) })
+
+			failed, err := utils.CheckFailedUpgrade(dir)
+			Expect(failed).To(BeTrue())
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).ToNot(ContainSubstring("upgrade failed"))
+		})
+	})
+
 	Describe("GetMajorImageVersion", Label("pe"), func() {
 		// writePE writes a minimal valid PE binary with the given optional
 		// header magic so debug/pe can parse it.

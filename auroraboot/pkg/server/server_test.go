@@ -102,6 +102,9 @@ func (f *fakeNodeStore) AdvanceReset(_ context.Context, _ string, _ []string, _ 
 func (f *fakeNodeStore) StampResetProgress(_ context.Context, _ string) (bool, error) {
 	return false, nil
 }
+func (f *fakeNodeStore) RecordAttestation(_ context.Context, _ string, _ store.NodeAttestation) (bool, error) {
+	return false, nil
+}
 func (f *fakeNodeStore) FailResetBefore(_ context.Context, _ string, _ time.Time) (bool, error) {
 	return false, nil
 }
@@ -138,6 +141,17 @@ func (f *fakeCommandStore) GetPending(_ context.Context, nodeID string) ([]*stor
 	return out, nil
 }
 func (f *fakeCommandStore) MarkDelivered(_ context.Context, _ []string) error { return nil }
+func (f *fakeCommandStore) ReleaseClaim(_ context.Context, id string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, c := range f.cmds {
+		if c.ID == id && c.Phase == store.CommandDelivered {
+			c.Phase = store.CommandPending
+			return true, nil
+		}
+	}
+	return false, nil
+}
 func (f *fakeCommandStore) ClaimForDelivery(_ context.Context, id string) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

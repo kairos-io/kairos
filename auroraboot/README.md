@@ -137,7 +137,7 @@ the normal Kairos wizard:
    [hadron-firmware](https://kairos-io.github.io/hadron-firmware/data.json)
    catalog. Items can be reordered and removed.
 3. **Software layers** — browse and select from the published
-   [hadron-layers](https://kairos-io.github.io/hadron-layers/releases.json)
+   [hadron-layers](https://hadron-linux.io/layers/releases.json)
    catalog. Same drag-to-reorder, searchable list.
 4. **Extra Dockerfile** — free-form lines appended after the generated
    `COPY` instructions, for site-specific customisations.
@@ -157,10 +157,23 @@ The Output step of the Artifact Builder lists the extensions a catalog
 publishes and writes the ones you select into the built ISO, so the installed
 system carries them without pulling anything on first boot. The catalog field
 is pre-filled with the
-[hadron-layers](https://kairos-io.github.io/hadron-layers/releases.json)
+[hadron-layers](https://hadron-linux.io/layers/releases.json)
 catalog, the same index a node reads, and can be pointed at your own. Only
 extensions published for the architecture being built are offered, and each
 one can be pinned to a version or left on the catalog's latest.
+
+A kernel module layer such as `drbd` only loads on the kernel it was built for,
+and the catalog says which one in each tag's `kernel_compat` and `hadron_compat`.
+The build reads the kernel and the Hadron version out of the base image and uses
+them to resolve the names: a bare name picks the newest tag that fits, and a
+name pinned to a version that does not fit fails the build with the layer, the
+kernel of the base and the kernels the catalog has, before anything is
+downloaded. A base that is not Hadron, or one with more than one kernel, is
+not filtered. The Extensions step marks each layer and version as compatible
+or not for the selected Hadron base, and `GET /api/v1/extension-catalog/compat`
+returns the same answer. `POST /api/v1/artifacts` also takes an optional
+`kernel` and `hadronVersion`, which turn a pin that does not fit into a 400
+before the build is queued.
 
 On a classic (non-UKI) ISO, the build also writes `extensions.yaml` to the ISO
 root. It declares each image under `install.extensions`, which is what the

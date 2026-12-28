@@ -20,6 +20,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/static"
 	"github.com/google/go-containerregistry/pkg/v1/types"
+	sdkextensions "github.com/kairos-io/kairos/v4/sdk/extensions"
 )
 
 func TestParseRequest(t *testing.T) {
@@ -58,7 +59,7 @@ func TestMaterialize(t *testing.T) {
 	catalog := writeCatalog(t, repository+"@"+digest)
 	destination := t.TempDir()
 
-	paths, err := Materialize(context.Background(), []string{catalog}, []Request{{Name: "tool"}}, "amd64", destination, true)
+	paths, err := Materialize(context.Background(), []string{catalog}, []Request{{Name: "tool"}}, "amd64", sdkextensions.Host{}, destination, true)
 	if err != nil {
 		t.Fatalf("Materialize() error = %v", err)
 	}
@@ -86,7 +87,7 @@ func TestMaterializeLoadsHTTPCatalogAndResolvesVersion(t *testing.T) {
 	t.Cleanup(catalogServer.Close)
 	destination := t.TempDir()
 
-	paths, err := Materialize(context.Background(), []string{catalogServer.URL}, []Request{{Name: "tool", Version: "v2"}}, "amd64", destination, true)
+	paths, err := Materialize(context.Background(), []string{catalogServer.URL}, []Request{{Name: "tool", Version: "v2"}}, "amd64", sdkextensions.Host{}, destination, true)
 	if err != nil {
 		t.Fatalf("Materialize() error = %v", err)
 	}
@@ -100,7 +101,7 @@ func TestMaterializeLoadsHTTPCatalogAndResolvesVersion(t *testing.T) {
 }
 
 func TestMaterializeRejectsDuplicateNames(t *testing.T) {
-	_, err := Materialize(context.Background(), []string{"unused"}, []Request{{Name: "tool"}, {Name: "tool", Version: "v2"}}, "amd64", t.TempDir(), false)
+	_, err := Materialize(context.Background(), []string{"unused"}, []Request{{Name: "tool"}, {Name: "tool", Version: "v2"}}, "amd64", sdkextensions.Host{}, t.TempDir(), false)
 	if err == nil || !strings.Contains(err.Error(), "duplicate") {
 		t.Fatalf("Materialize() error = %v, want duplicate error", err)
 	}
@@ -116,7 +117,7 @@ func TestMaterializeRejectsUnexpectedLayerCount(t *testing.T) {
 	})
 	catalog := writeCatalog(t, repository+"@"+digest)
 
-	_, err := Materialize(context.Background(), []string{catalog}, []Request{{Name: "tool"}}, "amd64", t.TempDir(), true)
+	_, err := Materialize(context.Background(), []string{catalog}, []Request{{Name: "tool"}}, "amd64", sdkextensions.Host{}, t.TempDir(), true)
 	if err == nil || !strings.Contains(err.Error(), "expected exactly one") {
 		t.Fatalf("Materialize() error = %v, want layer count error", err)
 	}
@@ -136,7 +137,7 @@ func TestMaterializeCleansTemporaryFilesOnFailure(t *testing.T) {
 	})
 	destination := t.TempDir()
 
-	_, err := Materialize(context.Background(), []string{catalog}, []Request{{Name: "valid"}, {Name: "invalid"}}, "amd64", destination, true)
+	_, err := Materialize(context.Background(), []string{catalog}, []Request{{Name: "valid"}, {Name: "invalid"}}, "amd64", sdkextensions.Host{}, destination, true)
 	if err == nil || !strings.Contains(err.Error(), "media type") {
 		t.Fatalf("Materialize() error = %v, want media type error", err)
 	}
@@ -238,7 +239,7 @@ func TestMaterializeSearchesCatalogsInOrder(t *testing.T) {
 	})
 	destination := t.TempDir()
 
-	paths, err := Materialize(context.Background(), []string{override, fallback}, []Request{{Name: "tool"}, {Name: "extra"}}, "amd64", destination, true)
+	paths, err := Materialize(context.Background(), []string{override, fallback}, []Request{{Name: "tool"}, {Name: "extra"}}, "amd64", sdkextensions.Host{}, destination, true)
 	if err != nil {
 		t.Fatalf("Materialize() error = %v", err)
 	}
@@ -265,7 +266,7 @@ func TestMaterializeFailsWhenOneCatalogCannotBeRead(t *testing.T) {
 	catalog := writeCatalog(t, repository+"@"+digest)
 	missing := filepath.Join(t.TempDir(), "absent.json")
 
-	_, err := Materialize(context.Background(), []string{catalog, missing}, []Request{{Name: "tool"}}, "amd64", t.TempDir(), true)
+	_, err := Materialize(context.Background(), []string{catalog, missing}, []Request{{Name: "tool"}}, "amd64", sdkextensions.Host{}, t.TempDir(), true)
 	if err == nil || !strings.Contains(err.Error(), missing) {
 		t.Fatalf("Materialize() error = %v, want the unreadable catalog named", err)
 	}
@@ -296,7 +297,7 @@ func TestMaterializeReadsTheDefaultCatalogWhenNoneIsConfigured(t *testing.T) {
 		return nil, fmt.Errorf("stub opener")
 	}
 
-	_, err := Materialize(context.Background(), nil, []Request{{Name: "tool"}}, "amd64", t.TempDir(), false)
+	_, err := Materialize(context.Background(), nil, []Request{{Name: "tool"}}, "amd64", sdkextensions.Host{}, t.TempDir(), false)
 	if err == nil || !strings.Contains(err.Error(), DefaultCatalog) {
 		t.Fatalf("Materialize() error = %v, want the default catalog named", err)
 	}
@@ -361,7 +362,7 @@ func TestMaterializeCopiesALocalImageWithoutReadingACatalog(t *testing.T) {
 
 	// No architecture either: it only selects a catalog entry, and there is
 	// none to select.
-	paths, err := Materialize(context.Background(), nil, []Request{{Name: FileScheme + source}}, "", destination, false)
+	paths, err := Materialize(context.Background(), nil, []Request{{Name: FileScheme + source}}, "", sdkextensions.Host{}, destination, false)
 	if err != nil {
 		t.Fatalf("Materialize() error = %v", err)
 	}
@@ -394,7 +395,7 @@ func TestMaterializeMixesLocalImagesWithCatalogEntries(t *testing.T) {
 	paths, err := Materialize(context.Background(), []string{catalog}, []Request{
 		{Name: "tool"},
 		{Name: FileScheme + source},
-	}, "amd64", destination, true)
+	}, "amd64", sdkextensions.Host{}, destination, true)
 	if err != nil {
 		t.Fatalf("Materialize() error = %v", err)
 	}
@@ -425,7 +426,7 @@ func TestMaterializeRejectsTwoLocalImagesWithOneBaseName(t *testing.T) {
 	_, err := Materialize(context.Background(), nil, []Request{
 		{Name: FileScheme + first},
 		{Name: FileScheme + second},
-	}, "amd64", t.TempDir(), false)
+	}, "amd64", sdkextensions.Host{}, t.TempDir(), false)
 	if err == nil || !strings.Contains(err.Error(), "duplicate") {
 		t.Fatalf("Materialize() error = %v, want duplicate error", err)
 	}
@@ -434,7 +435,7 @@ func TestMaterializeRejectsTwoLocalImagesWithOneBaseName(t *testing.T) {
 func TestMaterializeReportsAMissingLocalImage(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "absent.sysext.raw")
 
-	_, err := Materialize(context.Background(), nil, []Request{{Name: FileScheme + missing}}, "amd64", t.TempDir(), false)
+	_, err := Materialize(context.Background(), nil, []Request{{Name: FileScheme + missing}}, "amd64", sdkextensions.Host{}, t.TempDir(), false)
 	if err == nil || !strings.Contains(err.Error(), "absent.sysext.raw") {
 		t.Fatalf("Materialize() error = %v, want the missing image named", err)
 	}
@@ -446,7 +447,7 @@ func TestMaterializeRejectsALocalImageThatIsADirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err := Materialize(context.Background(), nil, []Request{{Name: FileScheme + directory}}, "amd64", t.TempDir(), false)
+	_, err := Materialize(context.Background(), nil, []Request{{Name: FileScheme + directory}}, "amd64", sdkextensions.Host{}, t.TempDir(), false)
 	if err == nil || !strings.Contains(err.Error(), "directory") {
 		t.Fatalf("Materialize() error = %v, want a directory error", err)
 	}
@@ -455,7 +456,7 @@ func TestMaterializeRejectsALocalImageThatIsADirectory(t *testing.T) {
 func TestMaterializeRejectsAVersionOnALocalImage(t *testing.T) {
 	source := writeRawImage(t, t.TempDir(), "work.sysext.raw", "local extension")
 
-	_, err := Materialize(context.Background(), nil, []Request{{Name: FileScheme + source, Version: "v1"}}, "amd64", t.TempDir(), false)
+	_, err := Materialize(context.Background(), nil, []Request{{Name: FileScheme + source, Version: "v1"}}, "amd64", sdkextensions.Host{}, t.TempDir(), false)
 	if err == nil || !strings.Contains(err.Error(), "must not set a version") {
 		t.Fatalf("Materialize() error = %v, want a version error", err)
 	}
@@ -464,7 +465,7 @@ func TestMaterializeRejectsAVersionOnALocalImage(t *testing.T) {
 func TestMaterializeRejectsALocalImageThatIsNotRaw(t *testing.T) {
 	source := writeRawImage(t, t.TempDir(), "work.sysext", "local extension")
 
-	_, err := Materialize(context.Background(), nil, []Request{{Name: FileScheme + source}}, "amd64", t.TempDir(), false)
+	_, err := Materialize(context.Background(), nil, []Request{{Name: FileScheme + source}}, "amd64", sdkextensions.Host{}, t.TempDir(), false)
 	if err == nil || !strings.Contains(err.Error(), "not a .raw image") {
 		t.Fatalf("Materialize() error = %v, want a .raw error", err)
 	}
@@ -481,7 +482,7 @@ func TestMaterializeLeavesNothingBehindWhenALaterLocalImageIsMissing(t *testing.
 	_, err := Materialize(context.Background(), nil, []Request{
 		{Name: FileScheme + good},
 		{Name: FileScheme + missing},
-	}, "amd64", destination, false)
+	}, "amd64", sdkextensions.Host{}, destination, false)
 	if err == nil {
 		t.Fatal("Materialize() error = nil, want the missing image reported")
 	}

@@ -231,4 +231,54 @@ describe("ArtifactBuilder: boot mode", () => {
     });
     expect(body.signing?.ukiKeySetId).toBe("ks-1");
   });
+
+  it("offers the standard installer on a Trusted Boot ISO and sends it", async () => {
+    await clone();
+    await waitFor(() => expect(listSecureBootKeySets).toHaveBeenCalled());
+
+    const input = document.querySelector(
+      "input[accept='application/json,.json']",
+    ) as HTMLInputElement;
+    const config = {
+      kind: BUILD_CONFIG_KIND,
+      version: BUILD_CONFIG_VERSION,
+      buildMode: "image",
+      name: "imported",
+      source: {
+        baseImage: "ghcr.io/kairos-io/hadron:v0.5.3",
+        kairosVersion: "v4.3.0",
+        arch: "amd64",
+        model: "generic",
+        variant: "core",
+      },
+      outputs: { iso: true, trustedBoot: true, standardInstaller: true },
+      signing: { ukiKeySetName: "prod-keys" },
+    };
+    fireEvent.change(input, {
+      target: { files: [new File([JSON.stringify(config)], "build.json", { type: "application/json" })] },
+    });
+    await screen.findByText("Config imported");
+
+    openStep("Output");
+    const option = screen.getByRole("checkbox", { name: /Also install without Trusted Boot/ }) as HTMLInputElement;
+    expect(option.checked).toBe(true);
+
+    const body = await startBuild();
+    expect(body.outputs).toMatchObject({ trustedBoot: true, iso: true, standardInstaller: true });
+  });
+
+  // The standard installer goes in the Trusted Boot ISO, so it cannot stay
+  // selected once the build is no longer one.
+  it("drops the standard installer when the build leaves Trusted Boot", async () => {
+    await clone({ trustedBoot: true, iso: true, netboot: false, rawDisk: false, tar: false, standardInstaller: true });
+    openStep("Output");
+    expect((screen.getByRole("checkbox", { name: /Also install without Trusted Boot/ }) as HTMLInputElement).checked).toBe(true);
+
+    fireEvent.click(screen.getByRole("radio", { name: /^Standard/ }));
+    expect(screen.queryByRole("checkbox", { name: /Also install without Trusted Boot/ })).toBeNull();
+
+    const body = await startBuild();
+    expect(body.outputs.trustedBoot).toBe(false);
+    expect(body.outputs.standardInstaller).toBe(false);
+  });
 });

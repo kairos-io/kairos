@@ -26,6 +26,7 @@ describe("extension catalog helpers", () => {
   it("recognizes Hadron base images only", () => {
     expect(isHadronBaseImage("ghcr.io/kairos-io/hadron:v0.5.3")).toBe(true);
     expect(isHadronBaseImage("ghcr.io/kairos-io/hadron@sha256:aa")).toBe(true);
+    expect(isHadronBaseImage("quay.io/kairos/hadron:v0.6.3")).toBe(true);
     expect(isHadronBaseImage("ghcr.io/kairos-io/hadron-layers:v1")).toBe(false);
     expect(isHadronBaseImage("ubuntu:24.04")).toBe(false);
   });
@@ -37,6 +38,8 @@ describe("extension catalog helpers", () => {
       mine,
     ]);
     expect(extensionCatalogChoices(false, [mine, mine])).toEqual([mine]);
+    // The Hadron catalog never reaches another flavor, even when configured.
+    expect(extensionCatalogChoices(false, [DEFAULT_EXTENSIONS_CATALOG, mine])).toEqual([mine]);
     expect(extensionCatalogChoices(false, [])).toEqual([]);
   });
 });

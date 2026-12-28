@@ -12,6 +12,7 @@ import (
 	"github.com/kairos-io/kairos/auroraboot/pkg/extensions"
 	"github.com/kairos-io/kairos/v4/agent/pkg/config"
 	sdkConstants "github.com/kairos-io/kairos/v4/sdk/constants"
+	sdkextensions "github.com/kairos-io/kairos/v4/sdk/extensions"
 	"github.com/mudler/yip/pkg/schema"
 	"gopkg.in/yaml.v3"
 )
@@ -243,6 +244,47 @@ func TestWithArchFromFallsBackToTheHostArchitecture(t *testing.T) {
 	spec := DiskExtensions{Requests: mustParseRequests(t, "fwupd")}
 	if got := spec.withArchFrom(filepath.Join(t.TempDir(), "missing")).Architecture; got == "" {
 		t.Fatal("withArchFrom left the architecture empty")
+	}
+}
+
+func writeHadronRootfs(t *testing.T, kernel string) string {
+	t.Helper()
+	rootfs := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(rootfs, "etc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rootfs, "etc", "os-release"), []byte("ID=hadron\nVERSION_ID=\"v0.7.0\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(rootfs, "usr", "lib", "modules", kernel), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return rootfs
+}
+
+// The disk is packed from a rootfs, and an extension that is a kernel module
+// has to match the kernel in it.
+func TestWithHostFromReadsTheRootfs(t *testing.T) {
+	spec := DiskExtensions{Requests: mustParseRequests(t, "drbd")}
+	got := spec.withHostFrom(writeHadronRootfs(t, "7.3.5-hadron")).Host
+	want := sdkextensions.Host{Kernel: "7.3.5-hadron", Hadron: "v0.7.0"}
+	if got != want {
+		t.Fatalf("withHostFrom() host = %+v, want %+v", got, want)
+	}
+}
+
+func TestWithHostFromLeavesAConfiguredHostAlone(t *testing.T) {
+	configured := sdkextensions.Host{Kernel: "7.3.7"}
+	spec := DiskExtensions{Requests: mustParseRequests(t, "drbd"), Host: configured}
+	if got := spec.withHostFrom(writeHadronRootfs(t, "7.3.5-hadron")).Host; got != configured {
+		t.Fatalf("withHostFrom() overrode the configured host with %+v", got)
+	}
+}
+
+func TestWithHostFromReadsNothingWhenNoExtensionIsNamed(t *testing.T) {
+	spec := DiskExtensions{}
+	if got := spec.withHostFrom(writeHadronRootfs(t, "7.3.5-hadron")).Host; got != (sdkextensions.Host{}) {
+		t.Fatalf("withHostFrom() host = %+v, want the zero Host", got)
 	}
 }
 

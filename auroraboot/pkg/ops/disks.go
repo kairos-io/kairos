@@ -30,7 +30,7 @@ func genRawDisk(params RawImageParams, newImage func(RawImageParams) *RawImage) 
 		params.CloudConfig = filepath.Join(params.Output, rawDiskCloudConfigFile)
 		raw := newImage(params)
 
-		images, cleanup, err := materializeDiskExtensions(ctx, params.Extensions.withArchFrom(params.Source))
+		images, cleanup, err := materializeDiskExtensions(ctx, params.Extensions.withArchFrom(params.Source).withHostFrom(params.Source))
 		if err != nil {
 			internal.Log.Logger.Error().Err(err).Msg("Resolving the extensions to bundle into the raw disk failed")
 			return err

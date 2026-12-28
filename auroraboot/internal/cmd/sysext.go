@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/gofrs/uuid"
 	aurorabootUtils "github.com/kairos-io/kairos/auroraboot/pkg/utils"
@@ -91,6 +92,14 @@ func commonFlagsSysextConfext() []cli.Flag {
 			Value: false,
 			Usage: "Enable debug logging",
 		},
+		&cli.StringFlag{
+			Name:  "match-os-id",
+			Usage: "Write MATCH_OS_ID=<id> into the extension-release file. systemd 263 and later skip the extension on a host whose os-release ID differs.",
+		},
+		&cli.StringFlag{
+			Name:  "match-os-version",
+			Usage: "Write MATCH_OS_VERSION=<expr> into the extension-release file, for example \">=0.6.4 <0.7\" or a glob. systemd 263 and later skip the extension on a host whose os-release VERSION_ID does not match.",
+		},
 	}
 }
 
@@ -161,10 +170,52 @@ func validateSysextConfextArgs(ctx *cli.Context) error {
 	if ctx.NArg() < 2 {
 		return fmt.Errorf("missing required arguments: <name> <container>")
 	}
+	for _, flag := range []string{"match-os-id", "match-os-version"} {
+		if !ctx.IsSet(flag) {
+			continue
+		}
+		if err := validateReleaseValue(flag, ctx.String(flag)); err != nil {
+			return err
+		}
+	}
 	if err := checkPackingIdentity(ctx.Command.Name, os.Geteuid()); err != nil {
 		return err
 	}
 	return nil
+}
+
+// validateReleaseValue rejects a value that cannot be written as a single
+// line of an extension-release file. An empty value would write a field that
+// matches nothing, and a newline or other control character would add lines
+// of its own to the file.
+func validateReleaseValue(flag, value string) error {
+	if strings.TrimSpace(value) == "" {
+		return fmt.Errorf("--%s must not be empty", flag)
+	}
+	for _, r := range value {
+		if unicode.IsControl(r) {
+			return fmt.Errorf("--%s must be a single line without control characters, got %q", flag, value)
+		}
+	}
+	return nil
+}
+
+// extensionRelease returns the content of the extension-release file for a
+// build. An empty matchOSID or matchOSVersion leaves the field out, so a build
+// without them matches any host OS.
+func extensionRelease(buildType, arch, matchOSID, matchOSVersion string, serviceReload bool) string {
+	data := fmt.Sprintf("ID=_any\nARCHITECTURE=%s", arch)
+	if matchOSID != "" {
+		data += fmt.Sprintf("\nMATCH_OS_ID=%s", matchOSID)
+	}
+	if matchOSVersion != "" {
+		data += fmt.Sprintf("\nMATCH_OS_VERSION=%s", matchOSVersion)
+	}
+	// If the extension ships any service files, we want this so systemd is reloaded and the service available immediately
+	if serviceReload && buildType == "sysext" {
+		data += "\nEXTENSION_RELOAD_MANAGER=1"
+	}
+	return data
 }
 
 // generateSysextConfext generates a sysext or confext based on the command name and the last layer of the given container image
@@ -284,12 +335,7 @@ func generateSysextConfext(ctx *cli.Context) error {
 		return err
 	}
 
-	extensionData := fmt.Sprintf("ID=_any\nARCHITECTURE=%s", arch)
-
-	// If the extension ships any service files, we want this so systemd is reloaded and the service available immediately
-	if ctx.Bool("service-reload") && buildType == "sysext" {
-		extensionData = fmt.Sprintf("%s\nEXTENSION_RELOAD_MANAGER=1", extensionData)
-	}
+	extensionData := extensionRelease(buildType, arch, ctx.String("match-os-id"), ctx.String("match-os-version"), ctx.Bool("service-reload"))
 	logger.Logger.Debug().Str("file", fmt.Sprintf("extension-release.%s", name)).Str("content", extensionData).Msg("creating release file")
 	err = os.WriteFile(filepath.Join(extensionReleaseDir, fmt.Sprintf("extension-release.%s", name)), []byte(extensionData), os.ModePerm)
 	if err != nil {

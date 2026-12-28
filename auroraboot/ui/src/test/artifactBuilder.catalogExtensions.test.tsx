@@ -27,7 +27,7 @@ import {
 } from "@/lib/catalogExtensions";
 import { createArtifact } from "@/api/artifacts";
 
-const CATALOG_URL = "https://kairos-io.github.io/hadron-layers/releases.json";
+const CATALOG_URL = "https://hadron-linux.io/layers/releases.json";
 
 // Shaped like the published hadron-layers index: a per-version `sysext` map
 // keyed by architecture is what decides whether an extension can be
@@ -259,33 +259,27 @@ describe("ArtifactBuilder: catalog per flavor", () => {
     fireEvent.click(screen.getByRole("button", { name: "Next: Extensions" }));
   }
 
-  it("does not read the Hadron catalog for another flavor and proposes catalogs instead", async () => {
+  it("does not read or offer the Hadron catalog for another flavor", async () => {
     stubFetch({ launch: [], saved: [] });
     renderBuilder();
     await gotoUbuntuExtensionsStep();
 
-    expect(await screen.findByRole("button", { name: "Use Kairos hadron-layers" })).toBeInTheDocument();
+    await screen.findByLabelText(/Extension catalog URL/i);
     expect(screen.getByLabelText(/Extension catalog URL/i)).toHaveValue("");
+    expect(screen.queryByRole("button", { name: "Use Kairos hadron-layers" })).not.toBeInTheDocument();
     expect(screen.queryByText("nvidia")).not.toBeInTheDocument();
     expect(fetchedURLs()).not.toContain(CATALOG_URL);
   });
 
-  it("reads a proposed catalog on request and states it in the build", async () => {
-    stubFetch({ launch: [], saved: [] });
+  it("drops the Hadron catalog from the configured ones for another flavor", async () => {
+    stubFetch({ launch: [CATALOG_URL], saved: [] });
     renderBuilder();
     await gotoUbuntuExtensionsStep();
 
-    fireEvent.click(await screen.findByRole("button", { name: "Use Kairos hadron-layers" }));
-    fireEvent.click(await screen.findByLabelText("nvidia"));
-    gotoReviewStep();
-    fireEvent.click(await screen.findByRole("button", { name: /Start Build/i }));
-
-    await waitFor(() => expect(createArtifact).toHaveBeenCalled());
-    const input = (createArtifact as unknown as ReturnType<typeof vi.fn>).mock.calls[0][0];
-    expect(input.extensions).toEqual(["nvidia"]);
-    // The server default is the Hadron catalog, so a non-Hadron build names
-    // its catalog even when it is that same URL.
-    expect(input.extensionsCatalogs).toEqual([CATALOG_URL]);
+    await screen.findByLabelText(/Extension catalog URL/i);
+    expect(screen.getByLabelText(/Extension catalog URL/i)).toHaveValue("");
+    expect(screen.queryByText("nvidia")).not.toBeInTheDocument();
+    expect(fetchedURLs()).not.toContain(CATALOG_URL);
   });
 
   it("reads the first configured catalog for another flavor and offers the rest", async () => {
