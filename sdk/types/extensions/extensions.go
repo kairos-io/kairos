@@ -12,7 +12,7 @@ import (
 
 // DefaultCatalogURL is the extension index a name is resolved against when the
 // cloud config names no catalog of its own.
-const DefaultCatalogURL = "https://kairos-io.github.io/hadron-layers/releases.json"
+const DefaultCatalogURL = "https://hadron-linux.io/layers/releases.json"
 
 // URI schemes an extension reference can use. The three container spellings
 // are equivalent; all three exist because the rest of the configuration

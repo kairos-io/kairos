@@ -10,7 +10,13 @@ import (
 	"testing"
 
 	"github.com/kairos-io/tpm-helpers"
+	"github.com/kairos-io/tpm-helpers/emulator"
 )
+
+// The emulated TPM in these tests is the tpm-helpers simulator.
+func init() {
+	tpm.UseEmulator(emulator.Simulator{})
+}
 
 // emulatedLocalTPMPassphrase runs the real passphrase code against the go-tpm
 // simulator by appending tpm.EmulatedTPM to whatever options the code under

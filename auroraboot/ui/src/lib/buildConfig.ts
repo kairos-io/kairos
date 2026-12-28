@@ -180,6 +180,7 @@ export function payloadFromArtifact(artifact: Artifact, groups: Group[]): BuildC
       maas: artifact.maas ?? false,
       fips: artifact.fips,
       trustedBoot: artifact.trustedBoot,
+      standardInstaller: !!artifact.standardInstaller,
     },
     signing: {},
     provisioning: {

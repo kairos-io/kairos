@@ -121,4 +121,11 @@ var _ = Describe("GetImage when neither the daemon nor the registry can serve th
 		Expect(err.Error()).To(ContainSubstring("registry"))
 		Expect(errors.Is(err, errRegistryRefused)).To(BeTrue())
 	})
+
+	It("does not blame the daemon for a digest reference, which is never looked up there", func() {
+		pinned := localOnlyTag + "@sha256:" + strings.Repeat("a", 64)
+		_, err := image.GetImage(pinned, "", nil, refusingTransport{})
+		Expect(errors.Is(err, errRegistryRefused)).To(BeTrue())
+		Expect(err.Error()).ToNot(ContainSubstring("local docker daemon"))
+	})
 })

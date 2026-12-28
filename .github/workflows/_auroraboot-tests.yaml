@@ -19,6 +19,10 @@ on:
         description: 'Name of the workflow artifact that holds the amd64 AuroraBoot image archive'
         type: string
         default: auroraboot-image-amd64
+      e2e:
+        description: 'Run the slow jobs that boot or drive the AuroraBoot image (e2e, raw disk, UI, phone-home). The fast jobs always run.'
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -55,7 +59,7 @@ jobs:
         with:
           go-version-file: auroraboot/go.mod
       - name: Set up Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
         with:
           node-version: '26'
           cache: 'npm'
@@ -108,7 +112,7 @@ jobs:
       - name: Set up Helm
         uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e  # v5
         with:
-          version: v4.3.2
+          version: v4.3.3
       - name: Install helm-unittest plugin
         run: helm plugin install https://github.com/helm-unittest/helm-unittest --version 1.2.1 --verify=false
       - name: Lint chart
@@ -117,6 +121,7 @@ jobs:
         run: make helm-chart-test
 
   e2e-tests:
+    if: inputs.e2e
     runs-on: ubuntu-26.04
     steps:
       - name: Checkout code
@@ -185,6 +190,7 @@ jobs:
           go run github.com/onsi/ginkgo/v2/ginkgo -v -r -p --timeout=2h --label-filter "e2e" ./e2e
 
   test-bootable-raw-efi:
+    if: inputs.e2e
     runs-on: ubuntu-26.04
     steps:
       - name: Checkout code
@@ -246,6 +252,7 @@ jobs:
           go run github.com/onsi/ginkgo/v2/ginkgo run --label-filter "raw-bootable" -v --fail-fast -r ./e2e
 
   test-bootable-raw-efi-boot-active:
+    if: inputs.e2e
     runs-on: ubuntu-26.04
     strategy:
       fail-fast: false
@@ -327,6 +334,7 @@ jobs:
           go run github.com/onsi/ginkgo/v2/ginkgo run --label-filter "raw-bootable" -v --fail-fast -r ./e2e
 
   test-bootable-raw-bios:
+    if: inputs.e2e
     runs-on: ubuntu-26.04
     steps:
       - name: Checkout code
@@ -383,6 +391,7 @@ jobs:
           go run github.com/onsi/ginkgo/v2/ginkgo run --label-filter "raw-bootable" -v --fail-fast -r ./e2e
 
   test-ui-builder:
+    if: inputs.e2e
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -402,7 +411,7 @@ jobs:
       - name: Load image
         run: docker load -i /tmp/auroraboot-image.tar
       - name: Cypress run
-        uses: cypress-io/github-action@0ed14f5d30c4ad6e5e8ffb6f57dbb69150137a3f  # v7.4.10
+        uses: cypress-io/github-action@0e7f4b3b230a150d0d6fc4ab044a593e2c497601  # v7.4.11
         with:
           working-directory: auroraboot/e2e/web/
           start: docker run --network=host --rm auroraboot:ci web
@@ -417,6 +426,7 @@ jobs:
           path: auroraboot/e2e/web/cypress/screenshots/
 
   phonehome-vm:
+    if: inputs.e2e
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:

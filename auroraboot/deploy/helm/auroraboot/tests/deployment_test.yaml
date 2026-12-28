@@ -110,6 +110,43 @@ tests:
           path: spec.template.spec.containers[0].args
           content: --builder-upload-url=http://ab.custom.svc:9000
 
+  - it: sets no builder timeouts by default
+    set:
+      host: auroraboot.example.com
+    asserts:
+      - notExists:
+          path: spec.template.spec.containers[0].args[?(@ =~ /^--builder-(export-)?timeout/)]
+
+  - it: passes builder.timeout as --builder-timeout
+    set:
+      host: auroraboot.example.com
+      builder:
+        timeout: 2h
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --builder-timeout=2h
+
+  - it: passes builder.exportTimeout as --builder-export-timeout
+    set:
+      host: auroraboot.example.com
+      builder:
+        exportTimeout: 30m
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --builder-export-timeout=30m
+
+  - it: fails when builder.exportTimeout is set with the local builder
+    set:
+      host: auroraboot.example.com
+      builder:
+        kind: local
+        exportTimeout: 30m
+    asserts:
+      - failedTemplate:
+          errorPattern: "builder.exportTimeout applies only with builder.kind: operator"
+
   - it: appends extraArgs after chart-supplied flags so they win on repeated --url
     set:
       host: auroraboot.example.com

@@ -129,7 +129,7 @@ func catalogExtensions(ctx context.Context, client *http.Client, urls []string, 
 		}
 		read++
 		for _, layer := range catalog.Layers {
-			if _, err := catalog.Resolve(layer.Name, "", architecture); err != nil {
+			if _, err := catalog.Resolve(layer.Name, "", architecture, sdkCatalog.Host{}); err != nil {
 				continue
 			}
 			found = append(found, extensionChoice{

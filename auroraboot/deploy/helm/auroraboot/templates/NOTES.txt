@@ -52,8 +52,14 @@ AuroraBoot is installed. A few things to check before it becomes reachable.
 5. Registration token
 {{- if .Values.registrationToken.value }}
 
-   Node enrollments use the token stored in secret
-   {{ include "auroraboot.registrationSecretName" . }}. Fetch it with:
+   The secret {{ include "auroraboot.registrationSecretName" . }} only holds the
+   initial token. A rotation in the Settings page or API does not update it,
+   so read the current token in the web UI settings, or with:
+
+     kubectl -n {{ .Release.Namespace }} exec deploy/{{ include "auroraboot.fullname" . }} -- \
+       cat /var/lib/auroraboot/secrets/registration-token
+
+   The initial token, until it is rotated, is:
 
      kubectl -n {{ .Release.Namespace }} get secret \
        {{ include "auroraboot.registrationSecretName" . }} \
