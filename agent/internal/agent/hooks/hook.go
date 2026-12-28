@@ -22,8 +22,9 @@ var FinishInstall = []Interface{
 
 // FinishReset is a list of hooks that run when the reset process is finished completely.
 var FinishReset = []Interface{
-	&CopyLogs{},  // Try to copy the reset logs to the persistent partition
-	&Lifecycle{}, // Handles poweroff/reboot by config options
+	&ExtensionsPostReset{}, // Reinstalls the declared extensions on a formatted persistent partition
+	&CopyLogs{},            // Try to copy the reset logs to the persistent partition
+	&Lifecycle{},           // Handles poweroff/reboot by config options
 }
 
 // FinishUpgrade is a list of hooks that run when the upgrade process is finished completely.

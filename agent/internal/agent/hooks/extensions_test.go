@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	cnst "github.com/kairos-io/kairos/v4/agent/pkg/constants"
+	implSpec "github.com/kairos-io/kairos/v4/agent/pkg/implementations/spec"
 	fsutils "github.com/kairos-io/kairos/v4/agent/pkg/utils/fs"
 	"github.com/kairos-io/kairos/v4/sdk/collector"
 	sdkLogger "github.com/kairos-io/kairos/v4/sdk/types/logger"
@@ -59,6 +60,80 @@ var _ = Describe("Extension hooks", func() {
 
 			err := hook.ExtensionsPostInstall{}.Run(*cfg, nil)
 			Expect(err).To(MatchError(ContainSubstring("mounting the persistent partition")))
+		})
+	})
+
+	Describe("ExtensionsPostReset", func() {
+		var fs vfs.FS
+		var cleanup func()
+		var cfg *sdkConfig.Config
+		var spec *implSpec.ResetSpec
+
+		BeforeEach(func() {
+			var err error
+			fs, cleanup, err = vfst.NewTestFS(nil)
+			Expect(err).ToNot(HaveOccurred())
+			cfg = config.NewConfig(config.WithFs(fs), config.WithLogger(sdkLogger.NewNullLogger()))
+			cfg.Install = &sdkInstall.Install{
+				Extensions: extensiontypes.Extensions{{Name: "oci://ghcr.io/example/tools.sysext.raw"}},
+			}
+			spec = &implSpec.ResetSpec{FormatPersistent: true}
+		})
+		AfterEach(func() { cleanup() })
+
+		// As for ExtensionsPostInstall, there is no persistent partition
+		// here, so reaching the mount fails and returning early succeeds.
+		It("does nothing when nothing is declared", func() {
+			cfg.Install = &sdkInstall.Install{}
+			cfg.FailOnBundleErrors = true
+			Expect(hook.ExtensionsPostReset{}.Run(*cfg, spec)).To(Succeed())
+		})
+
+		It("does nothing when the reset keeps the persistent partition", func() {
+			cfg.FailOnBundleErrors = true
+			spec.FormatPersistent = false
+			Expect(hook.ExtensionsPostReset{}.Run(*cfg, spec)).To(Succeed())
+		})
+
+		It("does nothing for a spec that is not a GRUB reset", func() {
+			cfg.FailOnBundleErrors = true
+			Expect(hook.ExtensionsPostReset{}.Run(*cfg, nil)).To(Succeed())
+			Expect(hook.ExtensionsPostReset{}.Run(*cfg, &implSpec.ResetUkiSpec{FormatPersistent: true})).To(Succeed())
+		})
+
+		It("reaches the persistent partition when the reset formatted it", func() {
+			cfg.FailOnBundleErrors = true
+			err := hook.ExtensionsPostReset{}.Run(*cfg, spec)
+			Expect(err).To(MatchError(ContainSubstring("mounting the persistent partition")))
+		})
+
+		It("does not fail the reset on an install failure by default", func() {
+			Expect(hook.ExtensionsPostReset{}.Run(*cfg, spec)).To(Succeed())
+		})
+
+		It("fails the reset on a declaration it cannot read even when tolerant", func() {
+			cfg.Install = nil
+			Expect(fsutils.MkdirAll(fs, "/proc", 0755)).To(Succeed())
+			Expect(fs.WriteFile("/proc/cmdline", []byte("kairos.extensions=fwupd@"), 0644)).To(Succeed())
+			err := hook.ExtensionsPostReset{}.Run(*cfg, spec)
+			Expect(hook.IsInvalidDeclaration(err)).To(BeTrue())
+		})
+
+		It("runs before the reset logs are copied and the node reboots", func() {
+			post, logs, lifecycle := -1, -1, -1
+			for i, h := range hook.FinishReset {
+				switch h.(type) {
+				case *hook.ExtensionsPostReset:
+					post = i
+				case *hook.CopyLogs:
+					logs = i
+				case *hook.Lifecycle:
+					lifecycle = i
+				}
+			}
+			Expect(post).To(BeNumerically(">=", 0))
+			Expect(post).To(BeNumerically("<", logs))
+			Expect(post).To(BeNumerically("<", lifecycle))
 		})
 	})
 
