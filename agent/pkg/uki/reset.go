@@ -2,14 +2,17 @@ package uki
 
 import (
 	"fmt"
+	"path/filepath"
 
 	"github.com/kairos-io/kairos/v4/agent/pkg/action"
 	"github.com/kairos-io/kairos/v4/agent/pkg/constants"
 	"github.com/kairos-io/kairos/v4/agent/pkg/elemental"
 	v1 "github.com/kairos-io/kairos/v4/agent/pkg/implementations/spec"
+	"github.com/kairos-io/kairos/v4/agent/pkg/state"
 	elementalUtils "github.com/kairos-io/kairos/v4/agent/pkg/utils"
 	events "github.com/kairos-io/kairos/v4/sdk/bus"
 	sdkConfig "github.com/kairos-io/kairos/v4/sdk/types/config"
+	"github.com/kairos-io/kairos/v4/sdk/types/images"
 	"github.com/kairos-io/kairos/v4/sdk/utils"
 )
 
@@ -59,6 +62,10 @@ func (r *ResetAction) Run() (err error) {
 			if sErr != nil {
 				r.cfg.Logger.Warnf("could not preserve %s across the reset: %s", constants.AuditLogPath, sErr)
 			}
+			stateStash, sErr := action.StashStateFile(r.cfg, persistent)
+			if sErr != nil {
+				r.cfg.Logger.Warnf("could not preserve %s across the reset: %s", state.FileName, sErr)
+			}
 
 			// Nothing mounts the persistent partition on a UKI recovery boot,
 			// but the stash above does while it reads, so the format needs the
@@ -89,6 +96,9 @@ func (r *ResetAction) Run() (err error) {
 
 			if rErr := action.RestoreAuditLog(r.cfg, persistent, stash); rErr != nil {
 				r.cfg.Logger.Warnf("could not restore %s after the reset: %s", constants.AuditLogPath, rErr)
+			}
+			if rErr := action.RestoreStateFile(r.cfg, persistent, stateStash); rErr != nil {
+				r.cfg.Logger.Warnf("could not restore %s after the reset: %s", state.FileName, rErr)
 			}
 		}
 	}
@@ -177,6 +187,8 @@ func (r *ResetAction) Run() (err error) {
 		return err
 	}
 
+	action.RecordResetState(r.cfg, r.spec.Partitions.Persistent, recoverySource())
+
 	if err = elementalUtils.RunStage(r.cfg, "kairos-uki-reset.after"); err != nil {
 		r.cfg.Logger.Errorf("running kairos-uki-reset.after stage: %s", err.Error())
 	}
@@ -192,4 +204,10 @@ func (r *ResetAction) Run() (err error) {
 		return err
 	}
 	return nil
+}
+
+// recoverySource is the image a UKI reset puts back as active: the recovery
+// artifact on the EFI partition.
+func recoverySource() string {
+	return images.NewFileSrc(filepath.Join(constants.UkiEfiDir, "EFI", "Kairos", "recovery.efi")).String()
 }

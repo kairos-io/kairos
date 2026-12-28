@@ -20,6 +20,7 @@ import (
 	. "github.com/onsi/gomega"
 	"github.com/twpayne/go-vfs/v5"
 	"github.com/twpayne/go-vfs/v5/vfst"
+	"k8s.io/mount-utils"
 )
 
 var _ = Describe("FinalizeContext", func() {
@@ -237,6 +238,37 @@ var _ = Describe("Upgrade finalize handoff", Label("upgrade", "handoff"), func()
 			"expected finalize context %s to be removed after handoff, got stat err=%v", ctxPath, statErr)
 	})
 
+	It("binds mounted OEM and persistent both under /host and at their standard paths in the target chroot", func() {
+		extractor.SideEffect = func(imageRef, destination, platformRef string) error {
+			if err := fsutils.MkdirAll(fs, filepath.Join(destination, "etc"), constants.DirPerm); err != nil {
+				return err
+			}
+			return fs.WriteFile(filepath.Join(destination, "etc/kairos-release"),
+				[]byte(`KAIROS_INIT_VERSION="v4.3.1"`+"\n"), 0o644)
+		}
+		spec.Partitions.OEM = &sdkPartitions.Partition{Name: "device6", FilesystemLabel: "COS_OEM", FS: "ext4", MountPoint: constants.OEMDir}
+		spec.Partitions.Persistent = &sdkPartitions.Partition{Name: "device7", FilesystemLabel: "COS_PERSISTENT", FS: "ext4", MountPoint: constants.PersistentDir}
+		Expect(mounter.Mount("device6", constants.OEMDir, "auto", []string{"rw"})).To(Succeed())
+		Expect(mounter.Mount("device7", constants.PersistentDir, "auto", []string{"rw"})).To(Succeed())
+
+		upgrade = action.NewUpgradeAction(config, spec)
+		Expect(upgrade.Run()).ToNot(HaveOccurred())
+
+		var targets []string
+		for _, a := range mounter.Interface.(*mount.FakeMounter).GetLog() {
+			if a.Action == mount.FakeActionMount && a.FSType == "bind" {
+				targets = append(targets, a.Target)
+			}
+		}
+		root := spec.Active.MountPoint
+		Expect(targets).To(ContainElements(
+			filepath.Join(root, constants.HandoffHostPrefix, constants.OEMDir),
+			filepath.Join(root, constants.OEMPath),
+			filepath.Join(root, constants.HandoffHostPrefix, constants.PersistentDir),
+			filepath.Join(root, constants.UsrLocalPath),
+		))
+	})
+
 	It("refuses the upgrade and leaves active.img untouched when target KAIROS_INIT_VERSION < current", func() {
 		extractor.SideEffect = func(imageRef, destination, platformRef string) error {
 			if err := fsutils.MkdirAll(fs, filepath.Join(destination, "etc"), constants.DirPerm); err != nil {
@@ -265,6 +297,56 @@ var _ = Describe("Upgrade finalize handoff", Label("upgrade", "handoff"), func()
 		nowActive, err := fs.ReadFile(activeImg)
 		Expect(err).ShouldNot(HaveOccurred())
 		Expect(nowActive).To(Equal(originalActive), "active.img changed after a refused downgrade")
+	})
+
+	It("reads the node's KAIROS_INIT_VERSION under HOST_DIR when running under Kubernetes", func() {
+		// kairos-operator runs the upgrade in a pod whose image is the
+		// target image, with the node's root mounted at HOST_DIR. The
+		// container's own /etc/kairos-release is the target's, so the
+		// gate has to read the node's copy under HOST_DIR.
+		GinkgoT().Setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
+		GinkgoT().Setenv("HOST_DIR", "/host")
+		Expect(fsutils.MkdirAll(fs, "/host/etc", constants.DirPerm)).To(Succeed())
+		Expect(fs.WriteFile("/host/etc/kairos-release", []byte(`KAIROS_INIT_VERSION="v4.3.0"`+"\n"), constants.FilePerm)).To(Succeed())
+		Expect(fs.WriteFile(constants.KairosReleaseFile, []byte(`KAIROS_INIT_VERSION="v4.2.0"`+"\n"), constants.FilePerm)).To(Succeed())
+		extractor.SideEffect = func(imageRef, destination, platformRef string) error {
+			if err := fsutils.MkdirAll(fs, filepath.Join(destination, "etc"), constants.DirPerm); err != nil {
+				return err
+			}
+			return fs.WriteFile(filepath.Join(destination, "etc/kairos-release"),
+				[]byte(`KAIROS_INIT_VERSION="v4.2.0"`+"\n"), 0o644)
+		}
+
+		upgrade = action.NewUpgradeAction(config, spec)
+		err := upgrade.Run()
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("refusing to upgrade"))
+		Expect(runner.IncludesCmds([][]string{
+			{constants.TargetKairosAgentPath},
+		})).ToNot(Succeed(), "target agent must not run on downgrade refusal")
+	})
+
+	It("reads the node's own KAIROS_INIT_VERSION when chrooted into the node under Kubernetes", func() {
+		// The documented Trusted Boot upgrade through kairos-operator runs
+		// `chroot /host kairos-agent upgrade` from a pod. The pod's
+		// environment survives the chroot, so the agent sees
+		// KUBERNETES_SERVICE_HOST, but HOST_DIR does not exist inside the
+		// chroot and /etc/kairos-release is already the node's file.
+		GinkgoT().Setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
+		GinkgoT().Setenv("HOST_DIR", "/host")
+		Expect(fs.WriteFile(constants.KairosReleaseFile, []byte(`KAIROS_INIT_VERSION="v4.3.0"`+"\n"), constants.FilePerm)).To(Succeed())
+		extractor.SideEffect = func(imageRef, destination, platformRef string) error {
+			if err := fsutils.MkdirAll(fs, filepath.Join(destination, "etc"), constants.DirPerm); err != nil {
+				return err
+			}
+			return fs.WriteFile(filepath.Join(destination, "etc/kairos-release"),
+				[]byte(`KAIROS_INIT_VERSION="v4.2.0"`+"\n"), 0o644)
+		}
+
+		upgrade = action.NewUpgradeAction(config, spec)
+		err := upgrade.Run()
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("refusing to upgrade"))
 	})
 
 	It("refuses when the target image carries no KAIROS_INIT_VERSION at all", func() {

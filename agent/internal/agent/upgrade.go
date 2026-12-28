@@ -16,8 +16,10 @@ import (
 	k8sutils "github.com/kairos-io/kairos/v4/agent/pkg/utils/k8s"
 	"github.com/kairos-io/kairos/v4/sdk/collector"
 	sdkConfig "github.com/kairos-io/kairos/v4/sdk/types/config"
+	sdkFS "github.com/kairos-io/kairos/v4/sdk/types/fs"
 	"github.com/kairos-io/kairos/v4/sdk/utils"
 	"github.com/kairos-io/kairos/v4/sdk/versioneer"
+	"github.com/twpayne/go-vfs/v5"
 )
 
 func CurrentImage(registry string) (string, error) {
@@ -63,7 +65,7 @@ func Upgrade(
 	source string, strictValidations bool, dirs []string, upgradeEntry string, allowInsecureRegistries bool, dryRun bool, excludes ...string) error {
 	bus.Manager.Initialize()
 
-	fixedDirs := hostConfigDirs(dirs)
+	fixedDirs := hostConfigDirs(vfs.OSFS, dirs)
 
 	if internalutils.UkiBootMode() == internalutils.UkiHDD {
 		return upgradeUki(source, fixedDirs, upgradeEntry, strictValidations, allowInsecureRegistries, dryRun)
@@ -76,16 +78,17 @@ func Upgrade(
 // system's filesystem. Under Kubernetes the upgrade runs in a pod with the host
 // root bind-mounted somewhere else (/host by default, HOST_DIR when it is set),
 // and without the prefix the upgrade would read the container's own configs
-// instead of the node's. GetHostDirForK8s returns "" outside Kubernetes, which
-// filepath.Join leaves the paths alone.
+// instead of the node's. GetHostDirForK8s returns "" outside Kubernetes, and
+// when the host dir does not exist, and filepath.Join then leaves the paths
+// alone.
 //
 // The result holds exactly one entry per input. It is built with a zero length
 // and a reserved capacity on purpose: `make([]string, len(dirs))` followed by
 // append would prefix the real paths with len(dirs) empty strings, and the
 // collector drops an unreadable scan directory without a word, so those would
 // be scanned silently on every upgrade (kairos-io/kairos#5389).
-func hostConfigDirs(dirs []string) []string {
-	hostdir := k8sutils.GetHostDirForK8s()
+func hostConfigDirs(fs sdkFS.KairosFS, dirs []string) []string {
+	hostdir := k8sutils.GetHostDirForK8s(fs)
 	fixedDirs := make([]string, 0, len(dirs))
 	for _, dir := range dirs {
 		fixedDirs = append(fixedDirs, filepath.Join(hostdir, dir))
@@ -219,7 +222,7 @@ func newerReleases(registry string) (versioneer.TagList, error) {
 // generateUpgradeConfForCLIArgs creates a kairos configuration for `--source` and `--recovery` and `--excluded-paths`
 // command line arguments. It will be added to the rest of the configurations.
 func generateUpgradeConfForCLIArgs(source, upgradeEntry string, allowInsecureRegistries bool, excludes ...string) (string, error) {
-	upgradeConfig := ExtraConfigUpgrade{}
+	upgradeConfig := ExtraConfigUpgrade{P2PSource: UpgradeP2PFlags}
 
 	upgradeConfig.Upgrade.Entry = upgradeEntry
 	upgradeConfig.Upgrade.AllowInsecureRegistries = allowInsecureRegistries
@@ -254,4 +257,19 @@ type ExtraConfigUpgrade struct {
 		ExcludedPaths           []string `json:"excluded-paths,omitempty"`
 		AllowInsecureRegistries bool     `json:"allow-insecure-registries,omitempty"`
 	} `json:"upgrade,omitempty"`
+	// P2PSource carries the (experimental) --p2p-* flags, it is merged under
+	// the p2p-source block of the cloud-config files.
+	P2PSource *ExtraConfigP2PSource `json:"p2p-source,omitempty"`
+}
+
+// UpgradeP2PFlags holds the (experimental) --p2p-* flags of `upgrade`, set by the command.
+var UpgradeP2PFlags *ExtraConfigP2PSource
+
+// ExtraConfigP2PSource is the p2p-source block built from command line flags.
+type ExtraConfigP2PSource struct {
+	Experimental bool     `json:"experimental,omitempty"`
+	Bind         string   `json:"bind,omitempty"`
+	Port         int      `json:"port,omitempty"`
+	Allow        []string `json:"allow,omitempty"`
+	Insecure     bool     `json:"insecure,omitempty"`
 }
