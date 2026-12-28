@@ -2,9 +2,13 @@ package bus_test
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"sync"
 
 	"github.com/kairos-io/kairos/v4/agent/internal/bus"
+	events "github.com/kairos-io/kairos/v4/sdk/bus"
+	"github.com/mudler/go-pluggable"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -110,6 +114,56 @@ var _ = Describe("Bus", func() {
 			}
 			Expect(names).To(ContainElement("first"))
 			Expect(names).ToNot(ContainElement("second"))
+		})
+	})
+
+	Context("provider errors", func() {
+		var providerDir string
+
+		BeforeEach(func() {
+			providerDir = GinkgoT().TempDir()
+			Expect(os.WriteFile(filepath.Join(providerDir, "agent-provider-failing"),
+				[]byte("#!/bin/sh\ncat >/dev/null\necho '{\"error\": \"no token supplied\"}'\n"), 0o755)).To(Succeed())
+			Expect(os.WriteFile(filepath.Join(providerDir, "agent-provider-answering"),
+				[]byte("#!/bin/sh\ncat >/dev/null\necho '{\"data\": \"answered\"}'\n"), 0o755)).To(Succeed())
+		})
+
+		It("returns the error of a failing provider from PublishCollectingErrors and lets the others answer", func() {
+			b := bus.NewBus()
+			b.Initialize(providerDir)
+
+			var (
+				mu      sync.Mutex
+				answers []string
+			)
+			b.Response(events.EventInstall, func(_ *pluggable.Plugin, r *pluggable.EventResponse) {
+				mu.Lock()
+				defer mu.Unlock()
+				if !r.Errored() {
+					answers = append(answers, r.Data)
+				}
+			})
+
+			err := b.PublishCollectingErrors(events.EventInstall, events.InstallPayload{})
+			Expect(err).To(MatchError(ContainSubstring("no token supplied")))
+			Expect(err).To(MatchError(ContainSubstring("agent-provider-failing")))
+			Expect(answers).To(ConsistOf("answered"))
+		})
+
+		It("returns no error from PublishCollectingErrors when every provider answers", func() {
+			Expect(os.Remove(filepath.Join(providerDir, "agent-provider-failing"))).To(Succeed())
+			b := bus.NewBus()
+			b.Initialize(providerDir)
+
+			Expect(b.PublishCollectingErrors(events.EventInstall, events.InstallPayload{})).To(Succeed())
+		})
+
+		It("still ends the process on a provider error for a plain Publish", func() {
+			cmd := exec.Command(os.Args[0], "-test.run=^TestBus$")
+			cmd.Env = append(os.Environ(), "BUS_TEST_PUBLISH_CHILD="+providerDir)
+			out, err := cmd.CombinedOutput()
+			Expect(err).To(HaveOccurred(), string(out))
+			Expect(string(out)).To(ContainSubstring("no token supplied"))
 		})
 	})
 })

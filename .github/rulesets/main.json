@@ -1,0 +1,84 @@
+{
+  "name": "main",
+  "target": "branch",
+  "enforcement": "active",
+  "conditions": {
+    "ref_name": {
+      "exclude": [],
+      "include": [
+        "~DEFAULT_BRANCH"
+      ]
+    }
+  },
+  "rules": [
+    {
+      "type": "deletion"
+    },
+    {
+      "type": "non_fast_forward"
+    },
+    {
+      "type": "pull_request",
+      "parameters": {
+        "required_approving_review_count": 1,
+        "dismiss_stale_reviews_on_push": true,
+        "required_reviewers": [],
+        "require_code_owner_review": true,
+        "require_last_push_approval": true,
+        "required_review_thread_resolution": false,
+        "require_extra_approval_for_unattributed_changes": true,
+        "allowed_merge_methods": [
+          "squash",
+          "rebase"
+        ]
+      }
+    },
+    {
+      "type": "required_status_checks",
+      "parameters": {
+        "strict_required_status_checks_policy": false,
+        "do_not_enforce_on_create": false,
+        "required_status_checks": [
+          {
+            "context": "unit-tests / test",
+            "integration_id": 15368
+          },
+          {
+            "context": "lint / lint / golangci_lint",
+            "integration_id": 15368
+          },
+          {
+            "context": "lint / lint / shellcheck-lint",
+            "integration_id": 15368
+          },
+          {
+            "context": "lint / lint / hadolint",
+            "integration_id": 15368
+          },
+          {
+            "context": "lint / lint / yamllint",
+            "integration_id": 15368
+          },
+          {
+            "context": "qa-gate",
+            "integration_id": 15368
+          },
+          {
+            "context": "conventional-title",
+            "integration_id": 15368
+          },
+          {
+            "context": "pr-gate"
+          }
+        ]
+      }
+    }
+  ],
+  "bypass_actors": [
+    {
+      "actor_id": null,
+      "actor_type": "OrganizationAdmin",
+      "bypass_mode": "always"
+    }
+  ]
+}

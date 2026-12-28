@@ -119,6 +119,7 @@ var _ = Describe("PhoneHome credentials from another server", func() {
 			phonehome.WithCredentialsPath(credsPath),
 			phonehome.WithMachineIDFunc(func() string { return "machine" }),
 			phonehome.WithLogger(sdkLogger.NewNullLogger()),
+			phonehome.WithTPMOpener(noTPM),
 		)
 	}
 
@@ -173,6 +174,56 @@ var _ = Describe("PhoneHome credentials from another server", func() {
 		Expect(registers).To(Equal(1))
 		Expect(readCreds()).To(Equal(phonehome.Credentials{
 			NodeID: "node", APIKey: "new-key", ServerURL: server.server.URL,
+		}))
+
+		cancel()
+		Eventually(done, 5*time.Second).Should(Receive(BeNil()))
+	})
+
+	It("answers the TPM challenge when it registers again after a refused key", func() {
+		ts := newTPMServer()
+		DeferCleanup(ts.server.Close)
+		// tpmServer only registers nodes. In front of it, /api/v1/ws accepts
+		// the key it issues and refuses any other.
+		accepted := make(chan struct{}, 1)
+		mux := http.NewServeMux()
+		mux.HandleFunc("/api/v1/nodes/register", ts.register)
+		mux.HandleFunc("/api/v1/ws", func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("token") != "test-api-key" {
+				http.Error(w, `{"error":"invalid token"}`, http.StatusUnauthorized)
+				return
+			}
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			accepted <- struct{}{}
+			_, _, _ = conn.ReadMessage()
+		})
+		front := httptest.NewServer(mux)
+		DeferCleanup(front.Close)
+		writeCreds(phonehome.Credentials{NodeID: "old", APIKey: "old-key", ServerURL: front.URL})
+
+		client := phonehome.NewClient(
+			&phonehome.Config{URL: front.URL, RegistrationToken: "token", ReconnectBackoff: 10 * time.Millisecond},
+			phonehome.WithCredentialsPath(credsPath),
+			phonehome.WithMachineIDFunc(func() string { return "machine" }),
+			phonehome.WithLogger(sdkLogger.NewNullLogger()),
+			phonehome.WithTPMOpener(emulatedTPM),
+		)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- client.Run(ctx) }()
+
+		Eventually(accepted, 10*time.Second).Should(Receive())
+		ts.mu.Lock()
+		Expect(ts.verified).To(BeTrue())
+		Expect(ts.requests).To(HaveLen(2))
+		ts.mu.Unlock()
+		Expect(readCreds()).To(Equal(phonehome.Credentials{
+			NodeID: "test-node-id", APIKey: "test-api-key", ServerURL: front.URL,
 		}))
 
 		cancel()
