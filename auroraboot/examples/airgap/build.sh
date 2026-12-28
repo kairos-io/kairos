@@ -13,18 +13,18 @@ pushd data
     docker save bundle -o bundle.tar
 popd
 
+IMAGE=quay.io/kairos/hadron:v0.6.3-standard-amd64-generic-v4.9.3-k3s-v1.37.3-k3s1
+
 docker run -v "$PWD"/config.yaml:/config.yaml \
              -v "$PWD"/build:/tmp/auroraboot \
              -v "$PWD"/data:/tmp/data \
-             --rm -ti quay.io/kairos/auroraboot:v0.2.0 \
+             --rm -ti quay.io/kairos/auroraboot:v4.9.3 \
              --set "disable_http_server=true" \
              --set "disable_netboot=true" \
-             --set "iso.data=/tmp/data" \
+             --set "container_image=oci://$IMAGE" \
+             --set "iso.overlay_iso=/tmp/data" \
              --cloud-config /config.yaml \
-             --set "state_dir=/tmp/auroraboot" \
-             --set "artifact_version=v1.6.1-k3sv1.26.1+k3s1" \
-             --set "release_version=v1.6.1" \
-             --set "flavor=fedora" \
-             --set "repository=kairos-io/provider-kairos"
+             --set "state_dir=/tmp/auroraboot"
 
-echo "Custom ISO ready at $PWD/build/kairos.iso.custom.iso"
+echo "Custom ISO ready at:"
+ls "$PWD"/build/*.iso
