@@ -290,7 +290,7 @@ func ResolveDigest(targetImage string, auth *registrytypes.AuthConfig, t http.Ro
 		transport.WithRetryPredicate(defaultRetryPredicate),
 	)
 	remoteOpts := []remote.Option{remote.WithTransport(tr)}
-	if auth != nil && (o.authRegistry == "" || ref.Context().RegistryStr() == o.authRegistry) {
+	if auth != nil && o.authAllowed(ref.Context().RegistryStr()) {
 		remoteOpts = append(remoteOpts, remote.WithAuth(staticAuth{auth}))
 	} else {
 		remoteOpts = append(remoteOpts, remote.WithAuthFromKeychain(authn.DefaultKeychain))
