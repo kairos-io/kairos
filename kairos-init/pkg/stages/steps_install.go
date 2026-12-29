@@ -90,6 +90,9 @@ func GetInstallStage(sis values.System, logger logger.KairosLogger) ([]schema.St
 		l4tVersion = getEnvOrDefault("L4T_VERSION", "39.2.1")
 		logger.Logger.Info().Msgf("NVIDIA Thor detected, using L4T version %s for repository setup", l4tVersion)
 	}
+	// NVIDIA names the apt dists after major.minor only (r36.4, r39.2), even
+	// when the L4T release has a patch number (39.2.1 has no dist).
+	l4tDist := l4tRepoDist(l4tVersion)
 
 	stage := []schema.Stage{
 		{
@@ -200,14 +203,14 @@ func GetInstallStage(sis values.System, logger logger.KairosLogger) ([]schema.St
 				"curl -fSsL https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2004/x86_64/3bf863cc.pub | gpg --dearmor | tee /usr/share/keyrings/nvidia-drivers-2004.gpg > /dev/null 2>&1",
 				"curl -fSsL https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/3bf863cc.pub | gpg --dearmor | tee /usr/share/keyrings/nvidia-drivers-2204.gpg > /dev/null 2>&1",
 				"curl -fSsL https://repo.download.nvidia.com/jetson/jetson-ota-public.asc | gpg --dearmor | tee /usr/share/keyrings/jetson-ota.gpg > /dev/null 2>&1",
-				fmt.Sprintf("echo 'deb [signed-by=/usr/share/keyrings/jetson-ota.gpg] https://repo.download.nvidia.com/jetson/common r%s main' | tee -a /etc/apt/sources.list.d/nvidia-drivers.list", l4tVersion),
+				fmt.Sprintf("echo 'deb [signed-by=/usr/share/keyrings/jetson-ota.gpg] https://repo.download.nvidia.com/jetson/common r%s main' | tee -a /etc/apt/sources.list.d/nvidia-drivers.list", l4tDist),
 			},
 		},
 		{
 			Name: "Setup Nvidia L4T repositories for Thor",
 			If:   isNvidiaThorBoard,
 			Commands: []string{
-				fmt.Sprintf("echo 'deb [signed-by=/usr/share/keyrings/jetson-ota.gpg] https://repo.download.nvidia.com/jetson/som r%s main' | tee -a /etc/apt/sources.list.d/nvidia-drivers.list", l4tVersion),
+				fmt.Sprintf("echo 'deb [signed-by=/usr/share/keyrings/jetson-ota.gpg] https://repo.download.nvidia.com/jetson/som r%s main' | tee -a /etc/apt/sources.list.d/nvidia-drivers.list", l4tDist),
 			},
 		},
 		{
@@ -218,7 +221,7 @@ func GetInstallStage(sis values.System, logger logger.KairosLogger) ([]schema.St
 				// Add NVIDIA repositories
 				"echo 'deb [signed-by=/usr/share/keyrings/nvidia-drivers-2204.gpg] https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/ /' | tee -a /etc/apt/sources.list.d/nvidia-drivers.list",
 				"echo 'deb [signed-by=/usr/share/keyrings/nvidia-drivers-2004.gpg] https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2004/x86_64/ /' | tee -a /etc/apt/sources.list.d/nvidia-drivers.list",
-				fmt.Sprintf("echo 'deb [signed-by=/usr/share/keyrings/jetson-ota.gpg] https://repo.download.nvidia.com/jetson/%s r%s main' | tee -a /etc/apt/sources.list.d/nvidia-drivers.list", boardModel, l4tVersion),
+				fmt.Sprintf("echo 'deb [signed-by=/usr/share/keyrings/jetson-ota.gpg] https://repo.download.nvidia.com/jetson/%s r%s main' | tee -a /etc/apt/sources.list.d/nvidia-drivers.list", boardModel, l4tDist),
 			},
 		},
 		{
@@ -1122,6 +1125,16 @@ func ProviderBuildInstallEvent(sis values.System, logger logger.KairosLogger) er
 		return combinedErr
 	}
 	return nil
+}
+
+// l4tRepoDist turns an L4T release such as "39.2.1" into the name of the
+// matching NVIDIA apt dist ("39.2"), which only carries major.minor.
+func l4tRepoDist(version string) string {
+	parts := strings.Split(version, ".")
+	if len(parts) > 2 {
+		parts = parts[:2]
+	}
+	return strings.Join(parts, ".")
 }
 
 func getEnvOrDefault(key, defaultValue string) string {
