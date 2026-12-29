@@ -41,6 +41,7 @@ func RegisterCMD(toolName string) *cli.Command {
 		will decode the QR code from ~/Downloads/screenshot.png and bootstrap the node remotely.
 
 		If the image is omitted, a screenshot will be taken and used to decode the QR code.
+		An argument that is not an existing file is used as the pairing token directly.
 
 		See also https://kairos.io/docs/getting-started/ for documentation.
 		`, fullName)
@@ -50,7 +51,7 @@ func RegisterCMD(toolName string) *cli.Command {
 		UsageText:   fmt.Sprintf("%s --reboot --device /dev/sda /image/snapshot.png", fullName),
 		Usage:       usage,
 		Description: description,
-		ArgsUsage:   "Register optionally accepts an image. If nothing is passed will take a screenshot of the screen and try to decode the QR code",
+		ArgsUsage:   "Register optionally accepts an image or a pairing token. If nothing is passed will take a screenshot of the screen and try to decode the QR code",
 		Flags: []cli.Flag{
 			&cli.StringFlag{
 				Name:     "config",
@@ -90,17 +91,6 @@ func RegisterCMD(toolName string) *cli.Command {
 	}
 }
 
-// isDirectory determines if a file represented
-// by `path` is a directory or not.
-func isDirectory(path string) (bool, error) {
-	fileInfo, err := os.Stat(path)
-	if err != nil {
-		return false, err
-	}
-
-	return fileInfo.IsDir(), err
-}
-
 func isReadable(fileName string) bool {
 	file, err := os.Open(fileName)
 	if err != nil {
@@ -120,15 +110,15 @@ func register(loglevel, arg, configFile, device string, reboot, poweroff bool, t
 	ctx, cancel := pairingContext(timeout)
 	defer cancel()
 
+	// An argument that is not an existing path is a pairing token, not an image.
 	if arg != "" {
-		isDir, err := isDirectory(arg)
-		if err == nil && isDir {
-			return fmt.Errorf("cannot register with a directory, please pass a file")
-		} else if err != nil {
-			return err
-		}
-		if !isReadable(arg) {
-			return fmt.Errorf("cannot register with a file that is not readable")
+		if info, err := os.Stat(arg); err == nil {
+			if info.IsDir() {
+				return fmt.Errorf("cannot register with a directory, please pass a file")
+			}
+			if !isReadable(arg) {
+				return fmt.Errorf("cannot register with a file that is not readable")
+			}
 		}
 	}
 	// dmesg -D to suppress tty ev
