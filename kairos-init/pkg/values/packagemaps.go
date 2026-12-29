@@ -389,6 +389,20 @@ var KernelPackages = PackageMap{
 			},
 		},
 	},
+	// A distro key replaces the family key, so Leap repeats kernel-default.
+	OpenSUSELeap: {
+		ArchCommon: {
+			Common: {
+				"kernel-default",
+			},
+			// On Leap 16.0 erofs.ko only ships in kernel-default-extra, and
+			// without it EROFS system extensions cannot be mounted.
+			// See kairos-io/kairos#6434.
+			">=16.0": {
+				"kernel-default-extra",
+			},
+		},
+	},
 }
 
 // KernelPackagesTrustedBoot Separated kernel package for trusted boot as we dont want to install the same packages on both variants

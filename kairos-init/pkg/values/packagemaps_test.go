@@ -180,3 +180,41 @@ func TestUbuntuKernelPackages(t *testing.T) {
 		}
 	}
 }
+
+// On Leap 16.0 erofs.ko ships in kernel-default-extra, so the kernel packages
+// must include it there, and only there: Leap 15 and Tumbleweed keep the plain
+// kernel-default. See kairos-io/kairos#6434.
+func TestOpenSUSEKernelPackagesErofs(t *testing.T) {
+	cases := []struct {
+		name   string
+		system System
+		extra  bool
+	}{
+		{"opensuse leap 16.0 amd64", System{Distro: OpenSUSELeap, Family: SUSEFamily, Arch: ArchAMD64, Version: "16.0"}, true},
+		{"opensuse leap 16.0 arm64", System{Distro: OpenSUSELeap, Family: SUSEFamily, Arch: ArchARM64, Version: "16.0"}, true},
+		{"opensuse leap 15.6", System{Distro: OpenSUSELeap, Family: SUSEFamily, Arch: ArchAMD64, Version: "15.6"}, false},
+		{"opensuse tumbleweed", System{Distro: OpenSUSETumbleweed, Family: SUSEFamily, Arch: ArchAMD64, Version: "20250101"}, false},
+		{"sles 15.6", System{Distro: SLES, Family: SUSEFamily, Arch: ArchAMD64, Version: "15.6"}, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			l := logger.NewKairosLogger("test", "error", false)
+			pkgs, err := GetKernelPackagesFor(tc.system, false, Generic.String(), l)
+			if err != nil {
+				t.Fatalf("GetKernelPackagesFor: %v", err)
+			}
+			var hasKernel, hasExtra bool
+			for _, p := range pkgs {
+				hasKernel = hasKernel || p == "kernel-default"
+				hasExtra = hasExtra || p == "kernel-default-extra"
+			}
+			if !hasKernel {
+				t.Errorf("kernel-default missing for %+v: got %v", tc.system, pkgs)
+			}
+			if hasExtra != tc.extra {
+				t.Errorf("kernel-default-extra for %+v: got %v, want %v (packages %v)", tc.system, hasExtra, tc.extra, pkgs)
+			}
+		})
+	}
+}
