@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/distribution/reference"
 	"github.com/kairos-io/kairos/v4/agent/pkg/action"
 	"github.com/kairos-io/kairos/v4/agent/pkg/constants"
 	"github.com/kairos-io/kairos/v4/agent/pkg/implementations/spec"
@@ -21,6 +22,7 @@ import (
 	sdkConstants "github.com/kairos-io/kairos/v4/sdk/constants"
 	"github.com/kairos-io/kairos/v4/sdk/machine"
 	sdkConfig "github.com/kairos-io/kairos/v4/sdk/types/config"
+	"github.com/kairos-io/kairos/v4/sdk/types/images"
 )
 
 // Command names the fleet server can send. This is the wire vocabulary of
@@ -113,8 +115,10 @@ func persistentMountPoint(config *sdkConfig.Config) (string, error) {
 // passes its own Stop method in.
 func DefaultCommandHandler(serverURL string, apiKey func() string, isAllowed func(string) bool, stop func(), systemConfig *sdkConfig.Config, phonehomeConfig ...*Config) CommandHandler {
 	retries, retryInterval := artifactDownloadRetrySettings(nil)
+	requireDigest := false
 	if len(phonehomeConfig) > 0 {
 		retries, retryInterval = artifactDownloadRetrySettings(phonehomeConfig[0])
+		requireDigest = phonehomeConfig[0] != nil && phonehomeConfig[0].RequireDigest
 	}
 
 	return func(cmd CommandData) (string, error) {
@@ -135,6 +139,11 @@ func DefaultCommandHandler(serverURL string, apiKey func() string, isAllowed fun
 			return string(out), err
 
 		case commandUpgrade, commandUpgradeRecovery:
+			if requireDigest {
+				if err := checkPinnedByDigest(cmd.Args[argSource]); err != nil {
+					return "", err
+				}
+			}
 			return handleUpgrade(ctx, cmd, serverURL, apiKey(), systemConfig, retries, retryInterval, isAllowed)
 
 		case commandReset:
@@ -156,6 +165,27 @@ func DefaultCommandHandler(serverURL string, apiKey func() string, isAllowed fun
 			return "", fmt.Errorf("unknown command: %s", cmd.Command)
 		}
 	}
+}
+
+// checkPinnedByDigest accepts an upgrade source only when it is an OCI image
+// named by digest, read the way kairos-agent upgrade will read it.
+func checkPinnedByDigest(source string) error {
+	refuse := fmt.Errorf("phonehome.require_digest is set, and the upgrade source %q is not an image named by digest (oci:<image>@sha256:<digest>)", source)
+	if source == "" || strings.HasPrefix(source, "artifact:") {
+		return refuse
+	}
+	src, err := images.NewSrcFromURI(source)
+	if err != nil || !src.IsDocker() {
+		return refuse
+	}
+	named, err := reference.ParseNormalizedNamed(src.Value())
+	if err != nil {
+		return refuse
+	}
+	if _, ok := named.(reference.Canonical); !ok {
+		return refuse
+	}
+	return nil
 }
 
 func artifactDownloadRetrySettings(config *Config) (int, time.Duration) {

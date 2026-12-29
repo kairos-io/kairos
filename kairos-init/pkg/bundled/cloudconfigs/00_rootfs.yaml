@@ -86,7 +86,7 @@ stages:
         mask:
           - systemd-machine-id-commit.service
   rootfs.after:
-    - if: '[ -r /run/cos/custom-layout.env ] && [ ! -f "/run/cos/recovery_mode" ] && [ ! -f /run/cos/live_mode ]'
+    - if: '[ -r /run/cos/custom-layout.env ] && [ ! -f "/run/cos/recovery_mode" ] && [ ! -f /run/cos/live_mode ] && [ ! -f /run/cos/microvm_mode ]'
       name: "add custom bind and ephemeral mounts to /run/cos/cos-layout.env"
       commands:
         - |
@@ -107,7 +107,8 @@ stages:
     # refuses that open on write-protected media before the plugin even looks
     # at whether there is anything to grow. immucore writes write_protected when
     # it detects such media.
-    - if: '[ ! -f /run/cos/recovery_mode ] && [ ! -f /run/cos/live_mode ] && [ ! -f /run/cos/write_protected ]'
+    # A microvm guest has no persistent partition at all.
+    - if: '[ ! -f /run/cos/recovery_mode ] && [ ! -f /run/cos/live_mode ] && [ ! -f /run/cos/write_protected ] && [ ! -f /run/cos/microvm_mode ]'
       name: "Grow persistent"
       layout:
         device:

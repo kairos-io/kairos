@@ -10,7 +10,7 @@ import (
 	"testing"
 
 	"github.com/Masterminds/semver/v3"
-	gogithub "github.com/google/go-github/v77/github"
+	gogithub "github.com/google/go-github/v93/github"
 	"github.com/kairos-io/kairos/v4/agent/pkg/github"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
