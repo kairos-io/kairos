@@ -202,7 +202,132 @@ var _ = Describe("reusable-factory.yaml test keys", func() {
 			iso := stepIndex(steps, func(s factoryStep) bool { return s.ID == "generate-iso" })
 			Expect(iso).ToNot(Equal(-1))
 			Expect(steps[iso].Env).To(HaveKeyWithValue("SYSEXT_DIR_INPUT",
-				"${{ steps.test-sysext.outputs.sysext_dir || inputs.sysext_dir }}"))
+				"${{ steps.test-sysext.outputs.sysext_dir || steps.sysext-artifact.outputs.dir || inputs.sysext_dir }}"))
 		})
+	})
+})
+
+var _ = Describe("reusable-factory.yaml sysext_artifact", func() {
+	var steps []factoryStep
+
+	BeforeEach(func() { steps = factoryBuildSteps() })
+
+	checkStep := func() int {
+		i := stepIndex(steps, func(s factoryStep) bool { return strings.Contains(s.Run, "sysext_artifact and sysext_dir") })
+		Expect(i).ToNot(Equal(-1), "no step rejects sysext_artifact with sysext_dir")
+		return i
+	}
+
+	runCheck := func(env ...string) (string, error) {
+		cmd := exec.Command("bash", "-e", "-c", steps[checkStep()].Run)
+		cmd.Env = append([]string{"PATH=/usr/bin:/bin", "ISO=true", "MODEL=generic"}, env...)
+		var out bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &out, &out
+		err := cmd.Run()
+		return out.String(), err
+	}
+
+	It("is an optional string input that is empty by default", func() {
+		data, err := os.ReadFile(filepath.Join(workflowsDir, "reusable-factory.yaml"))
+		Expect(err).ToNot(HaveOccurred())
+		var w factoryWorkflow
+		Expect(yaml.Unmarshal(data, &w)).To(Succeed())
+		in, ok := w.On.WorkflowCall.Inputs["sysext_artifact"]
+		Expect(ok).To(BeTrue(), "reusable-factory.yaml has no sysext_artifact input")
+		Expect(in.Type).To(Equal("string"))
+		Expect(in.Required).To(BeFalse())
+		Expect(in.Default.Kind).To(Equal(yaml.ScalarNode), "sysext_artifact needs an explicit default")
+		Expect(in.Default.Value).To(BeEmpty())
+	})
+
+	It("is checked before the worker is cleaned up", func() {
+		cleanup := stepIndex(steps, func(s factoryStep) bool { return s.Name == "Release space from worker" })
+		Expect(cleanup).ToNot(Equal(-1))
+		Expect(checkStep()).To(BeNumerically("<", cleanup))
+	})
+
+	It("rejects sysext_dir and names both inputs", func() {
+		out, err := runCheck("SYSEXT_ARTIFACT=ext", "SYSEXT_DIR=/some/dir")
+		Expect(err).To(HaveOccurred())
+		Expect(out).To(ContainSubstring("::error::"))
+		Expect(out).To(ContainSubstring("sysext_artifact"))
+		Expect(out).To(ContainSubstring("sysext_dir"))
+	})
+
+	It("rejects generate_test_sysext and names both inputs", func() {
+		out, err := runCheck("SYSEXT_ARTIFACT=ext", "GENERATE_TEST_SYSEXT=true")
+		Expect(err).To(HaveOccurred())
+		Expect(out).To(ContainSubstring("::error::"))
+		Expect(out).To(ContainSubstring("sysext_artifact"))
+		Expect(out).To(ContainSubstring("generate_test_sysext"))
+	})
+
+	It("rejects a build that makes no ISO or a model other than generic", func() {
+		for _, env := range [][]string{{"ISO=false"}, {"MODEL=rpi4"}} {
+			out, err := runCheck(append([]string{"SYSEXT_ARTIFACT=ext"}, env...)...)
+			Expect(err).To(HaveOccurred(), env[0])
+			Expect(out).To(ContainSubstring("::error::"))
+			Expect(out).To(ContainSubstring("sysext_artifact"))
+		}
+	})
+
+	It("accepts the input on its own for an ISO build, and ignores it when unset", func() {
+		out, err := runCheck("SYSEXT_ARTIFACT=ext")
+		Expect(err).ToNot(HaveOccurred(), out)
+		out, err = runCheck("SYSEXT_DIR=/some/dir", "GENERATE_TEST_SYSEXT=true", "ISO=false")
+		Expect(err).ToNot(HaveOccurred(), out)
+	})
+
+	It("downloads and checks the artifact only when it is set", func() {
+		dl := stepIndex(steps, func(s factoryStep) bool {
+			return strings.HasPrefix(s.Uses, "actions/download-artifact@") &&
+				fmt.Sprint(s.With["name"]) == "${{ inputs.sysext_artifact }}"
+		})
+		Expect(dl).ToNot(Equal(-1), "no step downloads the sysext_artifact")
+		Expect(steps[dl].If).To(Equal("inputs.sysext_artifact != ''"))
+		Expect(steps[dl].With).To(HaveKeyWithValue("path", "${{ runner.temp }}/sysext-artifact"))
+
+		c := stepIndex(steps, func(s factoryStep) bool { return s.ID == "sysext-artifact" })
+		Expect(c).ToNot(Equal(-1), "no step with id sysext-artifact")
+		Expect(steps[c].If).To(Equal("inputs.sysext_artifact != ''"))
+		Expect(c).To(BeNumerically(">", dl))
+		iso := stepIndex(steps, func(s factoryStep) bool { return s.ID == "generate-iso" })
+		Expect(c).To(BeNumerically("<", iso))
+	})
+
+	It("fails on an artifact without a top level *.sysext.raw and lists the files otherwise", func() {
+		c := stepIndex(steps, func(s factoryStep) bool { return s.ID == "sysext-artifact" })
+		Expect(c).ToNot(Equal(-1))
+		run := func(dir, summary, output string) (string, error) {
+			cmd := exec.Command("bash", "-e", "-c", steps[c].Run)
+			cmd.Env = []string{"PATH=/usr/bin:/bin", "SYSEXT_ARTIFACT=ext", "SYSEXT_ARTIFACT_DIR=" + dir,
+				"GITHUB_STEP_SUMMARY=" + summary, "GITHUB_OUTPUT=" + output}
+			var out bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &out, &out
+			err := cmd.Run()
+			return out.String(), err
+		}
+		tmp := GinkgoT().TempDir()
+		summary, output := filepath.Join(tmp, "summary"), filepath.Join(tmp, "output")
+
+		empty := filepath.Join(tmp, "empty")
+		Expect(os.MkdirAll(filepath.Join(empty, "nested"), 0o755)).To(Succeed())
+		Expect(os.WriteFile(filepath.Join(empty, "nested", "a.sysext.raw"), nil, 0o644)).To(Succeed())
+		out, err := run(empty, summary, output)
+		Expect(err).To(HaveOccurred())
+		Expect(out).To(ContainSubstring("::error::"))
+
+		full := filepath.Join(tmp, "full")
+		Expect(os.MkdirAll(full, 0o755)).To(Succeed())
+		Expect(os.WriteFile(filepath.Join(full, "a.sysext.raw"), nil, 0o644)).To(Succeed())
+		out, err = run(full, summary, output)
+		Expect(err).ToNot(HaveOccurred(), out)
+		got, err := os.ReadFile(summary)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(string(got)).To(ContainSubstring("- `a.sysext.raw`\n"))
+		Expect(string(got)).ToNot(ContainSubstring("\\"))
+		got, err = os.ReadFile(output)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(string(got)).To(Equal("dir=" + full + "\n"))
 	})
 })
