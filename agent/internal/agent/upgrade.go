@@ -62,6 +62,11 @@ func ListNewerReleases(includePrereleases bool, registry string) ([]string, erro
 
 func Upgrade(
 	source string, strictValidations bool, dirs []string, upgradeEntry string, allowInsecureRegistries bool, dryRun bool, excludes ...string) error {
+	uki := internalutils.UkiBootMode() == internalutils.UkiHDD
+	if err := checkUkiExcludes(uki, excludes); err != nil {
+		return err
+	}
+
 	bus.Manager.Initialize()
 
 	fixedDirs := make([]string, len(dirs))
@@ -73,7 +78,7 @@ func Upgrade(
 		fixedDirs = append(fixedDirs, filepath.Join(hostdir, dir))
 	}
 
-	if internalutils.UkiBootMode() == internalutils.UkiHDD {
+	if uki {
 		return upgradeUki(source, fixedDirs, upgradeEntry, strictValidations, allowInsecureRegistries, dryRun)
 	} else {
 		return upgrade(source, fixedDirs, upgradeEntry, strictValidations, allowInsecureRegistries, dryRun, excludes...)
@@ -122,6 +127,9 @@ func upgradeUki(sourceImageURL string, dirs []string, upgradeEntry string, stric
 	if err != nil {
 		return err
 	}
+	if hasCloudConfigExcludedPaths(c) {
+		c.Logger.Warnf("upgrade.excluded-paths is ignored on Trusted Boot nodes: the upgrade replaces the EFI image as a whole")
+	}
 	utils.SetEnv(c.Env)
 
 	err = config.CheckConfigForUsers(c)
@@ -153,6 +161,33 @@ func upgradeUki(sourceImageURL string, dirs []string, upgradeEntry string, stric
 	}
 
 	return hook.Run(*c, upgradeSpec, hook.FinishUpgrade...)
+}
+
+// checkUkiExcludes refuses --exclude-path on a Trusted Boot node, where the
+// upgrade installs a single EFI image and there is no file tree to exclude from.
+func checkUkiExcludes(uki bool, excludes []string) error {
+	if uki && len(excludes) > 0 {
+		return fmt.Errorf("--exclude-path is not supported on Trusted Boot nodes: the upgrade replaces the EFI image as a whole")
+	}
+	return nil
+}
+
+// hasCloudConfigExcludedPaths reports whether upgrade.excluded-paths is set to
+// a non-empty value in the loaded configuration.
+func hasCloudConfigExcludedPaths(c *sdkConfig.Config) bool {
+	upgradeVal, ok := c.Collector.Values["upgrade"].(collector.ConfigValues)
+	if !ok {
+		return false
+	}
+	switch paths := upgradeVal["excluded-paths"].(type) {
+	case []interface{}:
+		return len(paths) > 0
+	case []string:
+		return len(paths) > 0
+	case string:
+		return paths != ""
+	}
+	return false
 }
 
 func getConfig(sourceImageURL string, dirs []string, upgradeEntry string, strictValidations bool, allowInsecureRegistries bool, excludes ...string) (*sdkConfig.Config, error) {
