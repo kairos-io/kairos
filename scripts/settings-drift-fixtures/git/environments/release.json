@@ -1,0 +1,9 @@
+{
+  "name": "release",
+  "reviewers": [{ "type": "Team", "slug": "maintainers" }],
+  "prevent_self_review": false,
+  "wait_timer": 0,
+  "can_admins_bypass": true,
+  "deployment_branch_policy": { "protected_branches": false, "custom_branch_policies": true },
+  "deployment_policies": [{ "type": "tag", "name": "v*" }]
+}

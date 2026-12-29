@@ -29,6 +29,11 @@ const (
 	EventAvailableReleases pluggable.EventType = "agent.available_releases"
 	EventVersionImage      pluggable.EventType = "agent.version_image"
 
+	// EventInteractiveInstall is issued by the installer to collect the
+	// prompts a provider wants to add to the wizard. It does not announce an
+	// install: providers that act on an install handle EventInstall, which
+	// every install publishes, and tell the interactive ones apart by the
+	// Type of its payload.
 	EventInteractiveInstall pluggable.EventType = "agent.interactive-install"
 
 	EventAfterReset  pluggable.EventType = "agent.reset.after"
@@ -65,9 +70,28 @@ type ProviderPayload struct {
 	Family   string `json:"family"`   // The family of the system, e.g. "alpine", "debian", "rhel", etc.
 }
 
+// How an install was started, sent as InstallPayload.Type.
+const (
+	// InstallTypeAuto is an unattended install asked for with install.auto.
+	InstallTypeAuto = "auto"
+	// InstallTypeManual is `kairos-agent manual-install` run by hand or by a script.
+	InstallTypeManual = "manual"
+	// InstallTypeInteractive is an install started from the TUI, the web UI or
+	// the MCP server of the installer.
+	InstallTypeInteractive = "interactive"
+)
+
+// EnvInstallType, when set in the environment of `kairos-agent manual-install`,
+// names how the install was started. The installer frontends set it to
+// InstallTypeInteractive.
+const EnvInstallType = "KAIROS_AGENT_INSTALL_TYPE"
+
 type InstallPayload struct {
 	Token  string `json:"token"`
 	Config string `json:"config"`
+	// Type is how the install was started: InstallTypeAuto, InstallTypeManual
+	// or InstallTypeInteractive. It is empty for the pairing flow.
+	Type string `json:"type,omitempty"`
 }
 
 type YAMLPrompt struct {

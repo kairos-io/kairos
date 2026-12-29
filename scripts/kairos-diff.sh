@@ -279,7 +279,12 @@ populate_dep_versions() {
   local makefile gomod intree=0
   if intree_present_at "$kairos_ref" "kairos-init"; then
     intree=1
-    makefile="$(get_intree_content "$kairos_ref" "kairos-init/Makefile")" || return 1
+    # The in-tree kairos-init/Makefile was dropped after v4.3.0 (dcacd712),
+    # its pins were already dead by then. Read it only when the ref has it.
+    makefile=""
+    if intree_present_at "$kairos_ref" "kairos-init/Makefile"; then
+      makefile="$(get_intree_content "$kairos_ref" "kairos-init/Makefile")" || return 1
+    fi
     gomod="$(get_intree_content "$kairos_ref" "go.mod")" || return 1
   else
     local init_ver
@@ -558,14 +563,14 @@ append_component_section() {
     return 0
   fi
   if [[ -z "$old_version" || -z "$new_version" ]]; then
-    append_section_changes "$out_file" "$heading" "- Version: ${old_version:-n/a} -> ${new_version:-n/a}\n- Unable to compare: missing one side of the version range"
+    append_section_changes "$out_file" "$heading" "- Version: ${old_version:-n/a} -> ${new_version:-n/a}"$'\n'"- Unable to compare: missing one side of the version range"
     return 0
   fi
 
   local slug
   slug="$(component_to_slug "$component" || true)"
   if [[ -z "$slug" ]]; then
-    append_section_changes "$out_file" "$heading" "- Version: ${old_version} -> ${new_version}\n- Unable to map component to GitHub repository"
+    append_section_changes "$out_file" "$heading" "- Version: ${old_version} -> ${new_version}"$'\n'"- Unable to map component to GitHub repository"
     return 0
   fi
 
@@ -574,7 +579,7 @@ append_component_section() {
   new_ref="$(normalize_ref_gh "$slug" "$new_version" || true)"
 
   if [[ -z "$old_ref" || -z "$new_ref" ]]; then
-    append_section_changes "$out_file" "$heading" "- Version: ${old_version} -> ${new_version}\n- Unable to resolve refs in repository"
+    append_section_changes "$out_file" "$heading" "- Version: ${old_version} -> ${new_version}"$'\n'"- Unable to resolve refs in repository"
     return 0
   fi
 

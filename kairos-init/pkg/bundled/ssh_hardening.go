@@ -1,5 +1,10 @@
 package bundled
 
+import (
+	"os/exec"
+	"strings"
+)
+
 // SshdHardeningPath is the drop-in file we install so hardened defaults
 // take effect on any distro whose sshd loads /etc/ssh/sshd_config.d/*.conf
 // (all Kairos targets: OpenSSH >= 8.2).
@@ -55,6 +60,13 @@ const SshdHardeningPath = "/etc/ssh/sshd_config.d/05-kairos-hardening.conf"
 // this file pre-empts the OpenSSH default. Both names for sntrup761 are
 // listed so clients that only know the older @openssh.com spelling still
 // land on a PQ hybrid.
+//
+// Ciphers lists only 256-bit keys (kairos-io/kairos#6278). Grover's
+// algorithm lets a quantum computer search a symmetric key space in about
+// the square root of the classical effort, so AES-128 drops to about 64
+// bits of security and AES-256 to about 128. OpenSSH clients have offered
+// aes256-ctr by default since 3.7 (2003), as does golang.org/x/crypto/ssh,
+// so only a client that was explicitly restricted to AES-128 loses access.
 const SshdHardeningConfig = `# Managed by kairos-init. Baseline sshd hardening for every Kairos base
 # image. Draws on the DevSec ssh-baseline (https://github.com/dev-sec/ssh-baseline)
 # for the general shape, tightened where CIS Distribution Independent Linux
@@ -65,7 +77,7 @@ const SshdHardeningConfig = `# Managed by kairos-init. Baseline sshd hardening f
 Protocol 2
 
 # --- Crypto (post-quantum first for OpenSSH 10.x) ---
-Ciphers aes256-gcm@openssh.com,chacha20-poly1305@openssh.com,aes256-ctr,aes128-gcm@openssh.com,aes128-ctr
+Ciphers aes256-gcm@openssh.com,chacha20-poly1305@openssh.com,aes256-ctr
 KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com,curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521,diffie-hellman-group16-sha512,diffie-hellman-group18-sha512,diffie-hellman-group14-sha256
 MACs hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,umac-128-etm@openssh.com,hmac-sha2-256,hmac-sha2-512,umac-128@openssh.com
 HostKeyAlgorithms ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256
@@ -113,3 +125,57 @@ PrintMotd no
 # hardening stage.
 Banner /etc/issue.net
 `
+
+// sshdAlgorithmQueries maps each crypto directive in SshdHardeningConfig to
+// the `ssh -Q` query that lists the names the installed OpenSSH knows.
+// HostKeyAlgorithms uses key-sig because `ssh -Q key` omits the rsa-sha2-*
+// signature names.
+var sshdAlgorithmQueries = map[string]string{
+	"KexAlgorithms":     "kex",
+	"Ciphers":           "cipher",
+	"MACs":              "mac",
+	"HostKeyAlgorithms": "key-sig",
+}
+
+// SshQuery returns the algorithm names `ssh -Q <query>` prints.
+func SshQuery(query string) ([]string, error) {
+	out, err := exec.Command("ssh", "-Q", query).Output()
+	if err != nil {
+		return nil, err
+	}
+	return strings.Fields(string(out)), nil
+}
+
+// FilterSshdAlgorithms drops the KexAlgorithms, Ciphers, MACs and
+// HostKeyAlgorithms entries in config that supported does not list, so an
+// older sshd does not reject the file over names it does not know. A
+// directive is left as is when supported fails or none of its entries
+// would remain.
+func FilterSshdAlgorithms(config string, supported func(query string) ([]string, error)) string {
+	lines := strings.Split(config, "\n")
+	for i, line := range lines {
+		name, value, ok := strings.Cut(line, " ")
+		query, known := sshdAlgorithmQueries[name]
+		if !ok || !known {
+			continue
+		}
+		names, err := supported(query)
+		if err != nil {
+			continue
+		}
+		set := make(map[string]bool, len(names))
+		for _, n := range names {
+			set[n] = true
+		}
+		var kept []string
+		for _, alg := range strings.Split(value, ",") {
+			if set[alg] {
+				kept = append(kept, alg)
+			}
+		}
+		if len(kept) > 0 {
+			lines[i] = name + " " + strings.Join(kept, ",")
+		}
+	}
+	return strings.Join(lines, "\n")
+}

@@ -61,10 +61,12 @@ The immutable rootfs can be configured with the following kernel parameters:
   (`UUID=<blk_uuid>`)
   Backwards compatible with the old `rd.cos.overlay` directive.
 
-* `rd.immucore.mount=LABEL:<blk_label>:<mountpoint>`: This option defines a
+* `rd.immucore.mount=LABEL=<blk_label>:<mountpoint>`: This option defines a
   persistent block device and its mountpoint. Block devices can also be
-  defined by UUID (`UUID=<blk_uuid>:<mountpoint>`). This option can be passed
-  multiple times.
+  defined by UUID (`UUID=<blk_uuid>:<mountpoint>`) or by path
+  (`/dev/disk/by-path/<path>:<mountpoint>`). The mountpoint follows the last
+  colon, so a device path may contain colons. An entry that cannot be parsed
+  is logged and skipped. This option can be passed multiple times.
   Backwards compatible with the old `rd.cos.mount` directive.
 
 * `rd.immucore.oemlabel=<label>`: This option sets the label to search for in order
@@ -87,12 +89,41 @@ The immutable rootfs can be configured with the following kernel parameters:
   completely breaks the concept of an immutable root. This is helpful for
   debugging or testing purposes, so changes persist across reboots.
 
+* `image-checksum.verify=none|warn|fail`: Checks the OS image (`active.img`,
+  `passive.img` or `recovery.img`) against the sha256 kairos-agent wrote next to it
+  (`<image>.sha256`), before the image is mounted. `none` (the default) checks nothing
+  and reads nothing. `warn` logs every problem and boots anyway. `fail` stops the boot
+  with a failure screen that names the image, the stored sha256 and the one computed
+  from the image. This is the cmdline spelling of the cloud config key
+  `image-checksum.verify`, like every config key. The agent also copies it to
+  `image-checksum.conf` next to the images, because the cloud config is on the
+  OEM partition, which is mounted after the root image. The cmdline wins over that file.
+  An image without a checksum file (written by an older agent, or with
+  `image-checksum.create` off) is skipped, and so is one whose size or mtime changed
+  since the checksum was written (an older agent replaced it): both are only logged,
+  unless `image-checksum.require=true` is set. With `rd.immucore.debugrw` the
+  checksum file is removed and the check skipped, as the image can change.
+
+* `image-checksum.require=true|false`: With `image-checksum.verify=warn|fail`, an image
+  with no usable checksum (missing or stale) counts as a problem instead of being skipped.
+
+* `image-checksum.verify-timeout=<seconds>`: Time budget for hashing the image at boot
+  (default 60, `0` for no limit). Hashing a big image on a slow disk can take longer
+  than dracut waits for the root device (`rd.retry`, 180 s by default), after which the
+  node reboots, in a loop with `rd.emergency=reboot`. So when the budget runs out immucore
+  stops hashing, logs a warning (image, bytes hashed, time spent) and boots without the
+  check, in `warn` and in `fail` mode. The one exception is `fail` together with
+  `image-checksum.require=true`, where an unchecked image is a failure by definition.
+  Keep it well under `rd.retry` (or raise `rd.retry` if you use `0` or a larger value).
+  Same precedence as the other keys: cmdline, then `image-checksum.conf`, then the default.
+
 * `rd.cos.disable`/`rd.immucore.disable`: This is a boolean option, true if present, false if not.
   It disables the execution of any immutable rootfs module logic at boot.
 
 * `rd.immucore.debug`: Enables debug logging
 
 * `rd.immucore.uki`: Enables UKI booting
+* `rd.immucore.microvm`: Enables the microvm boot mode, for a virtual machine monitor that loads the kernel itself (no firmware, no bootloader). immucore is the init of the initramfs. It mounts the read-only system image named by `root=` (a device path such as `/dev/vda`; `rootfstype=` defaults to `squashfs`) with an overlay on tmpfs, moves into it, runs the `rootfs` and `initramfs` stages there, and starts the init of the image. The initramfs is built from the image by `WriteInitramfs` of `sdk/microvm`: it holds immucore as `/init`, the `/dev/console` and `/dev/null` nodes, and under `/usr/lib/immucore/microvm-modules` the block, image filesystem and overlayfs drivers that the kernel of the image does not have built in, which immucore loads first. The kernel itself needs devtmpfs, tmpfs, sysfs and proc, and the image has to carry an immucore that knows this mode, since the second half of the boot runs it. The sentinel is `/run/cos/microvm_mode`. Nothing persists: there is no OEM or persistent partition in this mode. With `console=ttyS0` as the last console and nothing answering on the serial port, systemd waits about 1 s for replies to its terminal queries: add `systemd.tty.term.console=vt220 systemd.tty.rows.console=24 systemd.tty.columns.console=80`, or leave the console out.
 
 * `rd.immucore.break=<step>`: Stops the boot right before `<step>` and hands the
   console to an interactive shell, like dracut's `rd.break`. The boot resumes
@@ -130,7 +161,60 @@ The immutable rootfs can be configured with the following kernel parameters:
   hook that repairs the mount has to be paired with this stanza, because the
   stage runs before the decision and does not change it.
 
+* `rd.immucore.write_protected`: Enables the write-protected media layout.
+  Absent, immucore never asks the block device and a frozen disk fails as it
+  always did. Present on its own, or as `=1` or `=auto`, immucore asks the
+  device and applies the layout only if it is write-protected, so the flag can
+  be baked into an install while the disk is still writable. `=0` turns it
+  off; `=force` applies the layout without asking, for testing on a writable
+  disk. See [docs/write-protected-media.md](docs/write-protected-media.md)
+  for what the layout actually does.
+
+* `rd.immucore.write_protected.cow=<size>`: On read-only media, sizes the
+  tmpfs that holds the persistent partition's copy-on-write store. `2G`,
+  `25%` and `tmpfs:2G` all mean a tmpfs of that size.
+  `WRITE_PROTECTED_COW` in `cos-layout.env` is the same knob and wins over the
+  cmdline. Absent, the store is sized like `rd.immucore.overlay=`. Does nothing
+  on a writable disk. See [docs/write-protected-media.md](docs/write-protected-media.md).
+
 * `rd.immucore.sysrootwait=<seconds>`: Waits for the sysroot to be mounted up to <seconds> before continuing with the boot process. This is useful when booting from CD/Netboot as immucore doesn't mount the /sysroot in those cases, but we want to run the initramfs stage once the system is ready. Sometimes dracut can be really slow and the default 1 minute of waiting is not enough. In those cases you can increase this value to wait more time. Defaults to 60s.
+* `rd.immucore.retry-tpm=<seconds>`: Retry the TPM device check for up to this many seconds, checking once per second. By default the device is checked once immediately, so systems without a TPM do not wait during boot.
+
+### Read-only media boot (`rd.immucore.write_protected`)
+
+---
+
+Some units ship with a drive that is write-protected in hardware: installed
+while the drive is still writable, then the switch is flipped, and from then
+on every boot sees a block device the kernel refuses writes to.
+
+Told to expect it, immucore puts a device-mapper snapshot over the persistent
+partition with its copy-on-write store on a tmpfs, and mounts that read-write
+in the partition's place. Reads fall through to what provisioning left on the
+disk, writes land in RAM and are gone on the next boot, and the filesystem
+above is the partition's own ext4, which is what a container runtime's
+overlayfs needs underneath it. `/oem` is mounted read-only, and the per-boot
+writes to the disk (fsck, journal replay, the partition grow, the GRUB
+environment, the LUKS header upgrade) are skipped.
+
+The feature is opt-in. Bake `rd.immucore.write_protected` into the install
+while the disk is still writable; the writable first boot stays ordinary and
+the layout switches on by itself once the disk boots frozen:
+
+```yaml
+install:
+  grub_options:
+    extra_cmdline: "rd.immucore.write_protected"
+```
+
+The store is sized by `rd.immucore.write_protected.cow=<size>` or
+`WRITE_PROTECTED_COW` in `cos-layout.env`, default 25% of RAM. immucore
+writes `/run/cos/write_protected` and `kairos-agent state` reports
+`write_protected` and the store's fill level as `persistent_cow`.
+
+The layout, the forms of the flag, why a snapshot rather than an overlay,
+how to size the store, and the limits are in
+[docs/write-protected-media.md](docs/write-protected-media.md).
 
 ### In-RAM boot (`kairos.ram.*`)
 
@@ -151,12 +235,14 @@ token is only needed when no other stanza is present.
 
 * `kairos.ram.create_partitions`: On first boot, if `COS_OEM` and/or
   `COS_PERSISTENT` are missing, create (and format) them automatically. With
-  no value, the largest EMPTY candidate (non-removable, non-virtual) disk is
-  auto-selected — disks that already carry a partition table are likely in
-  use by another system, so they are only picked when no empty disk exists
-  (and then the wipe guard below still applies). Largest-first matches the
-  rule kairos-agent uses for `device: auto` at install time. Boot stops with
-  a message only when no eligible disk exists at all. Existing partitions
+  no value a candidate (non-removable, non-virtual) disk is auto-selected.
+  When exactly one of the two labels is already present somewhere, the disk
+  carrying it wins, because the missing sibling belongs next to it. Otherwise
+  the largest EMPTY disk wins: a disk that already carries a partition table
+  is likely in use by another system, so it is only picked when no empty disk
+  exists, and then the wipe guard below still applies. Largest-first matches
+  the rule kairos-agent uses for `device: auto` at install time. Boot stops
+  with a message only when no eligible disk exists at all. Existing partitions
   are never touched: if one of the two labels already exists, only the
   missing one is created.
 
@@ -186,17 +272,29 @@ How the target disk is resolved when partitions need creating:
 | Selection | `kairos.ram.wipe` | Target |
 |---|---|---|
 | `create_partitions=/dev/X` | any | `/dev/X`, verbatim |
+| bare `create_partitions`, exactly one of the two labels present | any | the candidate disk carrying that label, ahead of both rows below |
 | bare `create_partitions` | unset | largest EMPTY candidate disk; if none is empty, largest overall (then hits the consent rule below) |
 | bare `create_partitions` | set | largest candidate disk, regardless of state |
+
+The first row only applies when the machine-wide scan found exactly one of
+`COS_OEM` and `COS_PERSISTENT`. When it found neither, that preference is
+skipped on purpose: the scan reads plaintext labels only, so an encrypted
+install is invisible to it before kcrypt unlock, and preferring a disk that
+"looks like ours" would steer the boot onto that install instead of onto an
+empty disk.
 
 And what happens to the resolved target:
 
 | Target disk state | `kairos.ram.wipe` | Result |
 |---|---|---|
-| Empty (no partition table) | any | fresh GPT + partitions created |
+| Empty (no partition table) | any | fresh GPT + partitions created, when both labels are missing; append otherwise |
 | Already carries `COS_OEM` or `COS_PERSISTENT` | any | append-only: the missing label is created next to the existing one, nothing else is touched |
-| Carries only foreign partitions | unset | **boot halts** with the wipe-required screen |
+| Carries any other partition table | unset | append-only if the disk is exempt from the wipe guard, otherwise **boot halts** with the wipe-required screen |
 | Carries only foreign partitions | set | fresh GPT when both labels are missing (destroys the disk), append otherwise |
+
+A fresh GPT is written only when both labels are missing AND the resolved
+disk has no partition table, or the operator set `kairos.ram.wipe`. Anything
+else appends, which never destroys what is already on the disk.
 
 Candidate disks exclude removable media (USB, SD), CD-ROM and virtual
 devices (loop, ram, zram, nbd, device-mapper, md). Largest-first matches the
@@ -293,6 +391,13 @@ In the environment file, a few options are available:
   which is writeable ( for example, inside locations specified with `RW_PATHS`).
   The dracut module will attempt to create non-existant directories,
   but might fail if the mountpoint where they are located is read-only.
+
+  **Note**: A path that is a symlink is skipped, with a warning that names the
+  path and its target. `mount(2)` follows the link, so the bind would land on
+  the target and not on the path that was asked for. The path is not persisted,
+  the rest of the list still is, and the boot carries on. To persist the
+  target, name the target. `/etc/ssl/certs` is a symlink on the Red Hat and
+  SUSE families.
 
 * `PERSISTENT_STATE_BIND="true|false"`: When this variable is set to true
   the persistent state paths are bind mounted (instead of using overlayfs)

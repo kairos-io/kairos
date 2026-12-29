@@ -1,0 +1,57 @@
+name: updatecli
+
+# Runs every manifest in .updatecli/ and opens one pull request with whatever
+# changed. A dependency that Renovate cannot bump on its own, because its pin
+# has a checksum that moves with it, gets a manifest there and no change here.
+# Each manifest must also be excluded from Renovate in renovate.json.
+# The updatecli version pinned below is bumped by Renovate (renovate.json), not
+# by a manifest: a push that edits a workflow file is refused for this
+# workflow's token.
+
+on:
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: updatecli
+  cancel-in-progress: false
+
+jobs:
+  updatecli:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install updatecli
+        uses: updatecli/updatecli-action@8aa7bec31d6463e47c947f06c6b1df7dba276e07  # v3.11.0
+        with:
+          version: v0.125.0
+
+      - name: Apply the manifests
+        run: updatecli pipeline apply --config .updatecli/
+        env:
+          UPDATECLI_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Open the pull request
+        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1  # v8.1.3
+        with:
+          branch: updatecli/bump
+          commit-message: "chore(deps): bump dependencies tracked by updatecli"
+          signoff: true
+          title: "chore(deps): bump dependencies tracked by updatecli"
+          body: |
+            Opened by the updatecli workflow from the manifests in `.updatecli/`.
+            Each manifest changes a version together with the checksums that
+            go with it, so review the diff of both.
+
+            Part of kairos-io/kairos#215.

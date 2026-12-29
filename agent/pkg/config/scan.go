@@ -2,16 +2,19 @@ package config
 
 import (
 	"fmt"
+	"os"
 	"runtime"
 	"strings"
 
 	"github.com/joho/godotenv"
 	"github.com/kairos-io/kairos/v4/internal/version"
 	"github.com/kairos-io/kairos/v4/sdk/collector"
+	"github.com/kairos-io/kairos/v4/sdk/imagesum"
 	"github.com/kairos-io/kairos/v4/sdk/schema"
 	"github.com/kairos-io/kairos/v4/sdk/state"
 	sdkConfig "github.com/kairos-io/kairos/v4/sdk/types/config"
 	sdkFs "github.com/kairos-io/kairos/v4/sdk/types/fs"
+	"github.com/kairos-io/kairos/v4/sdk/types/install"
 	"github.com/kairos-io/kairos/v4/sdk/types/logger"
 	"github.com/sanity-io/litter"
 	"github.com/spf13/viper"
@@ -78,6 +81,14 @@ func scan(result *sdkConfig.Config, opts ...collector.Option) (c *sdkConfig.Conf
 		return result, err
 	}
 
+	applyImageChecksumCmdline(result, o.BootCMDLineFile)
+
+	// A key with no value, `install:` or `install: ~`, unmarshals as null
+	// and replaces the default block with nil. Treat it as an empty block.
+	if result.Install == nil {
+		result.Install = &install.Install{}
+	}
+
 	kc, err := schema.NewConfigFromYAML(configStr, schema.RootSchema{})
 	if err != nil {
 		if !o.NoLogs && !o.StrictValidation {
@@ -110,6 +121,15 @@ func scan(result *sdkConfig.Config, opts ...collector.Option) (c *sdkConfig.Conf
 		if !o.NoLogs {
 			for _, w := range warnings {
 				fmt.Printf("WARNING: %s\n", w)
+			}
+
+			// A key the schema does not declare is read by nobody and
+			// dropped without a word, so a misspelled one looks exactly
+			// like a setting that did not take effect. It does not make
+			// the config invalid, which is why nothing above reports it
+			// and why this is a warning rather than an error.
+			for _, s := range kc.SuggestUnknownKeys() {
+				fmt.Printf("WARNING: %s\n", s)
 			}
 		}
 	}
@@ -262,4 +282,23 @@ func kairosVersion(fs sdkFs.KairosFS, paths ...string) string {
 	}
 
 	return ""
+}
+
+// applyImageChecksumCmdline lets the image-checksum.* keys on the kernel cmdline
+// win over the cloud config, in every action that scans the config. The cmdline
+// is read for these keys whether or not the scan merges the whole cmdline, as
+// upgrade and reset do not.
+func applyImageChecksumCmdline(c *sdkConfig.Config, file string) {
+	if file == "" {
+		file = "/proc/cmdline"
+	}
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return
+	}
+	o := imagesum.ParseCmdline(string(data))
+	for _, p := range o.Problems {
+		c.Logger.Warnf("ignoring an image checksum setting on the kernel cmdline: %s", p)
+	}
+	c.ImageChecksum.Apply(o)
 }

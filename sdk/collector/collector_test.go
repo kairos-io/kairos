@@ -356,6 +356,7 @@ info:
 				Expect(c.MergeConfigURL()).To(Succeed())
 
 				Expect(c.Values).To(HaveKeyWithValue("name", "Mario"))
+				Expect(c.UnmergedConfigURLs).To(Equal([]string{server.URL + "/config.yaml"}))
 				Expect(warnings.String()).To(ContainSubstring("could not fetch config_url"))
 				Expect(warnings.String()).To(ContainSubstring(server.URL + "/config.yaml"))
 			})
@@ -369,6 +370,7 @@ info:
 				c := &Config{Values: ConfigValues{"config_url": server.URL + "/config.yaml"}}
 				Expect(c.MergeConfigURL()).To(Succeed())
 
+				Expect(c.UnmergedConfigURLs).To(Equal([]string{server.URL + "/config.yaml"}))
 				Expect(warnings.String()).To(ContainSubstring("has no valid header"))
 			})
 
@@ -513,6 +515,24 @@ info:
 				Expect(c.MergeConfigURL()).To(Succeed())
 			})
 		})
+
+		It("lists config_url as unmerged without fetching it under NoConfigURLFetch", func() {
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				_, _ = w.Write([]byte("#cloud-config\nname: remote\n"))
+			}))
+			DeferCleanup(server.Close)
+
+			o := &Options{}
+			Expect(o.Apply(Readers(strings.NewReader("config_url: "+server.URL+"/config.yaml\nname: local\n")), NoConfigURLFetch)).To(Succeed())
+			c, err := Scan(o, nil)
+			Expect(err).ToNot(HaveOccurred())
+
+			Expect(requests.Load()).To(BeZero())
+			Expect(c.Values).To(HaveKeyWithValue("name", "local"))
+			Expect(c.UnmergedConfigURLs).To(Equal([]string{server.URL + "/config.yaml"}))
+		})
 	})
 
 	Describe("Readers", func() {
@@ -613,6 +633,39 @@ info:
 				_, err = DeepMerge(b, a)
 				Expect(err).To(HaveOccurred())
 				Expect(err.Error()).To(Equal("cannot merge []string with map[string]interface {}"))
+			})
+		})
+
+		Context("scalars of a different kind", func() {
+			DescribeTable("b wins",
+				func(a, b interface{}) {
+					res, err := DeepMerge(a, b)
+					Expect(err).ToNot(HaveOccurred())
+					Expect(res).To(Equal(b))
+				},
+				Entry("bool then string", true, "true"),
+				Entry("string then bool", "true", true),
+				Entry("string then int", "3", 3),
+				Entry("int then float", 1, 1.5),
+			)
+
+			It("merges across two sources in Configs.Merge", func() {
+				file := &Config{Sources: []string{"file"}, Values: ConfigValues{
+					"install": ConfigValues{"auto": true, "device": "auto"},
+					"other":   "kept",
+				}}
+				cmdline := &Config{Sources: []string{"cmdline"}, Values: ConfigValues{
+					"install": ConfigValues{"auto": "true", "reboot": true},
+				}}
+
+				merged, err := Configs{file, cmdline}.Merge()
+				Expect(err).ToNot(HaveOccurred())
+				Expect(merged.Values).To(HaveKeyWithValue("other", "kept"))
+				Expect(merged.Values["install"]).To(Equal(ConfigValues{
+					"auto":   "true",
+					"device": "auto",
+					"reboot": true,
+				}))
 			})
 		})
 
@@ -1197,6 +1250,19 @@ stages:
                 passwd: kairos
 `))
 			})
+
+			It("returns an error when the overwrite is not valid YAML", func() {
+				o := &Options{}
+				err = o.Apply(
+					Directories(tmpDir1),
+					Overwrites("install:\n  device: [unclosed"),
+				)
+				Expect(err).ToNot(HaveOccurred())
+
+				_, err := Scan(o, FilterKeysTestMerge)
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring("parsing overwrites"))
+			})
 		})
 
 		Context("Deep merge maps within arrays", func() {
@@ -1713,6 +1779,106 @@ name: Mario
 			})
 		})
 
+		Context("when a scanned file does not parse", func() {
+			var tmpDir string
+
+			BeforeEach(func() {
+				var err error
+				tmpDir, err = os.MkdirTemp("", "config_unparseable")
+				Expect(err).ToNot(HaveOccurred())
+				DeferCleanup(func() { _ = os.RemoveAll(tmpDir) })
+
+				Expect(os.WriteFile(path.Join(tmpDir, "good.yaml"), []byte(`#cloud-config
+name: Mario
+`), os.ModePerm)).To(Succeed())
+
+				// Indentation that yaml rejects, reported as "line 4".
+				Expect(os.WriteFile(path.Join(tmpDir, "broken.yaml"), []byte(`#cloud-config
+install:
+  device: /dev/sda
+   auto: true
+`), os.ModePerm)).To(Succeed())
+			})
+
+			It("names the file in the warning and says nothing was applied", func() {
+				origStdout := os.Stdout
+				r, w, err := os.Pipe()
+				Expect(err).ToNot(HaveOccurred())
+				os.Stdout = w
+				defer func() { os.Stdout = origStdout }()
+
+				o := &Options{}
+				Expect(o.Apply(Directories(tmpDir))).To(Succeed())
+
+				c, scanErr := Scan(o, FilterKeysTest)
+
+				Expect(w.Close()).To(Succeed())
+				out, readErr := io.ReadAll(r)
+				Expect(readErr).ToNot(HaveOccurred())
+
+				Expect(scanErr).ToNot(HaveOccurred())
+				Expect(c.Values).To(HaveKeyWithValue("name", "Mario"))
+
+				Expect(string(out)).To(ContainSubstring("broken.yaml"))
+				Expect(string(out)).To(ContainSubstring("none of its settings were applied"))
+			})
+
+			It("does not list the unparseable file as a source of the merged config", func() {
+				o := &Options{NoLogs: true}
+				Expect(o.Apply(Directories(tmpDir))).To(Succeed())
+
+				c, scanErr := Scan(o, FilterKeysTest)
+				Expect(scanErr).ToNot(HaveOccurred())
+
+				Expect(c.Sources).To(ContainElement(path.Join(tmpDir, "good.yaml")))
+				Expect(c.Sources).ToNot(ContainElement(path.Join(tmpDir, "broken.yaml")))
+
+				s, err := c.String()
+				Expect(err).ToNot(HaveOccurred())
+				Expect(s).ToNot(ContainSubstring("broken.yaml"))
+			})
+
+			// yaml.v3 reports a duplicate key as a *yaml.TypeError and still
+			// fills the map with everything else it decoded. Skipping that
+			// file would take `users:` off a node that boots today, so it is
+			// kept and the warning says it was only partly applied.
+			It("keeps the keys yaml did decode when a nested mapping has a duplicate key", func() {
+				Expect(os.WriteFile(path.Join(tmpDir, "dup.yaml"), []byte(`#cloud-config
+users:
+- name: kairos
+  ssh_authorized_keys:
+  - ssh-rsa AAAAkey
+install:
+  device: /dev/sda
+  device: /dev/sdb
+`), os.ModePerm)).To(Succeed())
+
+				origStdout := os.Stdout
+				r, w, err := os.Pipe()
+				Expect(err).ToNot(HaveOccurred())
+				os.Stdout = w
+				defer func() { os.Stdout = origStdout }()
+
+				o := &Options{}
+				Expect(o.Apply(Directories(tmpDir))).To(Succeed())
+
+				c, scanErr := Scan(o, FilterKeysTest)
+
+				Expect(w.Close()).To(Succeed())
+				out, readErr := io.ReadAll(r)
+				Expect(readErr).ToNot(HaveOccurred())
+
+				Expect(scanErr).ToNot(HaveOccurred())
+				Expect(c.Values).To(HaveKey("users"))
+				Expect(c.Values).To(HaveKeyWithValue("name", "Mario"))
+				Expect(c.Sources).To(ContainElement(path.Join(tmpDir, "dup.yaml")))
+
+				Expect(string(out)).To(ContainSubstring("dup.yaml"))
+				Expect(string(out)).To(ContainSubstring("some of its settings were not applied"))
+				Expect(string(out)).ToNot(ContainSubstring("skipping " + path.Join(tmpDir, "dup.yaml")))
+			})
+		})
+
 		// A FIFO named like a config blocks os.ReadFile in open(2) until a
 		// writer shows up, which on a real boot is never: the agent parks in
 		// openat with wchan=wait_for_partner, holds a shutdown inhibitor, and
@@ -1890,6 +2056,52 @@ some:
 			v, err = c.Query("local_key_2")
 			Expect(err).ToNot(HaveOccurred())
 			Expect(v).To(Equal("false\n"))
+		})
+
+		Context("with dashed keys", func() {
+			var c *Config
+
+			BeforeEach(func() {
+				err = os.WriteFile(path.Join(tmpDir, "local_config.yaml"), []byte(`#cloud-config
+k3s-agent:
+  enabled: true
+  args:
+  - --node-label=a
+some:
+  other-key:
+    deep-er:
+      last-one: 7
+  plain: 1
+list:
+- name: first
+`), os.ModePerm)
+				Expect(err).ToNot(HaveOccurred())
+
+				o := &Options{}
+				err = o.Apply(Directories(tmpDir))
+				Expect(err).ToNot(HaveOccurred())
+
+				c, err = Scan(o, FilterKeysTest)
+				Expect(err).ToNot(HaveOccurred())
+			})
+
+			DescribeTable("returns the value",
+				func(query, expected string) {
+					v, err := c.Query(query)
+					Expect(err).ToNot(HaveOccurred())
+					Expect(v).To(Equal(expected))
+				},
+				Entry("dashed top-level key", "k3s-agent.enabled", "true\n"),
+				Entry("dashed key alone", "k3s-agent", "args:\n    - --node-label=a\nenabled: true\n"),
+				Entry("dashed nested key", "some.other-key", "deep-er:\n    last-one: 7\n"),
+				Entry("dashed keys at depth", "some.other-key.deep-er.last-one", "7\n"),
+				Entry("dashed key with an index", "k3s-agent.args[0]", "--node-label=a\n"),
+				Entry("already quoted key", `"k3s-agent".enabled`, "true\n"),
+				Entry("plain key", "some.plain", "1\n"),
+				Entry("index into a list", "list[0].name", "first\n"),
+				Entry("jq expression with a pipe", `"k3s-agent" | .enabled`, "true\n"),
+				Entry("bracket key lookup", `["k3s-agent"].enabled`, "true\n"),
+			)
 		})
 	})
 })
