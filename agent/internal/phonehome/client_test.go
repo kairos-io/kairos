@@ -184,6 +184,7 @@ var _ = Describe("PhoneHome Client", func() {
 			phonehome.WithCredentialsPath(filepath.Join(tmpDir, "creds.yaml")),
 			phonehome.WithMachineIDFunc(func() string { return "test-machine-id" }),
 			phonehome.WithLogger(logger),
+			phonehome.WithTPMOpener(noTPM),
 		)
 	}
 

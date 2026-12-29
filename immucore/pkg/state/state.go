@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/deniswernert/go-fstab"
 	cnst "github.com/kairos-io/kairos/v4/immucore/internal/constants"
@@ -34,7 +35,10 @@ type State struct {
 	OverlayBase  string            // Overlay config, defaults to tmpfs:20%
 	CowBase      string            // tmpfs spec for the snapshot's copy-on-write store on read-only media
 	StateDir     string            // e.g. "/usr/local/.state"
-	fstabs       []*fstab.Mount
+	// herd runs the ops of a DAG layer concurrently and several of them
+	// record fstab entries, so every access to fstabs holds fstabsMu.
+	fstabsMu sync.Mutex
+	fstabs   []*fstab.Mount
 }
 
 // SortedBindMounts returns the nodes with less depth first and in alphabetical order.
@@ -112,12 +116,28 @@ func (s *State) persistentVolume() (what, where string, ok bool) {
 // Ordinary volumes are read-only and the persistent volume is read-write, on
 // write-protected media too: by the time this runs OpPersistentSnapshot has
 // replaced the persistent device in s.CustomMounts with its copy-on-write
-// snapshot, which accepts writes, so the mount is the same as on any disk.
+// snapshot, which accepts writes, so the mount is the same as on any disk,
+// with one exception.
+//
+// On write-protected media an ext4 persistent volume is mounted with
+// noinit_itable. mkfs.ext4 leaves the inode tables to be zeroed after the
+// first mount, by the kernel's ext4lazyinit thread, and the persistent
+// partition is usually first mounted for real on the first boot. Through the
+// snapshot every zeroed block is a chunk copied into the store: a 45G
+// partition has about 700M of inode tables, more than a 512M store holds, so
+// the store overflows within seconds of boot and the filesystem goes
+// read-only. The zeroing would be thrown away at power-off and start again on
+// the next boot anyway. The tables are left as they are on any ext4 whose
+// lazy init has not finished yet, which the kernel handles.
 func (s *State) customMountPlan(what, where string) (target string, options func(fstype string) []string) {
 	if s.isPersistentVolume(what, where) {
-		// TODO: Are custom mounts always rw?ro?depends? Clarify.
 		// Persistent needs to be RW
-		return s.path(where), func(string) []string { return []string{"rw"} }
+		return s.path(where), func(fstype string) []string {
+			if s.WriteProtected && fstype == "ext4" {
+				return []string{"rw", "noinit_itable"}
+			}
+			return []string{"rw"}
+		}
 	}
 	return s.path(where), func(string) []string { return []string{"ro"} }
 }
@@ -162,7 +182,10 @@ func (s *State) WriteFstab() func(context.Context) error {
 			return err
 		}
 		_ = f.Close()
-		for _, fst := range s.fstabs {
+		s.fstabsMu.Lock()
+		fstabs := append([]*fstab.Mount(nil), s.fstabs...)
+		s.fstabsMu.Unlock()
+		for _, fst := range fstabs {
 			internalUtils.KLog.Logger.Debug().Str("what", fst.String()).Msg("Adding line to fstab")
 			select {
 			case <-ctx.Done():
@@ -248,6 +271,8 @@ func (s *State) LogIfErrorAndPanic(e error, msgContext string) {
 // AddToFstab will try to add an entry to the fstab list
 // Will check if the entry exists before adding it to avoid duplicates.
 func (s *State) AddToFstab(tmpFstab *fstab.Mount) {
+	s.fstabsMu.Lock()
+	defer s.fstabsMu.Unlock()
 	found := false
 	for _, f := range s.fstabs {
 		if f.Spec == tmpFstab.Spec {
@@ -258,4 +283,11 @@ func (s *State) AddToFstab(tmpFstab *fstab.Mount) {
 	if !found {
 		s.fstabs = append(s.fstabs, tmpFstab)
 	}
+}
+
+// appendFstab records fstab entries without the duplicate check AddToFstab does.
+func (s *State) appendFstab(m ...*fstab.Mount) {
+	s.fstabsMu.Lock()
+	defer s.fstabsMu.Unlock()
+	s.fstabs = append(s.fstabs, m...)
 }

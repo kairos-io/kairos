@@ -9,8 +9,8 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -169,16 +169,8 @@ func ExtractOCIImage(img v1.Image, targetDestination string, excludes ...string)
 		// Create a Filter option to exclude files during extraction
 		options = archive.WithFilter(func(hdr *tar.Header) (bool, error) {
 			entries++
-			for _, exclude := range excludes {
-				matched, matchErr := filepath.Match(exclude, hdr.Name)
-				if matchErr != nil {
-					return false, matchErr
-				}
-				if matched {
-					return false, nil
-				}
-			}
-			return true, nil
+			excluded, err := Excluded(hdr.Name, excludes...)
+			return !excluded, err
 		})
 	} else {
 		// Return all files
@@ -210,8 +202,9 @@ func ExtractOCIImage(img v1.Image, targetDestination string, excludes ...string)
 type GetOption func(*getOptions)
 
 type getOptions struct {
-	insecure     bool
-	authRegistry string
+	insecure       bool
+	authRegistry   string
+	authRegistries []string
 }
 
 // WithAuthRegistry restricts explicit credentials to a registry host, including
@@ -219,6 +212,21 @@ type getOptions struct {
 // explicit credentials unscoped for compatibility with direct SDK callers.
 func WithAuthRegistry(host string) GetOption {
 	return func(o *getOptions) { o.authRegistry = host }
+}
+
+// WithAuthRegistries adds more registry hosts that explicit credentials may be
+// sent to, next to the one given to WithAuthRegistry. Use it when one set of
+// credentials covers images from several registries.
+func WithAuthRegistries(hosts ...string) GetOption {
+	return func(o *getOptions) { o.authRegistries = append(o.authRegistries, hosts...) }
+}
+
+// authAllowed reports whether explicit credentials may be sent to host.
+func (o *getOptions) authAllowed(host string) bool {
+	if o.authRegistry == "" && len(o.authRegistries) == 0 {
+		return true
+	}
+	return host == o.authRegistry || slices.Contains(o.authRegistries, host)
 }
 
 // WithInsecureRegistry allows pulling from registries that serve over plain
@@ -249,8 +257,55 @@ func insecureTransport(base http.RoundTripper) *http.Transport {
 	return t
 }
 
+// ResolveDigest returns the digest the registry currently serves for
+// targetImage, as "sha256:<hex>". It asks the registry only, never the local
+// Docker daemon, because the result is meant to pin what a later pull fetches.
+// For an image index this is the digest of the index, not of one platform.
+func ResolveDigest(targetImage string, auth *registrytypes.AuthConfig, t http.RoundTripper, opts ...GetOption) (string, error) {
+	o := &getOptions{}
+	for _, fn := range opts {
+		fn(o)
+	}
+
+	var nameOpts []name.Option
+	if o.insecure {
+		nameOpts = append(nameOpts, name.Insecure)
+	}
+	ref, err := name.ParseReference(targetImage, nameOpts...)
+	if err != nil {
+		return "", err
+	}
+	if d, ok := ref.(name.Digest); ok {
+		return d.DigestStr(), nil
+	}
+
+	if t == nil {
+		t = http.DefaultTransport
+		if o.insecure {
+			t = insecureTransport(http.DefaultTransport)
+		}
+	}
+	tr := transport.NewRetry(t,
+		transport.WithRetryBackoff(defaultRetryBackoff),
+		transport.WithRetryPredicate(defaultRetryPredicate),
+	)
+	remoteOpts := []remote.Option{remote.WithTransport(tr)}
+	if auth != nil && (o.authRegistry == "" || ref.Context().RegistryStr() == o.authRegistry) {
+		remoteOpts = append(remoteOpts, remote.WithAuth(staticAuth{auth}))
+	} else {
+		remoteOpts = append(remoteOpts, remote.WithAuthFromKeychain(authn.DefaultKeychain))
+	}
+
+	desc, err := remote.Head(ref, remoteOpts...)
+	if err != nil {
+		return "", err
+	}
+	return desc.Digest.String(), nil
+}
+
 // GetImage if returns the proper image to pull with transport and auth
-// tries local daemon first and then fallbacks into remote
+// tries local daemon first and then fallbacks into remote, except for a
+// reference by digest, which is only ever pulled from the registry
 // if auth is nil, it will try to use the default keychain https://github.com/google/go-containerregistry/tree/main/pkg/authn#tldr-for-consumers-of-this-package
 func GetImage(targetImage, targetPlatform string, auth *registrytypes.AuthConfig, t http.RoundTripper, opts ...GetOption) (v1.Image, error) {
 	var platform *v1.Platform
@@ -298,24 +353,32 @@ func GetImage(targetImage, targetPlatform string, auth *registrytypes.AuthConfig
 		transport.WithRetryPredicate(defaultRetryPredicate),
 	)
 
-	// Try to get the image from the local Docker daemon
-	image, daemonErr := daemon.Image(ref, daemonImageOptions...)
-	if daemonErr == nil {
-		imgConfig, cfgErr := image.ConfigFile()
-		if cfgErr != nil {
-			logs.Warn.Printf("local daemon image %q: read config: %v; falling back to remote", ref.String(), cfgErr)
-		} else if imgConfig.Architecture == platform.Architecture && imgConfig.OS == platform.OS {
-			return image, nil
+	// A reference by digest names exact content, usually because something
+	// verified that content. The daemon can look an image up by digest, and
+	// the config and layers it returns match the registry's, but the manifest
+	// in the archive it returns is generated by the daemon, not the registry's.
+	// The digest therefore cannot be checked against the local image, so pull
+	// these from the registry only.
+	if _, pinned := ref.(name.Digest); !pinned {
+		// Try to get the image from the local Docker daemon
+		image, daemonErr := daemon.Image(ref, daemonImageOptions...)
+		if daemonErr == nil {
+			imgConfig, cfgErr := image.ConfigFile()
+			if cfgErr != nil {
+				logs.Warn.Printf("local daemon image %q: read config: %v; falling back to remote", ref.String(), cfgErr)
+			} else if imgConfig.Architecture == platform.Architecture && imgConfig.OS == platform.OS {
+				return image, nil
+			}
+		} else {
+			logs.Warn.Printf("local daemon image %q: %v; falling back to remote", ref.String(), daemonErr)
 		}
-	} else {
-		logs.Warn.Printf("local daemon image %q: %v; falling back to remote", ref.String(), daemonErr)
 	}
 
 	remoteOpts := []remote.Option{
 		remote.WithTransport(tr),
 		remote.WithPlatform(*platform),
 	}
-	if auth != nil && (o.authRegistry == "" || ref.Context().RegistryStr() == o.authRegistry) {
+	if auth != nil && o.authAllowed(ref.Context().RegistryStr()) {
 		remoteOpts = append(remoteOpts, remote.WithAuth(staticAuth{auth}))
 	} else {
 		remoteOpts = append(remoteOpts, remote.WithAuthFromKeychain(authn.DefaultKeychain))

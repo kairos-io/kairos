@@ -1,0 +1,16 @@
+name: fixture
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - run: docker run --rm -v /var/run/docker.sock:/var/run/docker.sock example/builder
+  sign:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - run: cosign sign example/image@sha256:0
+      - run: docker ps
