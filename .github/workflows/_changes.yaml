@@ -13,9 +13,11 @@ name: Detect changes
 # internal/version/, see `go list -deps -test` in auroraboot/), the root go.mod
 # and go.sum, and the workflows and actions that run its tests.
 #
-# factory: the change can break the ISO factory, so the caller test of its
-# sysext_artifact input has to run: reusable-factory.yaml, the workflows that
-# call it, and this script and workflow.
+# factory: the change can affect the ISO factory, so the test of its
+# sysext_artifact input in pr.yaml has to run. It is true for
+# reusable-factory.yaml, for _build-iso.yaml and pr.yaml, which call it in
+# this workflow's run, and for this workflow and scripts/changed-parts.sh,
+# which decide whether the test runs.
 #
 # A skipped job of a reusable workflow does not report the check names it
 # declares, so a branch rule must wait for the single job that gates the whole

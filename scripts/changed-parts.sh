@@ -26,7 +26,7 @@
 #                          action, so none is listed; add the ones it starts
 #                          to use
 #
-# Markdown files count for neither. The web UI and the Helm chart of AuroraBoot
+# Markdown files count for none of them. The web UI and the Helm chart of AuroraBoot
 # reach AuroraBoot only: no ISO or image of Kairos contains them. An empty list
 # answers true for both, so an unknown change runs everything.
 
