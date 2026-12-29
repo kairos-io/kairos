@@ -8,6 +8,14 @@ stages:
         # already exists, so an omitted permissions: would leave 0000 here on
         # every boot. 0755 is what systemd's own tmpfiles use for these, and it
         # keeps them traversable for a non-root `systemd-sysext status`.
+        #
+        # systemd also searches /usr/lib/extensions and /usr/lib/confexts, and
+        # those are deliberately absent here. /usr is read-only once the rootfs
+        # is in place (00_rootfs.yaml sets RW_PATHS to /var /etc /srv and mounts
+        # COS_PERSISTENT at /usr/local), so creating them only produces a
+        # "read-only file system" error on every boot. Kairos extensions live in
+        # /var/lib/extensions since https://github.com/kairos-io/kairos/issues/1821,
+        # and systemd skips a search directory that does not exist.
         - path: /etc/extensions
           permissions: 0755
           owner: 0
@@ -25,14 +33,6 @@ stages:
           owner: 0
           group: 0
         - path: /var/lib/confexts
-          permissions: 0755
-          owner: 0
-          group: 0
-        - path: /usr/lib/extensions
-          permissions: 0755
-          owner: 0
-          group: 0
-        - path: /usr/lib/confexts
           permissions: 0755
           owner: 0
           group: 0
@@ -151,9 +151,21 @@ stages:
             # actually merged. /usr/local is deliberately absent: it is the
             # persistent partition mount and must stay writable.
             export SYSTEMD_SYSEXT_HIERARCHIES="/usr/bin:/usr/share:/usr/lib:/usr/include:/usr/src:/usr/sbin"
-    - name: "systemd-sysext/confext initramfs settings"
+    # systemd ships systemd-sysext.service from v248 and
+    # systemd-confext.service from v254, so an older image has one of them or
+    # neither: Ubuntu 22.04, Debian 12 and the Red Hat 9 family have sysext but
+    # no confext, and Ubuntu 20.04 has neither. Enabling a unit that is not
+    # there fails and makes this stage report an error on every boot, so ask
+    # for each one only where the image has it.
+    - name: "systemd-sysext initramfs settings"
       only_service_manager: "systemd"
+      if: '[ -e /usr/lib/systemd/system/systemd-sysext.service ] || [ -e /lib/systemd/system/systemd-sysext.service ]'
       systemctl:
         enable:
           - systemd-sysext
+    - name: "systemd-confext initramfs settings"
+      only_service_manager: "systemd"
+      if: '[ -e /usr/lib/systemd/system/systemd-confext.service ] || [ -e /lib/systemd/system/systemd-confext.service ]'
+      systemctl:
+        enable:
           - systemd-confext

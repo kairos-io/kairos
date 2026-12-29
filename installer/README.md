@@ -92,7 +92,7 @@ The stream is replayed from the start of the run, so reloading the progress
 page shows the whole install rather than whatever arrives next.
 
 The full, authoritative contract is documented in kairos-agent:
-**[`docs/installer-contract.md`](https://github.com/kairos-io/kairos-agent/blob/main/docs/installer-contract.md)**.
+**[`docs/installer-contract.md`](https://github.com/kairos-io/kairos/blob/master/agent/docs/installer-contract.md)**.
 
 ---
 
@@ -107,10 +107,10 @@ one frontend refuses the other refuses too, with the same message.
 | --- | --- | --- |
 | `disk` | the disk to install to | no |
 | `user` | a user name and a password | yes |
-| `ssh_keys` | SSH public keys, or `github:` and `gitlab:` user names | yes |
+| `ssh_keys` | SSH public keys, or `github:` and `gitlab:` user names | yes, and it needs the `user` step: the keys are written as that user's authorized keys, so an install with no user refuses them |
 | `hostname` | the host name | yes |
 | `locale` | the timezone and the console keymap | yes |
-| `extensions` | system extensions from the live media or the catalogs | yes |
+| `extensions` | system extensions from the catalogs; the ones on the live media are always installed, so the step lists them instead of offering them | yes |
 | `provider` | the fields a provider plugin asks for; a field the plugin asks only after a yes gets that yes or no in front of it | yes, and it is shown only when a provider asks something |
 | `finish` | reboot, power off, or nothing after the install | no, it starts on nothing |
 
@@ -227,6 +227,13 @@ You do **not** need to fork this project to ship a different installer. There
 are three levels of customization, from lightest to heaviest.
 
 ### 1. Add fields without writing an installer — provider plugins
+
+Providers that configure the install rather than add questions handle
+`agent.install`, which every install publishes before it starts: unattended
+(`install.auto`), `kairos-agent manual-install`, and the ones this installer
+starts. Its payload carries a `type` field, `auto`, `manual` or `interactive`,
+so a provider can answer differently for an install a person is driving.
+`agent.interactive-install` below is only the question list for the wizard.
 
 The installer asks Kairos *providers* for extra questions to show, so a distro or
 product can extend the flow without touching the installer at all.

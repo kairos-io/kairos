@@ -2,6 +2,7 @@ package kcrypt
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/kairos-io/kairos/v4/sdk/collector"
@@ -220,6 +221,27 @@ func enabledFlag(v interface{}) bool {
 	return false
 }
 
+// intValue reads a whole number the way the collector can deliver it: a YAML
+// number or the string a kernel cmdline carries. Anything else is 0.
+func intValue(v interface{}) int {
+	switch val := v.(type) {
+	case int:
+		return val
+	case int64:
+		return int(val)
+	case uint64:
+		return int(val)
+	case float64:
+		return int(val)
+	case string:
+		n, err := strconv.Atoi(strings.TrimSpace(val))
+		if err == nil {
+			return n
+		}
+	}
+	return 0
+}
+
 // asConfigValues unwraps a nested collector value to its map form. The
 // collector hands nested blocks back as collector.ConfigValues, but a value
 // that went through a plain YAML unmarshal is a map[string]interface{}, so
@@ -232,6 +254,22 @@ func asConfigValues(v interface{}) (collector.ConfigValues, bool) {
 		return collector.ConfigValues(m), true
 	}
 	return nil, false
+}
+
+// KcryptConfigFromCollector extracts the kcrypt configuration from an
+// already-scanned collector config, for a caller that holds one (the agent's
+// kcrypt subcommands, which scan the configuration before they run). It is the
+// same reader GetEncryptorFromConfig uses, so what the subcommands report and
+// what the encryptor acts on cannot drift: a node whose config sets
+// kcrypt.nv_index must have `kairos-agent kcrypt readnv` look at that index and
+// not at the default one. A nil config means no configuration exists and
+// yields an empty, non-nil result.
+func KcryptConfigFromCollector(collectorConfig *collector.Config, log sdkLogger.KairosLogger) *bus.KcryptConfig {
+	if collectorConfig == nil {
+		return &bus.KcryptConfig{}
+	}
+
+	return extractKcryptConfigFromCollector(*collectorConfig, log)
 }
 
 // extractKcryptConfigFromCollector extracts kcrypt configuration from a collector.Config.
@@ -249,15 +287,19 @@ func extractKcryptConfigFromCollector(collectorConfig collector.Config, log sdkL
 		return config
 	}
 
-	kcryptMap, ok := kcryptVal.(collector.ConfigValues)
+	// asConfigValues rather than a bare type assertion: the collector hands a
+	// scanned YAML block back as collector.ConfigValues, but a config that
+	// reached it through the JSON reader fallback is a plain
+	// map[string]interface{}. Asserting only one of the two shapes
+	// drops the whole block for the other, silently.
+	kcryptMap, ok := asConfigValues(kcryptVal)
 	if !ok {
-		log.Debugf("extractKcryptConfigFromCollector: kcrypt value is not ConfigValues, it's %T", kcryptVal)
+		log.Debugf("extractKcryptConfigFromCollector: kcrypt value is not a map, it's %T", kcryptVal)
 		return config
 	}
 
 	// Extract from challenger block if present (for remote KMS)
-	challengerVal := kcryptMap["challenger"]
-	if challengerMap, ok := challengerVal.(collector.ConfigValues); ok {
+	if challengerMap, ok := asConfigValues(kcryptMap["challenger"]); ok {
 		if server, ok := challengerMap["challenger_server"].(string); ok {
 			config.ChallengerServer = server
 		}
@@ -279,6 +321,17 @@ func extractKcryptConfigFromCollector(collectorConfig collector.Config, log sdkL
 	if tpmDevice, ok := kcryptMap["tpm_device"].(string); ok {
 		config.TPMDevice = tpmDevice
 	}
+
+	// Passphrase fields (kcrypt.method: passphrase, and the prompt that
+	// kcrypt.passphrase_fallback shows when the automatic unlock fails)
+	if method, ok := kcryptMap["method"].(string); ok {
+		config.Method = strings.ToLower(strings.TrimSpace(method))
+	}
+	if file, ok := kcryptMap["passphrase_file"].(string); ok {
+		config.PassphraseFile = file
+	}
+	config.PassphraseFallback = enabledFlag(kcryptMap["passphrase_fallback"])
+	config.PassphraseTimeout = intValue(kcryptMap["passphrase_timeout"])
 
 	return config
 }

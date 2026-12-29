@@ -1,6 +1,8 @@
 package role
 
 import (
+	"net"
+
 	providerConfig "github.com/kairos-io/kairos/v4/provider/internal/provider/config"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -90,16 +92,21 @@ var _ = Describe("the args: a worker block carries", func() {
 		Expect(args).To(Equal([]string{"--token-file /etc/k0s/token", "--labels=role=edge"}))
 	})
 
-	// The k3s worker arm reads an interface IP, so the interface is named
-	// after one that cannot exist: GetInterfaceIP then returns the empty
-	// string and the generated part of the command line is fixed.
+	// The k3s worker arm reads an interface address, so the host's interfaces
+	// are replaced to keep the generated part of the command line fixed.
 	It("reaches the k3s worker command line, after the generated arguments", func() {
+		original := listInterfaces
+		DeferCleanup(func() { listInterfaces = original })
+		listInterfaces = func() ([]systemInterface, error) {
+			return []systemInterface{{Name: "eth0", IPs: []net.IP{net.ParseIP("192.168.1.10")}}}, nil
+		}
+
 		no := false
 		node := &K3sNode{
 			role: RoleWorker,
 			providerConfig: &providerConfig.Config{
 				P2P:     &providerConfig.P2P{VPN: providerConfig.VPN{Use: &no}},
-				KubeVIP: providerConfig.KubeVIP{Interface: "no-such-iface0"},
+				KubeVIP: providerConfig.KubeVIP{Interface: "eth0"},
 				K3sAgent: providerConfig.K3s{
 					Enabled: &enabled, Args: []string{"--labels=role=edge"},
 				},
@@ -109,7 +116,7 @@ var _ = Describe("the args: a worker block carries", func() {
 		args, err := node.WorkerArgs()
 
 		Expect(err).ToNot(HaveOccurred())
-		Expect(args).To(Equal([]string{"--with-node-id", "--node-ip ", "--labels=role=edge"}))
+		Expect(args).To(Equal([]string{"--with-node-id", "--node-ip 192.168.1.10", "--labels=role=edge"}))
 	})
 
 	It("replaces the k0s token file argument when replace_args is set", func() {

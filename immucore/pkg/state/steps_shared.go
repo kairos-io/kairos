@@ -14,6 +14,7 @@ import (
 	internalUtils "github.com/kairos-io/kairos/v4/immucore/internal/utils"
 	"github.com/kairos-io/kairos/v4/immucore/pkg/op"
 	"github.com/kairos-io/kairos/v4/immucore/pkg/schema"
+	sdkConstants "github.com/kairos-io/kairos/v4/sdk/constants"
 	"github.com/kairos-io/kairos/v4/sdk/kcrypt"
 	"github.com/kairos-io/kairos/v4/sdk/kcrypt/lookup"
 	"github.com/kairos-io/kairos/v4/sdk/state"
@@ -31,7 +32,7 @@ func (s *State) WriteSentinelDagStep(g *herd.Graph, deps ...string) error {
 			var sentinel string
 
 			internalUtils.KLog.Logger.Debug().Msg("Will now create /run/cos if not exists")
-			err := internalUtils.CreateIfNotExists("/run/cos/")
+			err := internalUtils.CreateIfNotExists(sdkConstants.SentinelDir)
 			if err != nil {
 				internalUtils.KLog.Logger.Err(err).Msg("failed to create /run/cos")
 				return err
@@ -55,6 +56,8 @@ func (s *State) WriteSentinelDagStep(g *herd.Graph, deps ...string) error {
 				sentinel = "autoreset_mode"
 			case state.LiveCD:
 				sentinel = "live_mode"
+			case state.MicroVM:
+				sentinel = cnst.MicroVMSentinelName
 			case state.Unknown:
 				sentinel = string(state.Unknown)
 			default:
@@ -64,7 +67,7 @@ func (s *State) WriteSentinelDagStep(g *herd.Graph, deps ...string) error {
 			internalUtils.KLog.Logger.Debug().Str("BootState", string(runtime.BootState)).Msg("The BootState was")
 
 			internalUtils.KLog.Logger.Info().Str("to", sentinel).Msg("Setting sentinel file")
-			err = os.WriteFile(filepath.Join("/run/cos/", sentinel), []byte("1"), os.ModePerm)
+			err = os.WriteFile(filepath.Join(sdkConstants.SentinelDir, sentinel), []byte("1"), os.ModePerm)
 			if err != nil {
 				return err
 			}
@@ -73,9 +76,26 @@ func (s *State) WriteSentinelDagStep(g *herd.Graph, deps ...string) error {
 			// them apart from a regular Active install. The BootState sentinel
 			// above is already active_mode (kairos-sdk forces BootState=Active
 			// when kairos.ram is present) so existing gates keep firing.
-			if s.InRAM {
+			//
+			// A microvm boot gets neither this one nor the uki one below,
+			// whatever else is on the command line: it has one sentinel.
+			microVM := runtime.BootState == state.MicroVM
+			if s.InRAM && !microVM {
 				internalUtils.KLog.Logger.Info().Str("to", cnst.InRAMSentinelName).Msg("Setting in-RAM sentinel file")
-				if err = os.WriteFile(filepath.Join("/run/cos/", cnst.InRAMSentinelName), []byte("1"), os.ModePerm); err != nil {
+				if err = os.WriteFile(filepath.Join(sdkConstants.SentinelDir, cnst.InRAMSentinelName), []byte("1"), os.ModePerm); err != nil {
+					return err
+				}
+			}
+
+			// Write-protected media gets its own additive sentinel, for the same
+			// reason as the in-RAM one: the BootState sentinel above is still
+			// active_mode, so existing gates keep firing, and a stage that must
+			// not touch the disk has something to gate on. The shipped
+			// 00_rootfs.yaml uses it to skip growing the persistent partition,
+			// which otherwise opens the whole disk O_RDWR on every boot.
+			if s.WriteProtected {
+				internalUtils.KLog.Logger.Info().Str("to", cnst.WriteProtectedSentinelName).Msg("Setting read-only media sentinel file")
+				if err = os.WriteFile(filepath.Join(sdkConstants.SentinelDir, cnst.WriteProtectedSentinelName), []byte("1"), os.ModePerm); err != nil {
 					return err
 				}
 			}
@@ -84,14 +104,29 @@ func (s *State) WriteSentinelDagStep(g *herd.Graph, deps ...string) error {
 			// removable/network media but must behave like an installed
 			// Active system, so they get uki_boot_mode, never
 			// uki_install_mode (which would fire the installer stages).
+			ukiInstallMedium := false
 			cmdline, err := os.ReadFile(internalUtils.GetHostProcCmdline())
 			if err != nil {
 				return fmt.Errorf("reading kernel cmdline: %w", err)
 			}
-			if strings.Contains(string(cmdline), "rd.immucore.uki") {
-				ukiSentinel := internalUtils.UkiSentinel(state.EfiBootFromInstall(internalUtils.KLog.Logger), s.InRAM)
+			if !microVM && strings.Contains(string(cmdline), "rd.immucore.uki") {
+				bootedFromInstall := state.EfiBootFromInstall(internalUtils.KLog.Logger)
+				ukiSentinel := internalUtils.UkiSentinel(bootedFromInstall, s.InRAM)
 				internalUtils.KLog.Logger.Info().Str("to", ukiSentinel).Msg("Setting sentinel file")
-				if err := os.WriteFile(filepath.Join("/run/cos/", ukiSentinel), []byte("1"), os.ModePerm); err != nil {
+				if err := os.WriteFile(filepath.Join(sdkConstants.SentinelDir, ukiSentinel), []byte("1"), os.ModePerm); err != nil {
+					return err
+				}
+				ukiInstallMedium = internalUtils.UkiInstallMedium(bootedFromInstall, s.InRAM)
+			}
+
+			// Translate this boot's install intent into sentinels too, so that
+			// the installer cloud-config gates on a file on every medium
+			// rather than grepping /proc/cmdline on the GRUB path and reading
+			// a file on Trusted Boot. See kairos-io/kairos#5459.
+			for _, sentinel := range state.InstallIntentSentinels(
+				string(cmdline), ukiInstallMedium, runtime.BootState == state.LiveCD) {
+				internalUtils.KLog.Logger.Info().Str("to", sentinel).Msg("Setting install intent sentinel file")
+				if err := os.WriteFile(filepath.Join("/run/cos/", sentinel), []byte("1"), os.ModePerm); err != nil {
 					return err
 				}
 			}
@@ -116,7 +151,7 @@ func (s *State) RunStageOp(stage string) func(context.Context) error {
 	return func(_ context.Context) error {
 		switch stage {
 		case "rootfs":
-			if !internalUtils.IsUKI() {
+			if !internalUtils.RootIsFinal() {
 				if _, err := os.Stat("/system"); os.IsNotExist(err) {
 					err = os.Symlink("/sysroot/system", "/system")
 					if err != nil {
@@ -137,7 +172,7 @@ func (s *State) RunStageOp(stage string) func(context.Context) error {
 		case "initramfs":
 			// Not sure if it will work under UKI where the s.Rootdir is the current root already
 			internalUtils.KLog.Logger.Info().Msg("Running initramfs stage")
-			if internalUtils.IsUKI() {
+			if internalUtils.RootIsFinal() {
 				_ = internalUtils.RunStage("initramfs")
 				return nil
 			} else {
@@ -223,24 +258,47 @@ func (s *State) LoadEnvLayoutDagStep(g *herd.Graph, opts ...herd.OpOption) error
 					s.StateDir = cnst.PersistentStateTarget
 				}
 
-				addLine := func(d string) {
-					dat := strings.Split(d, ":")
-					if len(dat) == 2 {
-						disk := dat[0]
-						path := dat[1]
-						s.CustomMounts[disk] = path
-					}
+				s.CowBase = internalUtils.CowSpec(env["WRITE_PROTECTED_COW"])
+				if s.CowBase == "" {
+					s.CowBase = internalUtils.GetCowBase(s.OverlayBase)
 				}
+
 				// Parse custom mounts also from cmdline (rd.cos.mount=)
 				// Parse custom mounts also from cmdline (rd.immucore.mount=)
 				// Parse custom mounts also from env file (VOLUMES)
-
 				for _, v := range append(append(internalUtils.ReadCMDLineArg("rd.cos.mount="), internalUtils.ReadCMDLineArg("rd.immucore.mount=")...), strings.Split(env["VOLUMES"], " ")...) {
-					addLine(internalUtils.ParseMount(v))
+					if v == "" {
+						continue
+					}
+					disk, path, err := parseCustomMount(v)
+					if err != nil {
+						internalUtils.KLog.Logger.Error().Err(err).Msg("Skipping custom mount")
+						continue
+					}
+					s.CustomMounts[disk] = path
 				}
 
 				return nil
 			}))...)
+}
+
+// parseCustomMount splits a VOLUMES, rd.immucore.mount= or rd.cos.mount= entry
+// into the device and its mountpoint. It splits on the last colon, so a device
+// path that carries a colon, like /dev/disk/by-path/pci-0000:00:1f.2-ata-1-part5,
+// keeps it. LABEL:<label>:<mountpoint> is refused rather than mounted from a
+// literal "LABEL:<label>" source: a device is written LABEL=<label> or UUID=<uuid>.
+func parseCustomMount(entry string) (string, string, error) {
+	for _, key := range []string{"LABEL", "UUID"} {
+		if strings.HasPrefix(entry, key+":") {
+			return "", "", fmt.Errorf("invalid custom mount %q: a device is written %s=<value>:<mountpoint>", entry, key)
+		}
+	}
+	resolved := internalUtils.ParseMount(entry)
+	i := strings.LastIndex(resolved, ":")
+	if i <= 0 || !strings.HasPrefix(resolved[i+1:], "/") {
+		return "", "", fmt.Errorf("invalid custom mount %q: want <device>:<absolute mountpoint>", entry)
+	}
+	return resolved[:i], resolved[i+1:], nil
 }
 
 // MountOemDagStep will add mounting COS_OEM partition under s.Rootdir + /oem .
@@ -267,19 +325,13 @@ func (s *State) MountOemDagStep(g *herd.Graph, opts ...herd.OpOption) error {
 					return err
 				}
 				operation := func(_ context.Context) error {
-					fstab, err := op.MountOPWithFstab(
+					fstab, err := op.MountOPWithFstabFn(
 						source,
 						s.path("/oem"),
 						internalUtils.DiskFSType(source),
-						[]string{
-							"rw",
-							"suid",
-							"dev",
-							"exec",
-							"async",
-						}, time.Duration(internalUtils.GetOemTimeout())*time.Second)
+						s.oemMountOptions, time.Duration(internalUtils.GetOemTimeout())*time.Second)
 					for _, f := range fstab {
-						s.fstabs = append(s.fstabs, f)
+						s.appendFstab(f)
 					}
 					return err
 				}
@@ -327,7 +379,7 @@ func (s *State) MountBaseOverlayDagStep(g *herd.Graph, opts ...herd.OpOption) er
 			TimedCallback(cnst.OpMountBaseOverlay,
 				func(_ context.Context) error {
 					operation, err := op.BaseOverlay(schema.Overlay{
-						Base:        "/run/overlay",
+						Base:        cnst.OverlayBaseDir,
 						BackingBase: s.OverlayBase,
 					})
 					if err != nil {
@@ -336,7 +388,7 @@ func (s *State) MountBaseOverlayDagStep(g *herd.Graph, opts ...herd.OpOption) er
 					err2 := operation.Run()
 					// No error, add fstab
 					if err2 == nil {
-						s.fstabs = append(s.fstabs, &operation.FstabEntry)
+						s.appendFstab(&operation.FstabEntry)
 						return nil
 					}
 					// Error but its already mounted error, dont add fstab but dont return error
@@ -360,7 +412,7 @@ func (s *State) MountCustomOverlayDagStep(g *herd.Graph, opts ...herd.OpOption) 
 					internalUtils.KLog.Logger.Debug().Strs("dirs", s.OverlayDirs).Msg("Mounting overlays")
 					for _, p := range s.OverlayDirs {
 						internalUtils.KLog.Logger.Debug().Str("what", p).Msg("Overlay mount start")
-						operation := op.MountWithBaseOverlay(p, s.Rootdir, "/run/overlay")
+						operation := op.MountWithBaseOverlay(p, s.Rootdir, cnst.OverlayBaseDir)
 						err := operation.Run()
 						// A path that is missing from the OS image cannot be mounted, but it
 						// must not take the whole step down with it: OpMountBind depends on
@@ -379,7 +431,7 @@ func (s *State) MountCustomOverlayDagStep(g *herd.Graph, opts ...herd.OpOption) 
 							multierr = multierror.Append(multierr, err)
 							continue
 						}
-						s.fstabs = append(s.fstabs, &operation.FstabEntry)
+						s.appendFstab(&operation.FstabEntry)
 						internalUtils.KLog.Logger.Debug().Str("what", p).Msg("Overlay mount done")
 					}
 					return multierr.ErrorOrNil()
@@ -397,14 +449,6 @@ func (s *State) MountCustomMountsDagStep(g *herd.Graph, opts ...herd.OpOption) e
 
 			for what, where := range s.CustomMounts {
 				internalUtils.KLog.Logger.Debug().Str("what", what).Str("where", where).Msg("Custom mount start")
-				// TODO: scan for the custom mount disk to know the underlying fs and set it proper
-				fstype := "ext4"
-				mountOptions := []string{"ro"}
-				// TODO: Are custom mounts always rw?ro?depends? Clarify.
-				// Persistent needs to be RW
-				if strings.Contains(what, "COS_PERSISTENT") {
-					mountOptions = []string{"rw"}
-				}
 				// If `what` is a /dev/disk/by-label/<X> path (the common
 				// case from cos-layout.env's VOLUMES entries), resolve to
 				// the concrete device path first, since the by-label symlink
@@ -423,6 +467,8 @@ func (s *State) MountCustomMountsDagStep(g *herd.Graph, opts ...herd.OpOption) e
 					}
 					source = resolved
 				}
+
+				target, mountOptions := s.customMountPlan(what, where)
 				// The 30s timeout covers the window between cryptsetup
 				// creating the mapper (kernel side) and udev finishing the
 				// /dev/mapper/<name> node MountOPWithFstab tries to open.
@@ -434,15 +480,15 @@ func (s *State) MountCustomMountsDagStep(g *herd.Graph, opts ...herd.OpOption) e
 				// up and log a warning. If resolveMountSource failed above,
 				// we already `continue`d, so this path is only reached with
 				// a resolved concrete source.
-				fstab, err2 := op.MountOPWithFstab(
+				fstab, err2 := op.MountOPWithFstabFn(
 					source,
-					s.path(where),
-					fstype,
+					target,
+					"ext4",
 					mountOptions,
 					30*time.Second,
 				)
 				for _, f := range fstab {
-					s.fstabs = append(s.fstabs, f)
+					s.appendFstab(f)
 				}
 
 				// If its COS_OEM and it fails then we can safely ignore, as it's not mandatory to have COS_OEM
@@ -451,43 +497,116 @@ func (s *State) MountCustomMountsDagStep(g *herd.Graph, opts ...herd.OpOption) e
 				}
 				internalUtils.KLog.Logger.Debug().Str("what", what).Str("where", where).Msg("Custom mount done")
 			}
-			internalUtils.KLog.Logger.Warn().Err(err.ErrorOrNil()).Send()
+			// OpMountBind depends on this step and is fatal, so a failure here
+			// stops the boot unless the cmdline says otherwise. Name it: the
+			// step used to end in a bare warning with no message, which said
+			// nothing on a clean boot and nothing useful on a broken one.
+			if mountErr := err.ErrorOrNil(); mountErr != nil {
+				internalUtils.KLog.Logger.Error().Err(mountErr).Int("failed", err.Len()).
+					Msg("Some custom mounts did not mount. The persistent state binds are backed by them, so the boot stops here instead of carrying on without persistence.")
 
-			return err.ErrorOrNil()
+				return onMountFailure(cnst.OpCustomMounts, mountErr)
+			}
+
+			return nil
 		}),
 	)...)
 }
 
 // MountCustomBindsDagStep will add mounting s.BindMounts
 // mount state is defined over a custom mount (/usr/local/.state for instance, needs to be mounted over a device).
+//
+// The op is registered fatal. These binds are the persistence contract of the
+// node: /home, /root, /opt, /etc/ssh, /etc/systemd, /var/log and the rest of
+// PERSISTENT_STATE_PATHS. Without them the system comes up on a pristine image
+// /etc, with everything it writes landing in the ephemeral overlay, so SSH host
+// keys regenerate on every boot and a k3s or k0s node loses its state
+// directory.
+//
+// Nothing used to report that. OpOverlayMount and OpCustomMounts each collect a
+// multierror across a loop, so one extra volume with the wrong label took the
+// whole step down, herd then skipped this node (it never executes a node whose
+// dependency errored), and because no op in the chain was fatal g.Run still
+// returned nil and the boot carried on to a login prompt.
+//
+// Fatal makes g.Run return instead, carrying the error of whichever step broke.
+// The boot stops at the IMMUCORE BOOT FAILED banner, which is also persisted
+// under constants.LogDir, rather than handing the operator a machine that has
+// quietly stopped persisting anything. A half mounted node is an inconsistency
+// to fix, not one to boot through.
+//
+// Stopping is the default, not the only option. onMountFailure runs the
+// constants.StageMountFailure cloud-init stage first, so a distribution can
+// define its own recovery for this state, and constants.CmdlineIgnoreMountFailure
+// on the kernel cmdline turns the halt back into the old carry-on behaviour
+// for an operator who wants the node more than the diagnosis.
 func (s *State) MountCustomBindsDagStep(g *herd.Graph, opts ...herd.OpOption) error {
 	return g.Add(cnst.OpMountBind,
-		append(opts, herd.WithDeps(cnst.OpOverlayMount, cnst.OpCustomMounts, cnst.OpLoadConfig),
-			TimedCallback(cnst.OpMountBind,
-				func(_ context.Context) error {
-					var err *multierror.Error
-					internalUtils.KLog.Logger.Debug().Strs("mounts", s.BindMounts).Msg("Mounting binds")
-
-					for _, p := range s.SortedBindMounts() {
-						internalUtils.KLog.Logger.Debug().Str("what", p).Msg("Bind mount start")
-						operation := op.MountBind(p, s.Rootdir, s.StateDir)
-						err2 := operation.Run()
-						if err2 == nil {
-							// Only append to fstabs if there was no error, otherwise we will try to mount it after switch_root
-							s.fstabs = append(s.fstabs, &operation.FstabEntry)
-						}
-						// Append to errors only if it's not an already mounted error
-						if err2 != nil && !errors.Is(err2, cnst.ErrAlreadyMounted) {
-							internalUtils.KLog.Logger.Err(err2).Send()
-							err = multierror.Append(err, err2)
-						}
-						internalUtils.KLog.Logger.Debug().Str("what", p).Msg("Bind mount end")
-					}
-					internalUtils.KLog.Logger.Warn().Err(err.ErrorOrNil()).Send()
-					return err.ErrorOrNil()
-				},
-			),
+		append(opts, herd.FatalOp,
+			herd.WithDeps(cnst.OpOverlayMount, cnst.OpCustomMounts, cnst.OpLoadConfig),
+			TimedCallback(cnst.OpMountBind, s.mountCustomBinds),
 		)...)
+}
+
+// bindMountFn runs one persistent state bind mount. Package variable so that
+// a test can exercise how the step handles a refused mountpoint without the
+// real mount(2), which needs root.
+var bindMountFn = func(mountpoint, root, stateTarget string) (op.MountOperation, error) {
+	operation := op.MountBind(mountpoint, root, stateTarget)
+	return operation, operation.Run()
+}
+
+// mountCustomBinds binds every path in s.BindMounts over its directory in the
+// persistent state.
+func (s *State) mountCustomBinds(_ context.Context) error {
+	var err *multierror.Error
+	internalUtils.KLog.Logger.Debug().Strs("mounts", s.BindMounts).Msg("Mounting binds")
+
+	for _, p := range s.SortedBindMounts() {
+		internalUtils.KLog.Logger.Debug().Str("what", p).Msg("Bind mount start")
+		operation, err2 := bindMountFn(p, s.Rootdir, s.StateDir)
+		// A mountpoint that is a symlink is refused rather than followed, but
+		// the refusal must not take the whole step down with it. Under UKI the
+		// root is /, so an entry like the default /etc/ssl/certs resolves and
+		// binds today on the Red Hat and SUSE families, and OpWriteFstab
+		// hard-depends on this step there (pkg/dag/dag_uki_boot.go), not
+		// weakly as in the other two workflows. Returning an error would mean
+		// those machines stop getting /etc/fstab written at all. Losing the
+		// persistence of one path is far less damaging, so warn loudly and
+		// carry on with the rest of the list.
+		if errors.Is(err2, cnst.ErrMountTargetIsSymlink) {
+			internalUtils.KLog.Logger.Warn().Err(err2).Str("what", p).
+				Msg("Skipping persistent state bind: the mountpoint is a symlink, so the bind would land on whatever it resolves to instead. To persist that path, name it directly, or drop this entry from persistent_state_paths/CUSTOM_BIND_MOUNTS.")
+			continue
+		}
+		if err2 == nil {
+			// Only append to fstabs if there was no error, otherwise we will try to mount it after switch_root
+			s.appendFstab(&operation.FstabEntry)
+		}
+		// Append to errors only if it's not an already mounted error
+		if err2 != nil && !errors.Is(err2, cnst.ErrAlreadyMounted) {
+			internalUtils.KLog.Logger.Err(err2).Send()
+			err = multierror.Append(err, err2)
+		}
+		internalUtils.KLog.Logger.Debug().Str("what", p).Msg("Bind mount end")
+	}
+
+	// Say what failed and what it costs. The step used to end in a bare
+	// warning with no message, emitted on every boot including the ones where
+	// every bind worked, which is a large part of why this class of failure
+	// went unnoticed. multierror.Error.Len has a value receiver, so it panics
+	// on the nil accumulator a clean boot leaves behind. Ask ErrorOrNil first.
+	//
+	// A bind skipped because its mountpoint is a symlink never reaches this
+	// accumulator, so it warns above and does not stop the boot.
+	if bindErr := err.ErrorOrNil(); bindErr != nil {
+		internalUtils.KLog.Logger.Error().Err(bindErr).Int("failed", err.Len()).
+			Msg("Some persistent state binds did not mount. Those paths would be ephemeral and their contents lost on reboot, so the boot stops here instead.")
+
+		return onMountFailure(cnst.OpMountBind, bindErr)
+	}
+
+	return nil
 }
 
 // QuarantineStaleUnitsDagStep moves unit symlinks that an earlier OS image
@@ -621,11 +740,11 @@ func extensionPolicyChecker(isUKI bool) func(path string) bool {
 // actually set up.
 //
 // Satisfying the image policy is necessary but not sufficient. The policy is
-// an overlap test, so an image that is verity and signed satisfies the verity
-// policy a GRUB boot enforces, and then fails to activate for want of a
-// certificate. Both questions have to be asked, because systemd-sysext
-// refreshes all or nothing and one image it cannot set up stops every other
-// extension from merging. kairos-io/kairos#5004.
+// an overlap test, so a signed verity image satisfies the verity policy a
+// GRUB boot enforces. It fails only when the kernel requires signatures for
+// dm-verity devices (dm_verity.require_signatures), which costs the node
+// every extension because a systemd-sysext refresh is all or nothing.
+// kairos-io/kairos#5004.
 func activatableExtensionCheck(isUKI bool, satisfiesPolicy func(isUKI bool, path string) bool) func(path string) bool {
 	return func(path string) bool {
 		if !satisfiesPolicy(isUKI, path) {
@@ -633,7 +752,7 @@ func activatableExtensionCheck(isUKI bool, satisfiesPolicy func(isUKI bool, path
 		}
 		if hasUnverifiableSignature(isUKI, path) {
 			internalUtils.KLog.Logger.Warn().Str("src", path).
-				Msg("Extension carries a verity signature this boot has no certificate to check, skipping")
+				Msg("Extension carries a verity signature and this kernel requires signatures, skipping")
 			return false
 		}
 		return true
@@ -674,6 +793,40 @@ func canValidateExtensionPolicy() bool {
 	return strings.Contains(output, "--validate")
 }
 
+// maxExtensionLinkDepth bounds how many links resolveInRoot follows, the same
+// way the kernel stops a loop.
+const maxExtensionLinkDepth = 40
+
+// resolveInRoot follows a chain of symlinks starting at p, a path that already
+// carries the root prefix, and returns the file it ends at. An absolute link
+// target is taken relative to the root rather than to the root of the process,
+// because that is where it points once the switch root has happened. A target
+// that leaves the root through ".." is refused. A target that does not exist
+// is returned as is, so the caller's check reports the missing file.
+func (s *State) resolveInRoot(p string) (string, error) {
+	root := filepath.Clean(s.Rootdir)
+	cur := filepath.Clean(p)
+	for i := 0; i < maxExtensionLinkDepth; i++ {
+		info, err := os.Lstat(cur)
+		if err != nil || info.Mode()&os.ModeSymlink == 0 {
+			return cur, nil
+		}
+		target, err := os.Readlink(cur)
+		if err != nil {
+			return "", err
+		}
+		if filepath.IsAbs(target) {
+			cur = s.path(target)
+		} else {
+			cur = filepath.Join(filepath.Dir(cur), target)
+		}
+		if root != "/" && cur != root && !strings.HasPrefix(cur, root+string(filepath.Separator)) {
+			return "", fmt.Errorf("link target %q leaves the root %q", target, root)
+		}
+	}
+	return "", fmt.Errorf("too many levels of symbolic links at %q", p)
+}
+
 // enableExtensionsFrom links every extension image in sourceDir into destDir.
 //
 // sourceDir is a path inside the sysroot: it is read through s.path, but the
@@ -698,16 +851,33 @@ func enableExtensionsFrom(s *State, sourceDir, destDir, extType string, passes f
 		}
 
 		src := filepath.Join(sourceDir, entry.Name())
-		if passes != nil && !passes(s.path(src)) {
-			internalUtils.KLog.Logger.Warn().Str("src", s.path(src)).Msgf("%s does not pass validation", extType)
-			continue
+		if passes != nil {
+			// The entry is usually a link into the persistent state, and a
+			// link written with an absolute target (older agents, other
+			// tools) names a path of the final root. Followed as is from the
+			// initramfs it ends up outside /sysroot and fails with ENOENT, so
+			// the image is validated at the place it really is.
+			image, err := s.resolveInRoot(s.path(src))
+			if err != nil {
+				internalUtils.KLog.Logger.Warn().Err(err).Str("src", s.path(src)).Msgf("%s link cannot be resolved inside the root, skipping", extType)
+				continue
+			}
+			if !passes(image) {
+				internalUtils.KLog.Logger.Warn().Str("src", image).Msgf("%s does not pass validation", extType)
+				continue
+			}
 		}
 
 		// Check if it already exists with the same name
 		// This is because as we have the common dir, there could be a point in which the common dir and the
 		// specific boot state dir have the same file, and we dont want to fail at this point, just warn and continue
+		// Lstat, not Stat: the link written here points at the path the
+		// extension has after the switch root, so while immucore is still in
+		// the initramfs it does not resolve. Stat follows it, reports
+		// ENOENT for a link that is plainly there, and the os.Symlink below
+		// then fails with EEXIST and takes the boot down.
 		dst := filepath.Join(destDir, entry.Name())
-		if _, err := os.Stat(dst); !os.IsNotExist(err) {
+		if _, err := os.Lstat(dst); !os.IsNotExist(err) {
 			internalUtils.KLog.Logger.Warn().Str("file", dst).Msgf("Skipping %s as its already enabled", extType)
 			continue
 		}

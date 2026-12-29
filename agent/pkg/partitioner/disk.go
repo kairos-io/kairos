@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/diskfs/go-diskfs"
+	"github.com/diskfs/go-diskfs/backend/file"
 	"github.com/diskfs/go-diskfs/disk"
 	"github.com/diskfs/go-diskfs/partition"
 	"github.com/diskfs/go-diskfs/partition/gpt"
@@ -17,7 +18,14 @@ import (
 
 type Disk struct {
 	*disk.Disk
-	logger logger.KairosLogger
+	logger       logger.KairosLogger
+	deviceMapper bool
+}
+
+// DeviceMapper reports whether the disk is a device-mapper disk, whose
+// partition devices are created by kpartx rather than by the kernel.
+func (d *Disk) DeviceMapper() bool {
+	return d.deviceMapper
 }
 
 func (d *Disk) NewPartitionTable(partType string, parts partitions.PartitionList) error {
@@ -39,12 +47,25 @@ func (d *Disk) NewPartitionTable(partType string, parts partitions.PartitionList
 	default:
 		return fmt.Errorf("invalid partition type: %s", partType)
 	}
-	err := d.Partition(table)
-	if err != nil {
+	if err := d.tolerateReReadFailure(d.Partition(table)); err != nil {
 		return err
 	}
 	d.logger.Infof("Created partition table for partition type %s", partType)
 	return nil
+}
+
+// tolerateReReadFailure drops the error go-diskfs returns when the kernel did
+// not re-read the table it wrote, if the disk is a device-mapper disk. Any
+// other error, and any error on another disk, is returned as is.
+func (d *Disk) tolerateReReadFailure(err error) error {
+	if err == nil {
+		return nil
+	}
+	if d.deviceMapper && IsReReadFailure(err) {
+		d.logger.Infof("Kernel did not re-read the partition table of device-mapper disk, its partitions are created by kpartx: %s", err)
+		return nil
+	}
+	return err
 }
 
 // gptBackupTailSectors returns the number of sectors at the tail of the disk
@@ -171,7 +192,7 @@ func kairosPartsToDiskfsGPTParts(parts partitions.PartitionList, diskSize int64,
 		}
 		partGUID := uuid.NewV5(uuid.NamespaceURL, guidSeed).String()
 
-		if part.Name == sdkConstants.EfiPartName && part.FS == sdkConstants.EfiFs {
+		if IsESP(part) {
 			// EFI boot partition
 			partitions = append(partitions, &gpt.Partition{
 				Start:      start,
@@ -220,12 +241,37 @@ func WithLogger(logger logger.KairosLogger) func(d *Disk) error {
 	}
 }
 
+// WithDeviceMapper overrides the device-mapper detection NewDisk does on the
+// device path.
+func WithDeviceMapper(deviceMapper bool) func(d *Disk) error {
+	return func(d *Disk) error {
+		d.deviceMapper = deviceMapper
+		return nil
+	}
+}
+
+// NewDisk opens device for partitioning.
+//
+// The backend is built with file.OpenFromPathWithExclusive rather than with
+// diskfs.Open, because diskfs.Open uses file.New, which does not record the
+// path it was opened from. go-diskfs needs that path for the BLKPG fallback it
+// uses when BLKRRPART cannot re-read the partition table: without it the
+// fallback refuses to run and a transient busy device fails the install. The
+// open flags are the same O_RDWR|O_EXCL that diskfs.Open defaults to.
 func NewDisk(device string, opts ...DiskOptions) (*Disk, error) {
-	d, err := diskfs.Open(device)
+	backend, err := file.OpenFromPathWithExclusive(device, false, true)
 	if err != nil {
 		return nil, err
 	}
-	dev := &Disk{d, logger.NewKairosLogger("partitioner", "info", false)}
+	d, err := diskfs.OpenBackend(backend)
+	if err != nil {
+		return nil, err
+	}
+	dev := &Disk{
+		Disk:         d,
+		logger:       logger.NewKairosLogger("partitioner", "info", false),
+		deviceMapper: IsDeviceMapper(device),
+	}
 
 	for _, opt := range opts {
 		if err := opt(dev); err != nil {

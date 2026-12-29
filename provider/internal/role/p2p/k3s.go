@@ -65,8 +65,13 @@ func (k *K3sNode) GenArgs() ([]string, error) {
 		args = append(args, "--embedded-registry")
 	}
 
+	// Append, do not replace. An external datastore does not conflict with the
+	// flags computed above: the VPN interface flannel runs on, the kube-vip
+	// node IP and TLS SAN, and the embedded registry are all still needed.
+	// The one flag it does conflict with, --cluster-init, is excluded by its
+	// own condition below.
 	if pconfig.P2P.Auto.HA.ExternalDB != "" {
-		args = []string{fmt.Sprintf("--datastore-endpoint=%s", pconfig.P2P.Auto.HA.ExternalDB)}
+		args = append(args, fmt.Sprintf("--datastore-endpoint=%s", pconfig.P2P.Auto.HA.ExternalDB))
 	}
 
 	if k.HA() && !k.ClusterInit() {
@@ -197,8 +202,10 @@ func (k *K3sNode) WorkerArgs() ([]string, error) {
 			fmt.Sprintf("--node-ip %s", ip),
 			"--flannel-iface=edgevpn0")
 	} else {
-		iface := guessInterface(pconfig)
-		ip := utils.GetInterfaceIP(iface)
+		ip := interfaceIP(guessInterface(pconfig))
+		if ip == "" {
+			return nil, errors.New("node doesn't have an ip yet")
+		}
 		args = append(args,
 			fmt.Sprintf("--node-ip %s", ip))
 	}
@@ -296,7 +303,7 @@ func (k *K3sNode) SetIP(ip string) {
 
 func (k *K3sNode) GuessInterface() {
 	iface := guessInterface(k.ProviderConfig())
-	ifaceIP := utils.GetInterfaceIP(iface)
+	ifaceIP := interfaceIP(iface)
 
 	k.iface = iface
 	k.ifaceIP = ifaceIP

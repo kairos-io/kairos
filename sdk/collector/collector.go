@@ -4,6 +4,7 @@ package collector
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,18 +12,25 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode"
 
 	"github.com/kairos-io/kairos/v4/sdk/machine"
+	"github.com/kairos-io/kairos/v4/sdk/retry"
 
-	"github.com/avast/retry-go"
 	"github.com/itchyny/gojq"
 	"gopkg.in/yaml.v3"
 )
 
 const DefaultHeader = "#cloud-config"
+
+// ErrCmdlineTokensSkipped is wrapped into the error ParseCmdLine returns when
+// it skipped generic cmdline tokens that could not be turned into YAML. The
+// Config returned with it holds every other token and is usable.
+var ErrCmdlineTokensSkipped = errors.New("skipped cmdline tokens")
 
 // configURLAttempts is how many times a config_url fetch is tried before the
 // node gives up and boots without the remote config.
@@ -83,6 +91,9 @@ type ConfigValues map[string]interface{}
 type Config struct {
 	Sources []string
 	Values  ConfigValues
+	// UnmergedConfigURLs lists the config_url values whose remote config
+	// could not be fetched or had no valid header, so Values lacks them.
+	UnmergedConfigURLs []string
 }
 
 // MergeConfigURL looks for the "config_url" key and if it's found
@@ -93,7 +104,9 @@ type Config struct {
 // config file in the chain because we replace values when we merge.
 // NOTE: a remote body without one of ValidFileHeaders, and a fetch that fails
 // after its retries, are both silently dropped: fetchRemoteConfig returns an
-// empty config and a nil error. Both are marked TODO there.
+// empty config and a nil error. Both are marked TODO there. Each dropped URL
+// is recorded in UnmergedConfigURLs so a caller can tell the merge is
+// incomplete.
 func (c *Config) MergeConfigURL() error {
 	// If there is no config_url, just return (do nothing)
 	configURL := c.ConfigURL()
@@ -168,6 +181,7 @@ func (c *Config) MergeConfig(newConfig *Config) error {
 	finalConfig := Config{}
 	finalConfig.Sources = append(c.Sources, newConfig.Sources...)
 	finalConfig.Values = mergedValues.(ConfigValues)
+	finalConfig.UnmergedConfigURLs = append(c.UnmergedConfigURLs, newConfig.UnmergedConfigURLs...)
 
 	*c = finalConfig
 
@@ -290,6 +304,9 @@ func DeepMerge(a, b interface{}) (interface{}, error) {
 
 	// We don't support merging different data structures
 	if typeA.Kind() != typeB.Kind() {
+		if isScalar(typeA.Kind()) && isScalar(typeB.Kind()) {
+			return b, nil
+		}
 		return ConfigValues{}, fmt.Errorf("cannot merge %s with %s", typeA.String(), typeB.String())
 	}
 
@@ -313,6 +330,17 @@ func DeepMerge(a, b interface{}) (interface{}, error) {
 	return b, nil
 }
 
+func isScalar(k reflect.Kind) bool {
+	switch k {
+	case reflect.Bool, reflect.String,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
+		reflect.Float32, reflect.Float64:
+		return true
+	}
+	return false
+}
+
 // String returns a string which is a Yaml representation of the Config.
 func (c *Config) String() (string, error) {
 	sourcesComment := ""
@@ -334,10 +362,20 @@ func (c *Config) String() (string, error) {
 }
 
 func (cs Configs) Merge() (*Config, error) {
+	return cs.merge(true)
+}
+
+// merge merges cs in order. With fetch false, each config_url is listed in
+// UnmergedConfigURLs instead of being fetched.
+func (cs Configs) merge(fetch bool) (*Config, error) {
 	result := &Config{}
 
 	for _, c := range cs {
-		if err := c.MergeConfigURL(); err != nil {
+		if !fetch {
+			if url := c.ConfigURL(); url != "" {
+				result.UnmergedConfigURLs = append(result.UnmergedConfigURLs, url)
+			}
+		} else if err := c.MergeConfigURL(); err != nil {
 			return result, err
 		}
 
@@ -358,18 +396,20 @@ func Scan(o *Options, filter func(d []byte) ([]byte, error)) (*Config, error) {
 	if o.MergeBootCMDLine {
 		cConfig, err := ParseCmdLine(o.BootCMDLineFile, filter)
 		o.SoftErr("parsing cmdline", err)
-		if err == nil { // best-effort
+		if err == nil || errors.Is(err, ErrCmdlineTokensSkipped) { // best-effort
 			configs = append(configs, cConfig)
 		}
 	}
 
-	mergedConfig, err := configs.Merge()
+	mergedConfig, err := configs.merge(!o.NoConfigURLFetch)
 	if err != nil {
 		return mergedConfig, err
 	}
 
 	if o.Overwrites != "" {
-		yaml.Unmarshal([]byte(o.Overwrites), &mergedConfig.Values) //nolint:errcheck
+		if err := yaml.Unmarshal([]byte(o.Overwrites), &mergedConfig.Values); err != nil {
+			return mergedConfig, fmt.Errorf("parsing overwrites: %w", err)
+		}
 	}
 
 	return mergedConfig, nil
@@ -423,7 +463,7 @@ func parseFiles(dir []string, nologs bool) Configs {
 			continue
 		}
 
-		b, err := os.ReadFile(f)
+		b, err := readConfigFile(f)
 		if err != nil {
 			if !nologs {
 				fmt.Printf("warning: skipping %s. %s\n", f, err.Error())
@@ -439,9 +479,33 @@ func parseFiles(dir []string, nologs bool) Configs {
 		}
 
 		var newConfig Config
-		err = yaml.Unmarshal(b, &newConfig.Values)
-		if err != nil && !nologs {
-			fmt.Printf("warning: failed to parse config:\n%s\n", err.Error())
+		// Name the file for the same reason the oversize branch above does:
+		// the parse error says "line 4", and a scanned directory holds more
+		// than one config, so a line number on its own identifies nothing.
+		//
+		// What happens to the file depends on how much of it yaml decoded.
+		// A syntax error leaves Values nil, so the file contributes nothing
+		// and is skipped rather than appended: an appended config still
+		// carries Sources, and that is what Config.String() prints under
+		// "# Sources:". An operator reading `kairos-agent config` would see
+		// the broken file listed there and take it for one that was applied.
+		//
+		// A *yaml.TypeError is different. yaml reports it and still fills
+		// the map with everything it could decode, so a file with, say, a
+		// duplicate key under `install:` keeps its `users:` block. Dropping
+		// it would take the SSH keys off a node that boots today, so keep
+		// what was decoded and say which file was only partly applied.
+		if err = yaml.Unmarshal(b, &newConfig.Values); err != nil {
+			var typeErr *yaml.TypeError
+			if !errors.As(err, &typeErr) || newConfig.Values == nil {
+				if !nologs {
+					fmt.Printf("warning: skipping %s: it does not parse, so none of its settings were applied. %s\n", f, err.Error())
+				}
+				continue
+			}
+			if !nologs {
+				fmt.Printf("warning: %s parsed with errors, so some of its settings were not applied. %s\n", f, err.Error())
+			}
 		}
 		newConfig.Sources = []string{f}
 
@@ -470,7 +534,7 @@ func parseReaders(readers []io.Reader, nologs bool) Configs {
 			err = json.Unmarshal(read, &newConfig.Values)
 			if err != nil {
 				if !nologs {
-					fmt.Printf("Error unmarshalling config(error: %s): %s", err.Error(), string(read))
+					fmt.Printf("Error unmarshalling config: %s", err.Error())
 				}
 				continue
 			}
@@ -480,6 +544,67 @@ func parseReaders(readers []io.Reader, nologs bool) Configs {
 	}
 
 	return result
+}
+
+// readConfigFile reads a candidate config file and refuses anything that is
+// not a regular file.
+//
+// os.ReadFile opens without O_NONBLOCK, and opening a FIFO for reading blocks
+// in open(2) until a writer arrives. A FIFO named like a config in a scanned
+// directory therefore parks the whole boot: the scan never returns, the stage
+// runner keeps its shutdown inhibitor, and the node can be neither reached nor
+// rebooted until someone deletes the file from recovery media
+// (kairos-io/kairos#4865). A character device has the same shape of problem,
+// and /dev/zero named like a config reads until memory runs out.
+//
+// O_NONBLOCK makes the open return immediately whatever the file turns out to
+// be, so the fstat that follows can reject the types that are not configs. The
+// flag does not change reads from a regular file, so the common path behaves
+// as it did.
+//
+// O_NOFOLLOW is deliberately not set. A symlink pointing at a real config is a
+// layout Kairos already supports, and following it lands on the regular file
+// the fstat wants; a symlink pointing at a FIFO is caught by that same fstat.
+// Planting the file needs root-equivalent write access to a scanned path, so
+// this is a robustness guard rather than a privilege boundary.
+func readConfigFile(f string) ([]byte, error) {
+	file, err := os.OpenFile(f, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+
+	stat, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+
+	if !stat.Mode().IsRegular() {
+		return nil, fmt.Errorf("it is %s, not a regular file", fileTypeName(stat.Mode()))
+	}
+
+	return io.ReadAll(file)
+}
+
+// fileTypeName names a file type the way an operator reading a boot console
+// would, rather than as the mode bits ("p---------").
+func fileTypeName(m os.FileMode) string {
+	switch {
+	case m&os.ModeNamedPipe != 0:
+		return "a named pipe"
+	case m&os.ModeSocket != 0:
+		return "a socket"
+	case m&os.ModeCharDevice != 0:
+		return "a character device"
+	case m&os.ModeDevice != 0:
+		return "a block device"
+	case m&os.ModeDir != 0:
+		return "a directory"
+	case m&os.ModeIrregular != 0:
+		return "an irregular file"
+	default:
+		return "not a regular file"
+	}
 }
 
 // fileSize returns the size of f in bytes. An error means the caller could not
@@ -532,6 +657,12 @@ func listFiles(dir string) ([]string, error) {
 // by a stray generic token with the same key. Call MergeConfigURL on
 // the result to recursively pull any remote config referenced through
 // config_url.
+//
+// A generic token that cannot be turned into YAML (e.g. a key starting
+// with a digit such as 8250.nr_uarts=0) is skipped: the rest of the
+// cmdline is still parsed and returned together with an error wrapping
+// ErrCmdlineTokensSkipped, so callers can report it without losing the
+// usable values. Any other error means the Config is not usable.
 func ParseCmdLine(file string, filter func(d []byte) ([]byte, error)) (*Config, error) {
 	result := &Config{Sources: []string{"cmdline"}, Values: ConfigValues{}}
 
@@ -544,9 +675,9 @@ func ParseCmdLine(file string, filter func(d []byte) ([]byte, error)) (*Config, 
 	}
 	s := string(dat)
 
-	genericYAML, err := machine.DotStringToYAML(s)
-	if err != nil {
-		return result, err
+	genericYAML, genericErr := machine.DotStringToYAML(s)
+	if genericErr != nil {
+		genericErr = fmt.Errorf("%w: %w", ErrCmdlineTokensSkipped, genericErr)
 	}
 	if len(genericYAML) > 0 {
 		filteredYAML, err := filter(genericYAML)
@@ -572,7 +703,7 @@ func ParseCmdLine(file string, filter func(d []byte) ([]byte, error)) (*Config, 
 		}
 	}
 
-	return result, nil
+	return result, genericErr
 }
 
 // ConfigURL returns the value of config_url if set or empty string otherwise.
@@ -617,13 +748,15 @@ func fetchRemoteConfig(url string) (*Config, error) {
 			}
 
 			return nil
-		}, retry.Delay(time.Second), retry.Attempts(configURLAttempts),
+		},
+		retry.Config{Attempts: configURLAttempts, Delay: retry.Fixed(time.Second)},
 	)
 
 	if err != nil {
 		// TODO: This keeps the old behaviour but IMHO we should return an error here
 		warnf("warning: could not fetch config_url %s after %d attempts: %s. Booting without it\n",
 			redactURL(url), configURLAttempts, redactErrURL(err, url))
+		result.UnmergedConfigURLs = []string{url}
 		return result, nil
 	}
 
@@ -631,6 +764,7 @@ func fetchRemoteConfig(url string) (*Config, error) {
 		// TODO: This keeps the old behaviour but IMHO we should return an error here
 		warnf("warning: ignoring config_url %s because it has no valid header. Booting without it\n",
 			redactURL(url))
+		result.UnmergedConfigURLs = []string{url}
 		return result, nil
 	}
 
@@ -666,8 +800,43 @@ func HasValidHeader(data string) bool {
 	return false
 }
 
+// quoteDashedKeys turns a dotted path such as k3s-agent.enabled into
+// ."k3s-agent".enabled so gojq reads the dash as part of the key and not as
+// subtraction. Only bare segments made of [A-Za-z0-9_-] are quoted; a query
+// that holds any other jq syntax (pipes, parens, quotes, spaces, operators)
+// is returned unchanged.
+func quoteDashedKeys(s string) string {
+	if !strings.Contains(s, "-") {
+		return s
+	}
+	for _, r := range s {
+		if !isPlainKeyRune(r) && r != '.' && r != '[' && r != ']' && r != ':' {
+			return s
+		}
+	}
+
+	segments := strings.Split(s, ".")
+	for i, seg := range segments {
+		name, rest := seg, ""
+		if idx := strings.IndexByte(seg, '['); idx >= 0 {
+			name, rest = seg[:idx], seg[idx:]
+		}
+		if name == "" || !strings.Contains(name, "-") || strings.ContainsAny(name, "[]:") {
+			continue
+		}
+		segments[i] = strconv.Quote(name) + rest
+	}
+
+	return strings.Join(segments, ".")
+}
+
+func isPlainKeyRune(r rune) bool {
+	return r == '_' || r == '-' ||
+		(r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+}
+
 func (c Config) Query(s string) (res string, err error) {
-	s = fmt.Sprintf(".%s", s)
+	s = fmt.Sprintf(".%s", quoteDashedKeys(s))
 
 	var dat map[string]interface{}
 	var dat1 map[string]interface{}

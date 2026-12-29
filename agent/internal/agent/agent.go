@@ -16,6 +16,8 @@ import (
 
 // Run starts the agent provider emitting the bootstrap event.
 func Run(opts ...Option) error {
+	bus.Manager.Initialize()
+
 	o := &Options{}
 	if err := o.Apply(opts...); err != nil {
 		return err
@@ -66,6 +68,8 @@ func Run(opts ...Option) error {
 
 	// If phonehome config is present in cloud-config, install+start the service.
 	enablePhoneHomeIfConfigured(c)
+	// Opt-in, experimental p2p seeding unit (p2p-source.enabled + p2p-source.experimental).
+	enableP2PIfConfigured(c)
 
 	if o.Restart && err != nil {
 		fmt.Println("Warning: Agent failed, restarting: ", err.Error())
