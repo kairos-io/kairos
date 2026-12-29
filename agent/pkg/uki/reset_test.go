@@ -20,11 +20,13 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"slices"
 
 	"github.com/kairos-io/kairos/v4/agent/pkg/action"
 	agentConfig "github.com/kairos-io/kairos/v4/agent/pkg/config"
 	"github.com/kairos-io/kairos/v4/agent/pkg/constants"
 	v1 "github.com/kairos-io/kairos/v4/agent/pkg/implementations/spec"
+	"github.com/kairos-io/kairos/v4/agent/pkg/state"
 	fsutils "github.com/kairos-io/kairos/v4/agent/pkg/utils/fs"
 	v1mock "github.com/kairos-io/kairos/v4/agent/tests/mocks"
 	"github.com/kairos-io/kairos/v4/sdk/collector"
@@ -130,14 +132,18 @@ var _ = Describe("Uki reset action", func() {
 
 	AfterEach(func() {
 		if CurrentSpecReport().Failed() {
-			GinkgoWriter.Printf(memLog.String())
+			GinkgoWriter.Print(memLog.String())
 		}
 		ghwTest.Clean()
 		cleanup()
 	})
 
 	It("fails when the EFI partition can not be remounted RW", func() {
-		// strict mode also surfaces the pre-reset stage errors
+		// strict mode also surfaces the pre-reset stage errors, so the test fs
+		// needs the cmdline every stage reads, otherwise the run stops at the
+		// before-reset hook rather than at the remount
+		Expect(fsutils.MkdirAll(fs, "/proc", constants.DirPerm)).To(Succeed())
+		Expect(fs.WriteFile("/proc/cmdline", []byte(""), os.ModePerm)).To(Succeed())
 		config.Strict = true
 		mounter.ErrorOnMount = true
 		err := reset.Run()
@@ -270,7 +276,82 @@ var _ = Describe("Uki reset action", func() {
 		Expect(err.Error()).To(ContainSubstring("copying recovery to active"))
 	})
 
-	It("resets successfully selecting the active boot entry", func() {
+	// setupBootableEfi mirrors the EFI mountpoint in a real temporary
+	// directory and in the test fs, which is what a reset needs to run all the
+	// way through: conf files are parsed with an os based reader while
+	// artifacts are managed through the config fs.
+	setupBootableEfi := func() {
+		// uki mode so the boot entry selection goes through systemd-boot
+		Expect(fsutils.MkdirAll(fs, "/proc", constants.DirPerm)).To(Succeed())
+		Expect(fs.WriteFile("/proc/cmdline", []byte("rd.immucore.uki"), os.ModePerm)).To(Succeed())
+		Expect(fsutils.MkdirAll(fs, "/sys/firmware/efi/efivars", constants.DirPerm)).To(Succeed())
+
+		efiDir := GinkgoT().TempDir()
+		Expect(os.MkdirAll(efiDir+"/loader/entries", 0755)).To(Succeed())
+		Expect(fsutils.MkdirAll(fs, efiDir+"/loader/entries", constants.DirPerm)).To(Succeed())
+		writeBoth := func(path, content string) {
+			Expect(os.WriteFile(path, []byte(content), 0644)).To(Succeed())
+			Expect(fs.WriteFile(path, []byte(content), os.ModePerm)).To(Succeed())
+		}
+		writeBoth(efiDir+"/loader/loader.conf", "timeout 5\n")
+		writeBoth(efiDir+"/loader/entries/active+2-1.conf", "title kairos\nefi /EFI/kairos/active.efi\n")
+		writeBoth(efiDir+"/loader/entries/passive+3.conf", "title kairos (fallback)\nefi /EFI/kairos/passive.efi\n")
+		writeBoth(efiDir+"/loader/entries/recovery+1-2.conf", "title kairos recovery\nefi /EFI/kairos/recovery.efi\n")
+		writeBoth(efiDir+"/loader/entries/statereset+2-1.conf", "title kairos state reset (auto)\nefi /EFI/kairos/statereset.efi\n")
+
+		spec.Partitions.EFI.MountPoint = efiDir
+		// the boot entry selection looks the EFI partition up via ghw
+		ghwTest.Clean()
+		ghwTest = ghwMock.GhwMock{}
+		ghwTest.AddDisk(sdkPartitions.Disk{
+			Name: "device",
+			Partitions: []*sdkPartitions.Partition{
+				{
+					Name:            "device1",
+					FilesystemLabel: "COS_GRUB",
+					FS:              "vfat",
+					MountPoint:      efiDir,
+				},
+			},
+		})
+		ghwTest.CreateDevices()
+
+		// recovery artifact to rotate to active in the default UKI dir
+		Expect(fs.WriteFile("/efi/EFI/kairos/recovery.efi", []byte("recovery"), os.ModePerm)).To(Succeed())
+	}
+
+	It("runs before-reset, and runs it before after-reset", func() {
+		// docs/architecture/cloud-init.md does not mark before-reset as GRUB
+		// only, so a Trusted Boot reset has to run it too, in the same place
+		// the GRUB path does: once the partitions are formatted and mounted
+		// and before the image is deployed. See kairos-io/kairos#4806.
+		setupBootableEfi()
+		spec.FormatPersistent = true
+		spec.FormatOEM = true
+
+		Expect(reset.Run()).To(Succeed())
+
+		Expect(cloudInit.ExecStages).To(ContainElement(constants.BeforeResetHook))
+		Expect(cloudInit.ExecStages).To(ContainElement(constants.AfterResetHook))
+		Expect(slices.Index(cloudInit.ExecStages, constants.BeforeResetHook)).
+			To(BeNumerically("<", slices.Index(cloudInit.ExecStages, constants.AfterResetHook)),
+				"before-reset has to run before after-reset")
+	})
+
+	It("does not run before-reset when a partition could not be formatted", func() {
+		// the stage is documented to run once the partitions are ready, so a
+		// format that failed must not reach it
+		spec.FormatOEM = true
+		runner.ReturnError = errors.New("mkfs error")
+
+		Expect(reset.Run()).ToNot(Succeed())
+
+		Expect(cloudInit.ExecStages).ToNot(ContainElement(constants.BeforeResetHook))
+	})
+
+	// prepareSuccessfulReset lays out an EFI partition the reset can rotate
+	// and select a boot entry on, so Run gets to the end.
+	prepareSuccessfulReset := func() {
 		// uki mode so the boot entry selection goes through systemd-boot
 		Expect(fsutils.MkdirAll(fs, "/proc", constants.DirPerm)).To(Succeed())
 		Expect(fs.WriteFile("/proc/cmdline", []byte("rd.immucore.uki"), os.ModePerm)).To(Succeed())
@@ -311,6 +392,10 @@ var _ = Describe("Uki reset action", func() {
 
 		// recovery artifact to rotate to active in the default UKI dir
 		Expect(fs.WriteFile("/efi/EFI/kairos/recovery.efi", []byte("recovery"), os.ModePerm)).To(Succeed())
+	}
+
+	It("resets successfully selecting the active boot entry", func() {
+		prepareSuccessfulReset()
 
 		spec.FormatPersistent = true
 		spec.FormatOEM = true
@@ -343,5 +428,58 @@ var _ = Describe("Uki reset action", func() {
 		Expect(exists).To(BeTrue())
 		exists, _ = fsutils.Exists(fs, "/efi/EFI/kairos/recovery.efi")
 		Expect(exists).To(BeTrue())
+	})
+
+	Describe("the state file", func() {
+		BeforeEach(func() {
+			prepareSuccessfulReset()
+		})
+
+		It("records the reset on the persistent partition", func() {
+			spec.FormatPersistent = false
+			spec.FormatOEM = false
+			Expect(reset.Run()).To(Succeed())
+			Expect(memLog.String()).ToNot(ContainSubstring("failed to update kairos state file"))
+
+			s, err := state.Load(fs, state.Path(spec.Partitions.Persistent.MountPoint))
+			Expect(err).ToNot(HaveOccurred())
+			Expect(s.LastReset).ToNot(Equal(state.NeverValue))
+			Expect(s.LastResetSource).To(Equal("file:///efi/EFI/Kairos/recovery.efi"))
+		})
+
+		It("keeps first-install across a formatting reset", func() {
+			spec.FormatPersistent = true
+			spec.FormatOEM = false
+			persistentDir := spec.Partitions.Persistent.MountPoint
+			Expect(fsutils.MkdirAll(fs, persistentDir, constants.DirPerm)).To(Succeed())
+			installed := &state.KairosState{
+				FirstInstall:        "2024-01-02T03:04:05Z",
+				FirstInstallSource:  "oci:quay.io/kairos/test:v1",
+				LastActiveUpgrade:   state.NeverValue,
+				LastRecoveryUpgrade: state.NeverValue,
+				LastReset:           state.NeverValue,
+			}
+			Expect(installed.Save(fs, state.Path(persistentDir))).To(Succeed())
+
+			// mkfs wipes whatever was on the partition.
+			sideEffect := runner.SideEffect
+			runner.SideEffect = func(cmd string, args ...string) ([]byte, error) {
+				if cmd == "mkfs.ext4" && slices.Contains(args, spec.Partitions.Persistent.Path) {
+					Expect(fs.RemoveAll(persistentDir)).To(Succeed())
+				}
+				if sideEffect != nil {
+					return sideEffect(cmd, args...)
+				}
+				return nil, nil
+			}
+
+			Expect(reset.Run()).To(Succeed())
+
+			s, err := state.Load(fs, state.Path(persistentDir))
+			Expect(err).ToNot(HaveOccurred())
+			Expect(s.FirstInstall).To(Equal(installed.FirstInstall))
+			Expect(s.FirstInstallSource).To(Equal(installed.FirstInstallSource))
+			Expect(s.LastReset).ToNot(Equal(state.NeverValue))
+		})
 	})
 })

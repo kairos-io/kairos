@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -28,6 +29,13 @@ const (
 	unknown = "unknown"
 )
 
+// Paths OSRelease reads when no file is passed. Variables so tests can point
+// them at a temp dir.
+var (
+	kairosReleasePath = "/etc/kairos-release"
+	osReleasePath     = "/etc/os-release"
+)
+
 type KeyNotFoundErr struct {
 	Err error
 }
@@ -36,6 +44,11 @@ func (err KeyNotFoundErr) Error() string {
 	return err.Err.Error()
 }
 
+// SH runs a command through /bin/sh and returns its combined output, stdout
+// and stderr together. Use it only when the output is logged or discarded.
+// When the value is parsed, or used as a device path or an identifier, use
+// SHStdout: one line on stderr from a command that otherwise succeeded would
+// become part of the value.
 func SH(c string) (string, error) {
 	cmd := exec.Command("/bin/sh", "-c", c)
 	cmd.Env = os.Environ()
@@ -43,6 +56,26 @@ func SH(c string) (string, error) {
 	return string(o), err
 }
 
+// SHStdout runs a command through /bin/sh and returns its standard output
+// only. Whatever the command writes to stderr is kept out of the returned
+// value, so the result is safe to parse or to use as a device path. When the
+// command fails, stderr is reported in the error instead of being dropped.
+func SHStdout(c string) (string, error) {
+	cmd := exec.Command("/bin/sh", "-c", c)
+	cmd.Env = os.Environ()
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if err != nil && stderr.Len() > 0 {
+		return stdout.String(), fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.String(), err
+}
+
+// SHInDir runs a command through /bin/sh in the given directory and returns
+// its combined output, stdout and stderr together. The note on SH applies here
+// too.
 func SHInDir(c, dir string, envs ...string) (string, error) {
 	cmd := exec.Command("/bin/sh", "-c", c)
 	cmd.Env = append(os.Environ(), envs...)
@@ -67,50 +100,50 @@ func UUID() string {
 	return fmt.Sprintf("%s-%s", id, hostname)
 }
 
-// OSRelease finds the value of the specified key in the /etc/kairos-release file
-// As a fallback on the /etc/os-release
-// or, if a second argument is passed, on the file specified by the second argument.
+// OSRelease finds the value of the specified key in the /etc/kairos-release file,
+// falling back to /etc/os-release when that file does not exist or lacks the key.
+// If a second argument is passed, only that file is read and no fallback is tried
 // (optionally file argument is there for testing reasons).
 func OSRelease(key string, file ...string) (string, error) {
-	var osReleaseFile string
-	osReleaseFallback := "/etc/os-release"
-
 	if len(file) > 1 {
 		return "", errors.New("too many arguments passed")
 	}
 	if len(file) > 0 {
-		osReleaseFile = file[0]
-	} else {
-		osReleaseFile = "/etc/kairos-release"
+		v, err := osReleaseValue(key, file[0])
+		if err != nil {
+			return "", err
+		}
+		return v, nil
 	}
-	release, err := godotenv.Read(osReleaseFile)
+
+	v, err := osReleaseValue(key, kairosReleasePath)
+	if err == nil {
+		return v, nil
+	}
+	var notFound KeyNotFoundErr
+	if !errors.As(err, &notFound) && !errors.Is(err, fs.ErrNotExist) {
+		return "", err
+	}
+	// We try with the fallback file
+	return osReleaseValue(key, osReleasePath)
+}
+
+// osReleaseValue reads key from a single os-release style file, trying the
+// KAIROS_ prefixed name first and the old unprefixed name after it.
+func osReleaseValue(key, path string) (string, error) {
+	release, err := godotenv.Read(path)
 	if err != nil {
 		return "", err
 	}
 	kairosKey := "KAIROS_" + key
-	v, exists := release[kairosKey]
-	if !exists {
-		// We try with the old naming without the prefix in case the key wasn't found
-		v, exists = release[key]
-		if !exists {
-			// We try with fallback file
-			release, err = godotenv.Read(osReleaseFallback)
-			if err != nil {
-				return "", err
-			}
-			kairosKey = "KAIROS_" + key
-			v, exists = release[kairosKey]
-			if !exists {
-				// We try with the old naming without the prefix in case the key wasn't found
-				v, exists = release[key]
-				if !exists {
-					return "", KeyNotFoundErr{Err: fmt.Errorf("%s key not found", kairosKey)}
-				}
-			}
-		}
+	if v, exists := release[kairosKey]; exists {
+		return v, nil
 	}
-
-	return v, nil
+	// We try with the old naming without the prefix in case the key wasn't found
+	if v, exists := release[key]; exists {
+		return v, nil
+	}
+	return "", KeyNotFoundErr{Err: fmt.Errorf("%s key not found", kairosKey)}
 }
 
 func FindCommand(def string, options []string) string {
@@ -198,10 +231,15 @@ func IsOpenRCBased() bool {
 	return GetInit() == openrc
 }
 
+// ShellSTDIN runs c under /bin/sh with s on the command's standard input, and
+// returns everything the command wrote to stdout and stderr.
+//
+// Do not assign cmd.Stdout or cmd.Stderr here. CombinedOutput installs its own
+// buffer on both and refuses to start when either is already set, returning
+// "exec: Stdout already set" before it forks, so the command never runs at all.
+// A caller that wants the output on the terminal prints the returned string.
 func ShellSTDIN(s, c string) (string, error) {
 	cmd := exec.Command("/bin/sh", "-c", c)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
 	cmd.Stdin = bytes.NewBuffer([]byte(s))
 	o, err := cmd.CombinedOutput()
 	return string(o), err

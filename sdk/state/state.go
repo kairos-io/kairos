@@ -12,6 +12,7 @@ import (
 	"github.com/itchyny/gojq"
 	"github.com/jaypipes/ghw"
 	"github.com/jaypipes/ghw/pkg/block"
+	"github.com/kairos-io/kairos/v4/sdk/blockdev"
 	"github.com/kairos-io/kairos/v4/sdk/constants"
 	"github.com/kairos-io/kairos/v4/sdk/signatures"
 	"github.com/kairos-io/kairos/v4/sdk/types/certs"
@@ -28,7 +29,17 @@ const (
 	Recovery  Boot = "recovery_boot"
 	LiveCD    Boot = "livecd_boot"
 	AutoReset Boot = "autoreset_boot"
-	Unknown   Boot = "unknown"
+	// MicroVM is a boot under a virtual machine monitor that loads the kernel
+	// itself (no firmware, no bootloader), with the system image attached as a
+	// read-only drive and every write kept in RAM. See MicroVMCmdline.
+	MicroVM Boot = "microvm_boot"
+	Unknown Boot = "unknown"
+
+	// MicroVMCmdline is the kernel command line word that selects the microvm
+	// boot mode. It has a word of its own, and is not folded into the live
+	// words, because a live boot also means the installer stages and a root
+	// autologin on the console, and a microvm guest wants neither.
+	MicroVMCmdline = "rd.immucore.microvm"
 
 	UEFICurrentEntryFile = "/sys/firmware/efi/efivars/LoaderEntrySelected-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
 
@@ -72,17 +83,22 @@ type EncryptedParts struct {
 }
 
 type Runtime struct {
-	UUID                string           `yaml:"uuid" json:"uuid"`
-	Persistent          PartitionState   `yaml:"persistent" json:"persistent"`
-	Recovery            PartitionState   `yaml:"recovery" json:"recovery"`
-	OEM                 PartitionState   `yaml:"oem" json:"oem"`
-	State               PartitionState   `yaml:"state" json:"state"`
-	EncryptedPartitions EncryptedParts   `yaml:"encrypted_partitions,omitempty" json:"encrypted_partitions,omitempty"`
-	BootState           Boot             `yaml:"boot" json:"boot"`
-	InRAM               bool             `yaml:"in_ram" json:"in_ram"`
-	System              sysinfo.SysInfo  `yaml:"system" json:"system"`
-	Addresses           []MachineAddress `yaml:"addresses,omitempty" json:"addresses,omitempty"`
-	Kairos              Kairos           `yaml:"kairos" json:"kairos"`
+	UUID                string         `yaml:"uuid" json:"uuid"`
+	Persistent          PartitionState `yaml:"persistent" json:"persistent"`
+	Recovery            PartitionState `yaml:"recovery" json:"recovery"`
+	OEM                 PartitionState `yaml:"oem" json:"oem"`
+	State               PartitionState `yaml:"state" json:"state"`
+	EncryptedPartitions EncryptedParts `yaml:"encrypted_partitions,omitempty" json:"encrypted_partitions,omitempty"`
+	BootState           Boot           `yaml:"boot" json:"boot"`
+	InRAM               bool           `yaml:"in_ram" json:"in_ram"`
+	WriteProtected      bool           `yaml:"write_protected" json:"write_protected"` // write-protected media: persistent is a copy-on-write snapshot in RAM, so nothing written to it survives a reboot and upgrades are impossible. Set from DetectWriteProtectedFromRun.
+	// PersistentCOW is how full the snapshot's copy-on-write store is, on
+	// write-protected media only. Watch it: the store only ever grows until the
+	// next boot, and once it is full the persistent tree refuses writes.
+	PersistentCOW *blockdev.SnapshotStatus `yaml:"persistent_cow,omitempty" json:"persistent_cow,omitempty"`
+	System        sysinfo.SysInfo          `yaml:"system" json:"system"`
+	Addresses     []MachineAddress         `yaml:"addresses,omitempty" json:"addresses,omitempty"`
+	Kairos        Kairos                   `yaml:"kairos" json:"kairos"`
 }
 
 type FndMnt struct {
@@ -162,14 +178,9 @@ func detectBoot(logger zerolog.Logger) Boot {
 
 	cmdlineS := string(cmdline)
 
-	// kairos.ram boots run the OS out of a tmpfs but are the currently
-	// running system (not the ISO livecd, not a recovery slot). Classify them
-	// as Active so upgrade/reset gates in downstream consumers behave the same
-	// as on a real installation. Runtime.InRAM still exposes the distinction
-	// to code that cares.
-	if DetectInRAM(cmdlineS) {
-		logger.Debug().Msg("Detected in-RAM boot; classifying as Active")
-		return Active
+	if b, ok := bootStateBeforeUKI(cmdlineS); ok {
+		logger.Debug().Str("state", string(b)).Msg("Boot state decided by a command line word")
+		return b
 	}
 
 	if DetectUKIboot(cmdlineS) {
@@ -178,6 +189,29 @@ func detectBoot(logger zerolog.Logger) Boot {
 	}
 
 	return getNonUKIBootState(cmdlineS)
+}
+
+// bootStateBeforeUKI returns the boot state for the command line words that
+// decide it on their own, before the Trusted Boot check and the labels are
+// looked at. The second value is false when no such word is present.
+//
+// The microvm word comes first. immucore picks its graph from that word alone,
+// so the boot state has to follow it whatever else is on the command line, or
+// the guest would run the microvm graph under the sentinels of another mode.
+//
+// kairos.ram boots run the OS out of a tmpfs but are the currently running
+// system (not the ISO livecd, not a recovery slot). They are Active, so that
+// the upgrade and reset gates of downstream consumers behave as they do on a
+// real installation. Runtime.InRAM still exposes the distinction to code that
+// cares.
+func bootStateBeforeUKI(cmdline string) (Boot, bool) {
+	switch {
+	case DetectMicroVM(cmdline):
+		return MicroVM, true
+	case DetectInRAM(cmdline):
+		return Active, true
+	}
+	return Unknown, false
 }
 
 func getUKIBootState(logger zerolog.Logger) Boot {
@@ -215,8 +249,37 @@ func getUKIBootState(logger zerolog.Logger) Boot {
 	}
 }
 
+// bootAssessmentSuffix is what systemd-boot appends to an entry file name to
+// count the boot attempts left and made, as in active+2-1.conf.
+var bootAssessmentSuffix = regexp.MustCompile(`\+[0-9]+(-[0-9]+)?$`)
+
+// UKIEntryName returns the name of a boot entry from the raw content of the
+// LoaderEntrySelected variable: the file name without its .conf extension and
+// without a boot assessment counter. It returns an empty string when the value
+// does not name a loader entry file.
+func UKIEntryName(raw []byte) string {
+	name := regexp.MustCompile("[[:cntrl:]]").ReplaceAllString(string(raw), "")
+	if !strings.HasSuffix(name, ".conf") {
+		return ""
+	}
+	return bootAssessmentSuffix.ReplaceAllString(strings.TrimSuffix(name, ".conf"), "")
+}
+
+// SelectedUKIEntry returns the name of the boot entry the machine started
+// from, such as "active" or the name of an entry added with --boot-entry.
+func SelectedUKIEntry(logger zerolog.Logger) (string, error) {
+	raw, err := os.ReadFile(UEFICurrentEntryFile)
+	if err != nil {
+		logger.Debug().Err(err).Msg("Error reading " + UEFICurrentEntryFile)
+		return "", err
+	}
+	return UKIEntryName(raw), nil
+}
+
 func getNonUKIBootState(cmdline string) Boot {
 	switch {
+	case DetectMicroVM(cmdline):
+		return MicroVM
 	// The automatic state-reset boot (the statereset GRUB entry) boots the
 	// recovery system with `kairos.reset` on the command line; match it before
 	// the COS_RECOVERY case below, which it also satisfies. The UKI path already
@@ -234,6 +297,29 @@ func getNonUKIBootState(cmdline string) Boot {
 	default:
 		return Unknown
 	}
+}
+
+// DetectMicroVM reports whether the kernel command line selects the microvm
+// boot mode. The key has to stand on its own: a longer word that merely
+// starts with it does not count. It may carry a value, as the other immucore
+// switches do: =0, =false and =no turn the mode off, anything else is on. The
+// last word wins, as it does for the kernel.
+func DetectMicroVM(cmdline string) bool {
+	on := false
+	for _, word := range strings.Fields(cmdline) {
+		key, value, hasValue := strings.Cut(word, "=")
+		if key != MicroVMCmdline {
+			continue
+		}
+		on = true
+		if hasValue {
+			switch strings.ToLower(value) {
+			case "0", "false", "no":
+				on = false
+			}
+		}
+	}
+	return on
 }
 
 // Detects if we are on uki mode.
@@ -275,6 +361,25 @@ func DetectInRAMFromProc() bool {
 	return DetectInRAM(string(cmdline))
 }
 
+// WriteProtectedSentinel is the file immucore writes when it has detected that the
+// media is write-protected and has mounted the persistent partition through a
+// copy-on-write snapshot in RAM.
+const WriteProtectedSentinel = constants.SentinelDir + "/" + constants.WriteProtectedSentinelName
+
+// DetectWriteProtectedFromRun reports whether immucore flagged this boot as being on
+// write-protected media.
+func DetectWriteProtectedFromRun() bool {
+	_, err := os.Stat(WriteProtectedSentinel)
+	return err == nil
+}
+
+// DetectWriteProtectedWithVFS mirrors DetectWriteProtectedFromRun but uses a KairosFS so
+// it can be exercised from tests.
+func DetectWriteProtectedWithVFS(fs fs.KairosFS) bool {
+	_, err := fs.Stat(WriteProtectedSentinel)
+	return err == nil
+}
+
 // DetectInRAMWithVFS mirrors DetectInRAMFromProc but uses a KairosFS so it can
 // be exercised from tests.
 func DetectInRAMWithVFS(fs fs.KairosFS) (bool, error) {
@@ -314,9 +419,11 @@ func DetectBootWithVFS(fs fs.KairosFS) (Boot, error) {
 	}
 	cmdlineS := string(cmdline)
 	switch {
-	// kairos.ram wins over everything else: the medium may still be an ISO
-	// (live:LABEL...) but the running system is treated as Active. See
-	// detectBoot for the same rule.
+	// The microvm word wins over everything else, and kairos.ram over what is
+	// left: the medium may still be an ISO (live:LABEL...) but the running
+	// system is treated as Active. See bootStateBeforeUKI for the same rule.
+	case DetectMicroVM(cmdlineS):
+		return MicroVM, nil
 	case DetectInRAM(cmdlineS):
 		return Active, nil
 	// See getNonUKIBootState: the statereset boot carries `kairos.reset` on a
@@ -361,6 +468,8 @@ func detectRuntimeState(r *Runtime) error {
 			}
 		}
 	}
+	r.Persistent = detectUnlockedLUKS(r.Persistent, constants.PersistentLabel)
+	r.OEM = detectUnlockedLUKS(r.OEM, constants.OEMLabel)
 	if !r.Persistent.Found {
 		r.Persistent = detectPartitionByLabelLsblk(constants.PersistentLabel)
 	}
@@ -472,6 +581,25 @@ func detectEncryptedPartitions(runtime *Runtime) {
 	runtime.EncryptedPartitions = results
 }
 
+// detectUnlockedLUKS swaps an unmounted LUKS container for the filesystem
+// unlocked from it, which is the one that is actually mounted. It looks the
+// filesystem up by its plain label first, then by the mapper named after the
+// partition. The container is kept when neither is found.
+func detectUnlockedLUKS(p PartitionState, label string) PartitionState {
+	if !p.Found || p.Mounted || p.Type != constants.LUKSFs {
+		return p
+	}
+	for _, path := range []string{
+		fmt.Sprintf("/dev/disk/by-label/%s", label),
+		fmt.Sprintf("/dev/mapper/%s", strings.TrimPrefix(p.Name, "/dev/")),
+	} {
+		if u := detectPartitionByLsblk(path); u.Found && u.Type != constants.LUKSFs {
+			return u
+		}
+	}
+	return p
+}
+
 // getEfiCertsCommonNames returns a simple list of the Common names of the certs
 func getEfiCertsCommonNames() certs.EfiCerts {
 	var data certs.EfiCerts
@@ -492,8 +620,21 @@ func NewRuntimeWithLogger(logger zerolog.Logger) (Runtime, error) {
 	runtime := &Runtime{
 		BootState: detectBoot(logger),
 		InRAM:     DetectInRAMFromProc(),
-		UUID:      utils.UUID(),
-		Addresses: DetectAddresses(),
+		// Read from immucore's sentinel rather than probed again here. immucore
+		// resolved this once, from a device probe plus a possible cmdline
+		// override, and acted on the answer for the whole boot: re-deriving it
+		// would let the two disagree, and the sentinel is the published answer.
+		WriteProtected: DetectWriteProtectedFromRun(),
+		UUID:           utils.UUID(),
+		Addresses:      DetectAddresses(),
+	}
+
+	if runtime.WriteProtected {
+		if st, err := blockdev.QuerySnapshotStatus(constants.PersistentSnapshotName); err == nil {
+			runtime.PersistentCOW = &st
+		} else {
+			logger.Debug().Err(err).Msg("could not read the persistent snapshot status")
+		}
 	}
 
 	detectSystem(runtime)

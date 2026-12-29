@@ -6,8 +6,9 @@ name: Build kairos-init image
 #
 # On PR the caller typically pushes to ghcr.io/kairos-io/kairos with a
 # pr-<N> tag; on master to :master(-scratch); on release tags to
-# quay.io/kairos at :<tag> and :latest. `push=false` builds without
-# pushing (compile-verify).
+# quay.io/kairos at :<tag> only (release.yaml's publish job moves
+# :latest after approval). `push=false` builds without pushing
+# (compile-verify).
 
 on:
   workflow_call:
@@ -23,7 +24,7 @@ on:
         required: true
 
       image_extra_tag:
-        description: 'Optional second image tag (e.g. "latest" on release), empty otherwise'
+        description: 'Optional second image tag, empty otherwise'
         type: string
         default: ''
 
@@ -47,6 +48,15 @@ on:
         type: string
         default: ''
 
+      matrix_scope:
+        description: |
+          Same scope the caller passed to _build-kairos-init.yaml, so the
+          image is built for exactly the arches that were built there.
+          "pr" -> amd64 only (slim PR pipeline). Anything else -> amd64 +
+          arm64 (riscv64 has no kairos-init image).
+        type: string
+        default: 'ci'
+
       ref:
         description: 'git ref to check out (defaults to the trigger event ref)'
         type: string
@@ -67,14 +77,31 @@ on:
         type: boolean
         required: false
         default: false
+    outputs:
+      digest:
+        description: |
+          Digest of the pushed image index (sha256:<hex>), empty when push
+          is false. Callers pass it to _attest-image.yaml.
+        value: ${{ jobs.image.outputs.digest }}
+    secrets:
+      QUAY_USERNAME:
+        description: 'quay.io user, needed only when pushing to quay.io'
+        required: false
+      QUAY_PASSWORD:
+        description: 'quay.io password, needed only when pushing to quay.io'
+        required: false
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
   image:
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -82,37 +109,69 @@ jobs:
           fetch-depth: 0
           ref: ${{ inputs.ref }}
           allow-unsafe-pr-checkout: ${{ inputs.caller-vetted-ref }}
+          persist-credentials: false
+
+      - name: Pick arches
+        id: arches
+        env:
+          SCOPE: ${{ inputs.matrix_scope }}
+        run: |
+          if [[ "$SCOPE" == "pr" ]]; then
+            echo "list=amd64" >> "$GITHUB_OUTPUT"
+            echo "platforms=linux/amd64" >> "$GITHUB_OUTPUT"
+          else
+            echo "list=amd64 arm64" >> "$GITHUB_OUTPUT"
+            echo "platforms=linux/amd64,linux/arm64" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Download by exact name, into the same per-artifact directory a
+      # multi-artifact pattern download would use, so the layout below is
+      # the same either way.
+      - name: Download kairos-init artifact (amd64)
+        if: inputs.matrix_scope == 'pr'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: kairos-init-linux-amd64
+          path: dist/download/kairos-init-linux-amd64
 
       - name: Download kairos-init artifacts (amd64 + arm64)
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
+        if: inputs.matrix_scope != 'pr'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           pattern: 'kairos-init-linux-@(amd64|arm64)'
           path: dist/download
 
       - name: Reassemble dist/linux-<arch>/
         # The Dockerfile consumes dist/linux-${TARGETARCH}/kairos-init.
+        env:
+          ARCHES: ${{ steps.arches.outputs.list }}
         run: |
           set -euo pipefail
-          for arch in amd64 arm64; do
+          read -ra arches <<< "$ARCHES"
+          for arch in "${arches[@]}"; do
             mkdir -p "dist/linux-$arch"
-            d="dist/download/kairos-init-linux-$arch"
-            [ -d "$d" ] || continue
-            for tarball in "$d"/*.tar.gz; do
+            found=0
+            for tarball in "dist/download/kairos-init-linux-$arch"/*.tar.gz; do
               [ -f "$tarball" ] || continue
               tar -xzf "$tarball" -C "dist/linux-$arch"
+              found=1
             done
+            if [ "$found" -eq 0 ]; then
+              echo "::error::no kairos-init artifact for $arch"
+              exit 1
+            fi
             ls -l "dist/linux-$arch"
           done
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@1f40c72289eff860ee54a304f1438e3cff362e0a  # v4
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1  # v4.4.0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e  # v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
 
       - name: Login to ghcr.io
         if: inputs.push && inputs.registry_login == 'ghcr'
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f  # v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -120,35 +179,49 @@ jobs:
 
       - name: Login to quay.io
         if: inputs.push && inputs.registry_login == 'quay'
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f  # v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
         with:
           registry: quay.io
           username: ${{ secrets.QUAY_USERNAME }}
           password: ${{ secrets.QUAY_PASSWORD }}
 
       - name: Build & (optionally) push kairos-init
+        id: build
         env:
           REGISTRY: ${{ inputs.image_registry }}
           TAG: ${{ inputs.image_tag }}
           EXTRA_TAG: ${{ inputs.image_extra_tag }}
           PUSH: ${{ inputs.push }}
           OCI_ARTIFACT: ${{ inputs.oci_artifact }}
+          PLATFORMS: ${{ steps.arches.outputs.platforms }}
         run: |
           set -euo pipefail
           if [ "$PUSH" = "true" ] && [ -n "$OCI_ARTIFACT" ]; then
             echo "::error::oci_artifact and push are mutually exclusive"
             exit 1
           fi
-          args=(--platform "linux/amd64,linux/arm64" -f kairos-init/Dockerfile
-                -t "$REGISTRY/kairos-init:$TAG")
+          metadata="$RUNNER_TEMP/kairos-init-metadata.json"
+          args=(--platform "$PLATFORMS" -f kairos-init/Dockerfile
+                -t "$REGISTRY/kairos-init:$TAG"
+                --metadata-file "$metadata")
           [ -n "$EXTRA_TAG" ] && args+=(-t "$REGISTRY/kairos-init:$EXTRA_TAG")
-          [ "$PUSH" = "true" ] && args+=(--push)
+          # SBOM and full provenance only on a pushed image, so the OCI
+          # layout handed to _build-iso.yaml keeps its current shape.
+          [ "$PUSH" = "true" ] && args+=(--push --sbom=true --provenance=mode=max)
           [ -n "$OCI_ARTIFACT" ] && args+=(--output "type=oci,dest=$RUNNER_TEMP/kairos-init-oci.tar")
           docker buildx build "${args[@]}" .
+          if [ "$PUSH" = "true" ]; then
+            digest=$(jq -r '."containerimage.digest" // empty' "$metadata")
+            if [ -z "$digest" ]; then
+              echo "::error::buildx reported no digest for the pushed image"
+              exit 1
+            fi
+            echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Upload OCI layout
         if: inputs.oci_artifact != ''
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: ${{ inputs.oci_artifact }}
           path: ${{ runner.temp }}/kairos-init-oci.tar

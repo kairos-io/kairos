@@ -14,11 +14,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/distribution/reference"
 	"github.com/kairos-io/kairos/v4/agent/pkg/action"
 	"github.com/kairos-io/kairos/v4/agent/pkg/constants"
+	"github.com/kairos-io/kairos/v4/agent/pkg/implementations/spec"
+	"github.com/kairos-io/kairos/v4/agent/pkg/utils/partitions"
 	sdkConstants "github.com/kairos-io/kairos/v4/sdk/constants"
 	"github.com/kairos-io/kairos/v4/sdk/machine"
 	sdkConfig "github.com/kairos-io/kairos/v4/sdk/types/config"
+	"github.com/kairos-io/kairos/v4/sdk/types/images"
 )
 
 // Command names the fleet server can send. This is the wire vocabulary of
@@ -51,25 +55,48 @@ const (
 
 var selectBootEntry = action.SelectBootEntry
 var rebootScheduler = scheduleReboot
-var persistentDir = constants.PersistentDir
 
+// createArtifactTempFile creates the file an artifact image is downloaded
+// into. It lives on the persistent partition: /tmp is a tmpfs sized from RAM,
+// and an image can be larger than it.
 func createArtifactTempFile(config *sdkConfig.Config, artifactID string) (*os.File, error) {
-	if config == nil || config.Mounter == nil {
-		return nil, fmt.Errorf("cannot verify the persistent partition mount")
+	if config == nil {
+		return nil, fmt.Errorf("cannot look up the persistent partition")
 	}
-	notMounted, err := config.Mounter.IsLikelyNotMountPoint(persistentDir)
+	mountPoint, err := persistentMountPoint(config)
 	if err != nil {
-		return nil, fmt.Errorf("checking persistent partition mount: %w", err)
-	}
-	if notMounted {
-		return nil, fmt.Errorf("persistent partition %s is not mounted", persistentDir)
+		return nil, err
 	}
 
-	tempDir := filepath.Join(persistentDir, "tmp")
+	tempDir := filepath.Join(mountPoint, "tmp")
 	if err := os.MkdirAll(tempDir, 0750); err != nil {
 		return nil, fmt.Errorf("creating persistent temporary directory: %w", err)
 	}
 	return os.CreateTemp(tempDir, fmt.Sprintf("phonehome-upgrade-%s-*.tar", artifactID))
+}
+
+// persistentMountPoint returns where COS_PERSISTENT is mounted on the running
+// system: /usr/local, where immucore mounts it. constants.PersistentDir is
+// only where the agent mounts the partition itself during install and upgrade
+// hooks, and nothing is mounted there while the system runs. The lookup is
+// the one NewUpgradeSpec makes: the plain partition first, then an unlocked
+// encrypted one through device-mapper.
+func persistentMountPoint(config *sdkConfig.Config) (string, error) {
+	parts, err := partitions.GetAllPartitions(&config.Logger)
+	if err != nil {
+		return "", fmt.Errorf("listing partitions: %w", err)
+	}
+	part := spec.GetPartitionByNameOrLabel("", sdkConstants.PersistentLabel, parts)
+	if part == nil && config.Fs != nil {
+		part = partitions.GetPartitionViaDM(config.Fs, sdkConstants.PersistentLabel)
+	}
+	if part == nil {
+		return "", fmt.Errorf("no persistent partition (%s) found", sdkConstants.PersistentLabel)
+	}
+	if part.MountPoint == "" {
+		return "", fmt.Errorf("persistent partition %s is not mounted", sdkConstants.PersistentLabel)
+	}
+	return part.MountPoint, nil
 }
 
 // DefaultCommandHandler returns a CommandHandler that handles all phone-home commands.
@@ -88,8 +115,10 @@ func createArtifactTempFile(config *sdkConfig.Config, artifactID string) (*os.Fi
 // passes its own Stop method in.
 func DefaultCommandHandler(serverURL string, apiKey func() string, isAllowed func(string) bool, stop func(), systemConfig *sdkConfig.Config, phonehomeConfig ...*Config) CommandHandler {
 	retries, retryInterval := artifactDownloadRetrySettings(nil)
+	requireDigest := false
 	if len(phonehomeConfig) > 0 {
 		retries, retryInterval = artifactDownloadRetrySettings(phonehomeConfig[0])
+		requireDigest = phonehomeConfig[0] != nil && phonehomeConfig[0].RequireDigest
 	}
 
 	return func(cmd CommandData) (string, error) {
@@ -110,6 +139,11 @@ func DefaultCommandHandler(serverURL string, apiKey func() string, isAllowed fun
 			return string(out), err
 
 		case commandUpgrade, commandUpgradeRecovery:
+			if requireDigest {
+				if err := checkPinnedByDigest(cmd.Args[argSource]); err != nil {
+					return "", err
+				}
+			}
 			return handleUpgrade(ctx, cmd, serverURL, apiKey(), systemConfig, retries, retryInterval, isAllowed)
 
 		case commandReset:
@@ -131,6 +165,27 @@ func DefaultCommandHandler(serverURL string, apiKey func() string, isAllowed fun
 			return "", fmt.Errorf("unknown command: %s", cmd.Command)
 		}
 	}
+}
+
+// checkPinnedByDigest accepts an upgrade source only when it is an OCI image
+// named by digest, read the way kairos-agent upgrade will read it.
+func checkPinnedByDigest(source string) error {
+	refuse := fmt.Errorf("phonehome.require_digest is set, and the upgrade source %q is not an image named by digest (oci:<image>@sha256:<digest>)", source)
+	if source == "" || strings.HasPrefix(source, "artifact:") {
+		return refuse
+	}
+	src, err := images.NewSrcFromURI(source)
+	if err != nil || !src.IsDocker() {
+		return refuse
+	}
+	named, err := reference.ParseNormalizedNamed(src.Value())
+	if err != nil {
+		return refuse
+	}
+	if _, ok := named.(reference.Canonical); !ok {
+		return refuse
+	}
+	return nil
 }
 
 func artifactDownloadRetrySettings(config *Config) (int, time.Duration) {

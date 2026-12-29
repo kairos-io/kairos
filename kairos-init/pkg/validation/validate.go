@@ -16,12 +16,27 @@ import (
 	"github.com/kairos-io/kairos/v4/sdk/types/logger"
 )
 
-// Default systemd search paths in order of precedence
+// Default systemd search paths, highest precedence first. A unit in /etc or
+// /run overrides the same unit in /usr/lib, which is how `systemctl mask`
+// works (a /dev/null link in /etc/systemd/system), so the lookup, which stops
+// at the first hit, has to see those directories first.
 var defaultSystemdSearchPaths = []string{
-	"/usr/lib/systemd/system",
-	"/lib/systemd/system",
 	"/etc/systemd/system",
 	"/run/systemd/system",
+	"/usr/lib/systemd/system",
+	"/lib/systemd/system",
+}
+
+// DistroBinaries are the binaries validate asks for that come from the packages
+// of the distribution. kairos-init installs the other ones itself. The
+// pre-check (kairos-init check) asks for the same ones before the conversion.
+func DistroBinaries(family values.Family) []string {
+	binaries := []string{"sudo", "less"}
+	// Why do we check for "mount.nfs" ?? Is it that required somehow? Do we consider part of the requirements
+	if family != values.HadronFamily {
+		binaries = append(binaries, "mount.nfs")
+	}
+	return binaries
 }
 
 type Validator struct {
@@ -48,17 +63,9 @@ func NewValidator(logger logger.KairosLogger) *Validator {
 func (v *Validator) Validate() error {
 	var multi *multierror.Error
 
-	binaries := []string{
-		"immucore",
-		"kairos-agent",
-		"sudo",
-		"less",
-		"kcrypt-discovery-challenger",
-	}
-	// Why do we check for "mount.nfs" ?? Is it that required somehow? Do we consider part of the requirements
-	if v.System.Family != values.HadronFamily {
-		binaries = append(binaries, "mount.nfs")
-	}
+	binaries := []string{"immucore", "kairos-agent"}
+	binaries = append(binaries, DistroBinaries(v.System.Family)...)
+	binaries = append(binaries, "kcrypt-discovery-challenger")
 
 	if config.DefaultConfig.Variant == "standard" {
 		binaries = append(binaries, "agent-provider-kairos", "kairos", "edgevpn")
@@ -209,7 +216,9 @@ func (v *Validator) Validate() error {
 			// dependency is on the BMC controller hardware/firmware, not the server chipset.
 			// Check both the canonical underscored name and the dashed variant since
 			// lsinitrd may render the module filename with either form.
-			for _, module := range []string{"xhci_pci_renesas"} {
+			// dm_snapshot is what immucore stacks over the persistent partition on
+			// write-protected media; without it such a unit cannot boot.
+			for _, module := range []string{"xhci_pci_renesas", "dm_snapshot"} {
 				dashed := strings.ReplaceAll(module, "_", "-")
 				found := ""
 				if strings.Contains(string(out), module) {

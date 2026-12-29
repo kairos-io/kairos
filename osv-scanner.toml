@@ -33,99 +33,16 @@
 
 # ---------------------------------------------------------------------------
 # no-fix-available -- no fixed version published upstream.
-# All reached transitively through provider-kairos except x/crypto.
+# All reached transitively through provider-kairos.
 # ---------------------------------------------------------------------------
 
 [[IgnoredVulns]]
 id = "GO-2024-3218"
-ignoreUntil = 2026-11-10
+ignoreUntil = 2027-02-08
 reason = "no-fix-available: CVE-2023-26248, github.com/libp2p/go-libp2p-kad-dht. No fixed version published. Transitive via provider-kairos."
 
 [[IgnoredVulns]]
 id = "GHSA-q7pp-wcgr-pffx"
-ignoreUntil = 2026-11-10
+ignoreUntil = 2027-02-08
 reason = "no-fix-available: CVE-2023-36308, github.com/disintegration/imaging. No fixed version published; upstream is effectively unmaintained."
 
-[[IgnoredVulns]]
-id = "GO-2026-5298"
-ignoreUntil = 2026-11-10
-reason = "no-fix-available: CVE-2026-12681, github.com/google/go-attestation. No fixed version published."
-
-[[IgnoredVulns]]
-id = "GO-2026-4736"
-ignoreUntil = 2026-11-10
-reason = "no-fix-available: CVE-2026-30405, github.com/osrg/gobgp/v3. No fixed version published."
-
-[[IgnoredVulns]]
-id = "GO-2026-5932"
-ignoreUntil = 2026-11-10
-reason = "no-fix-available: golang.org/x/crypto. No fixed version published at any of the versions in the bundle."
-
-[[IgnoredVulns]]
-id = "GO-2026-4479"
-ignoreUntil = 2026-11-29
-reason = "no-fix-available: github.com/pion/dtls/v2, unmaintained with no fixed version published. Reached only through libp2p's optional WebRTC transport, which the provider does not enable. New to the root module graph with the provider-kairos absorption; carried over from that repo's own osv-scanner.toml."
-
-
-# ---------------------------------------------------------------------------
-# major-upgrade-required -- fixed in containerd 2.3.2, a 1.7 -> 2.3 major
-# upgrade inside provider-kairos. Planned work, not a release-time decision.
-# ---------------------------------------------------------------------------
-
-[[IgnoredVulns]]
-id = "GHSA-xhf5-7wjv-pqxp"
-ignoreUntil = 2026-09-11
-reason = "major-upgrade-required: CVE-2026-53488, containerd. Fixed in 2.3.2, a major upgrade in provider-kairos."
-
-[[IgnoredVulns]]
-id = "GO-2026-5758"
-ignoreUntil = 2026-09-11
-reason = "major-upgrade-required: CVE-2026-53488 (Go advisory alias), containerd. Fixed in 2.3.2."
-
-[[IgnoredVulns]]
-id = "GHSA-jpcc-p29g-p8mq"
-ignoreUntil = 2026-09-11
-reason = "major-upgrade-required: CVE-2026-47262, containerd. Fixed in 2.3.2."
-
-[[IgnoredVulns]]
-id = "GO-2026-5475"
-ignoreUntil = 2026-09-11
-reason = "major-upgrade-required: CVE-2026-47262 (Go advisory alias), containerd. Fixed in 2.3.2."
-
-[[IgnoredVulns]]
-id = "GO-2026-5064"
-ignoreUntil = 2026-09-11
-reason = "major-upgrade-required: CVE-2026-53492, containerd. Fixed in 2.3.2."
-
-[[IgnoredVulns]]
-id = "GO-2026-5338"
-ignoreUntil = 2026-09-11
-reason = "major-upgrade-required: CVE-2026-50195, containerd. Fixed in 2.3.2."
-
-[[IgnoredVulns]]
-id = "GO-2026-5622"
-ignoreUntil = 2026-09-11
-reason = "major-upgrade-required: CVE-2026-53489, containerd. Fixed in 2.3.2."
-
-
-# ---------------------------------------------------------------------------
-# upstream-regression -- a fix exists upstream, but taking it breaks the
-# component. This is in the `edgevpn` binary, which ships in every Kairos
-# release from mudler/edgevpn.
-#
-# Bisected against edgevpn's pkg/node suite, which exercises real peer-to-peer
-# connectivity: webtransport-go v0.11.1 makes the "nodes can write to the
-# ledger" spec time out at 240s where an unmodified checkout passes in
-# 10-13s. v0.11.1 pulls quic-go 0.59.1 -> 0.60.0, which alone reproduces it;
-# go-libp2p pins quic-go tightly, so this likely needs a go-libp2p bump
-# upstream first. See mudler/edgevpn#1075.
-#
-# Note this is also present in provider-kairos, where it is already fixed
-# on main -- cutting a provider-kairos release clears it there, leaving only
-# the edgevpn copy this entry covers.
-# ---------------------------------------------------------------------------
-
-[[IgnoredVulns]]
-id = "GHSA-g35j-m5xg-vh3q"
-ignoreUntil = 2026-10-11
-reason = "upstream-regression: CVE-2026-57497, webtransport-go in edgevpn. Fix v0.11.1 pulls quic-go 0.60.0, which breaks libp2p peer connectivity. Needs a go-libp2p bump upstream. See mudler/edgevpn#1075."

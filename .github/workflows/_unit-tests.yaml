@@ -45,11 +45,40 @@ jobs:
           fetch-depth: 0
           ref: ${{ inputs.ref }}
           allow-unsafe-pr-checkout: ${{ inputs.caller-vetted-ref }}
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
           go-version-file: go.mod
+
+      - name: Download Go modules
+        # Retried inline rather than through a local action: these workflows
+        # also run from workflow_dispatch on a caller-chosen ref, and CodeQL
+        # flags running an action out of that checkout as cache poisoning.
+        # One dropped zip from proxy.golang.org otherwise reds the job with a
+        # message that reads like broken code. See kairos-io/kairos#5502.
+        working-directory: .
+        run: |
+          for attempt in 1 2 3; do
+            go mod download && exit 0
+            echo "go mod download failed on attempt ${attempt}"
+            [ "${attempt}" -lt 3 ] && sleep "$((attempt * 10))"
+          done
+          exit 1
+
+      # make test also descends into the nested module under
+      # .github/actions, which resolves its own dependencies.
+      - name: Download Go modules for the nested action module
+        # Same retry as the step above.
+        working-directory: .github/actions/ghcr-cleanup
+        run: |
+          for attempt in 1 2 3; do
+            go mod download && exit 0
+            echo "go mod download failed on attempt ${attempt}"
+            [ "${attempt}" -lt 3 ] && sleep "$((attempt * 10))"
+          done
+          exit 1
 
       - name: Unit tests
         env:
@@ -58,4 +87,7 @@ jobs:
           # exhaust that on their own; passing the workflow token lifts the
           # cap to 5000/hr.
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # The race detector needs cgo, which the runner has. It is off in
+          # the Makefile so that `make test` works without a C compiler.
+          GOFLAGS: -race
         run: make test

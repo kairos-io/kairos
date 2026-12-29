@@ -13,17 +13,34 @@ GOFLAGS ?= -trimpath
 # VERSION is the human-readable version string every binary reports.
 # Format: git describe (e.g. v1.2.3, or v1.2.3-5-gabc1234 between tags, plus
 # a "-dirty" suffix if the tree has uncommitted changes). Falls back to "dev"
-# outside a git checkout.
-VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+# outside a git checkout. A CI build of a tag takes the tag's own name instead:
+# git describe keeps the alphabetically first tag when two sit on one commit,
+# so a release re-cut at the same commit would be stamped with the rejected one.
+VERSION ?= $(shell if [ "$$GITHUB_REF_TYPE" = tag ] && [ -n "$$GITHUB_REF_NAME" ]; then printf '%s' "$$GITHUB_REF_NAME"; else git describe --tags --always --dirty 2>/dev/null || echo dev; fi)
+
+# BINARY_VERSION is the version stamped into every binary. kairos-init
+# writes it into each image as KAIROS_INIT_VERSION, and the upgrade
+# downgrade gate compares it with semver. A tagged build is VERSION
+# unchanged. A build between tags becomes a pre-release of the next patch,
+# v1.2.3-5-gabc1234 -> v1.2.4-dev.5+gabc1234, so plain semver orders it
+# after its tag and after every earlier build. scripts/binary-version.sh
+# holds the rule and scripts/binary-version_test.sh the cases.
+BINARY_VERSION ?= $(shell $(CURDIR)/scripts/binary-version.sh '$(VERSION)' 2>/dev/null || echo '$(VERSION)')
 
 # LDFLAGS default: strip debug/symbol tables and inject the version. Override
 # to add your own -X flags; if you override LDFLAGS, remember to include -X
 # for the version or every binary will report "dev".
-LDFLAGS ?= -s -w -X github.com/kairos-io/kairos/v4/internal/version.Version=$(VERSION)
+LDFLAGS ?= -s -w -X github.com/kairos-io/kairos/v4/internal/version.Version=$(BINARY_VERSION)
 
 .PHONY: test
-test: kairos-init-embed-stubs test-actions
+test: kairos-init-embed-stubs test-actions test-binary-version
 	$(GO) test ./...
+
+# The version rule BINARY_VERSION applies, checked against a table of
+# git describe strings.
+.PHONY: test-binary-version
+test-binary-version:
+	scripts/binary-version_test.sh
 
 # Nested go modules under .github/actions/ have their own go.mod, so the
 # root `go test ./...` above never descends into them -- discovered when
@@ -106,6 +123,36 @@ lint-workflows-actions:
 	@docker run --rm -v "$$PWD":/repo -w /repo rhysd/actionlint -color \
 	    $$(find .github/workflows -maxdepth 1 \
 	        \( -name 'pr.yaml' -o -name 'pr-full.yaml' -o -name 'master.yaml' -o -name 'release.yaml' -o -name '_*.yaml' \))
+
+# ============================================================================
+# k8s image-tag derivation regression guard (kairos-io/kairos#4579).
+#
+# reusable-factory.yaml derives the $K8S image-tag segment in shell, and
+# reusable-qemu-test.yaml / _uki-test.yaml each hand-reconstruct the same
+# segment to find the image a test consumes -- reusable-factory.yaml is a
+# cross-repo callable, so the three copies cannot be collapsed into one
+# composite action/script. #4579 was exactly that: the derivation drifted
+# and a k3s cell and a k0s cell silently collided on the same pushed tag.
+#
+# .github/scripts/verify_k8s_tag.py extracts the real `run:` shell out of
+# all three files via PyYAML and executes it under bash, so a future
+# drift shows up as a mismatch rather than as a passing test of stale
+# text. It also walks pr.yaml/master.yaml and requires every qemu/UKI
+# test job to resolve to exactly one build-iso matrix cell, which is the
+# other half of #4579: a test job whose kubernetes_distro does not match
+# the cell it consumes boots one image and reports as another's coverage.
+# Like actionlint above, this is a local-only check -- not currently
+# wired into a CI job -- because it needs PyYAML and this is otherwise a
+# Python-free repo. Requires: pip install pyyaml.
+# ============================================================================
+
+.PHONY: test-rulesets
+test-rulesets:
+	@scripts/rulesets-check.sh
+
+.PHONY: verify-k8s-tag
+verify-k8s-tag:
+	@python3 .github/scripts/verify_k8s_tag.py
 
 # ============================================================================
 # Local Go lint. Mirrors the golangci-lint step in

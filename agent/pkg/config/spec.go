@@ -26,7 +26,6 @@ import (
 	"strings"
 
 	"github.com/kairos-io/kairos/v4/agent/pkg/constants"
-	"github.com/kairos-io/kairos/v4/agent/pkg/implementations/imageextractor"
 	"github.com/kairos-io/kairos/v4/agent/pkg/implementations/spec"
 	fsutils "github.com/kairos-io/kairos/v4/agent/pkg/utils/fs"
 	k8sutils "github.com/kairos-io/kairos/v4/agent/pkg/utils/k8s"
@@ -34,6 +33,7 @@ import (
 	"github.com/kairos-io/kairos/v4/sdk/collector"
 	sdkConstants "github.com/kairos-io/kairos/v4/sdk/constants"
 	"github.com/kairos-io/kairos/v4/sdk/ghw"
+	"github.com/kairos-io/kairos/v4/sdk/kcrypt/lookup"
 	sdkConfig "github.com/kairos-io/kairos/v4/sdk/types/config"
 	sdkFS "github.com/kairos-io/kairos/v4/sdk/types/fs"
 	sdkImages "github.com/kairos-io/kairos/v4/sdk/types/images"
@@ -117,27 +117,24 @@ func NewInstallSpec(cfg *sdkConfig.Config) (*spec.InstallSpec, error) {
 	activeImg.FS = sdkConstants.LinuxImgFs
 	activeImg.MountPoint = constants.ActiveDir
 
-	// First try to use the install media source
-	if isoRootExists {
-		activeImg.Source = sdkImages.NewDirSrc(constants.IsoBaseTree)
-	}
-	// Then any user provided source
+	// Any user provided source. The install media is the fallback and is set
+	// after the install config is read, so a legacy install.system.uri can
+	// still take its place.
 	if cfg.Install.Source != "" {
-		activeImg.Source, _ = sdkImages.NewSrcFromURI(cfg.Install.Source)
-	}
-	// If we dont have any just an empty source so the sanitation fails
-	// TODO: Should we directly fail here if we got no source instead of waiting for the Sanitize() to fail?
-	if !isoRootExists && cfg.Install.Source == "" {
-		activeImg.Source = sdkImages.NewEmptySrc()
+		src, err := sdkImages.NewSrcFromURI(cfg.Install.Source)
+		if err != nil {
+			return nil, fmt.Errorf("invalid install.source %q: %w", cfg.Install.Source, err)
+		}
+		activeImg.Source = src
 	}
 
+	// The passive and recovery sources are left unset until the install
+	// config is read, so a legacy uri can still fill them in.
 	if recoveryExists {
-		recoveryImg.Source = sdkImages.NewFileSrc(recoveryImgFile)
 		recoveryImg.FS = constants.SquashFs
 		recoveryImg.File = filepath.Join(constants.RecoveryDir, "cOS", constants.RecoverySquashFile)
 		recoveryImg.Size = sdkConstants.ImgSize
 	} else {
-		recoveryImg.Source = sdkImages.NewFileSrc(activeImg.File)
 		recoveryImg.FS = sdkConstants.LinuxImgFs
 		recoveryImg.Label = sdkConstants.SystemLabel
 		recoveryImg.File = filepath.Join(constants.RecoveryDir, "cOS", constants.RecoveryImgFile)
@@ -145,11 +142,10 @@ func NewInstallSpec(cfg *sdkConfig.Config) (*spec.InstallSpec, error) {
 	}
 
 	passiveImg = sdkImages.Image{
-		File:   filepath.Join(constants.StateDir, "cOS", constants.PassiveImgFile),
-		Label:  sdkConstants.PassiveLabel,
-		Source: sdkImages.NewFileSrc(activeImg.File),
-		FS:     sdkConstants.LinuxImgFs,
-		Size:   sdkConstants.ImgSize,
+		File:  filepath.Join(constants.StateDir, "cOS", constants.PassiveImgFile),
+		Label: sdkConstants.PassiveLabel,
+		FS:    sdkConstants.LinuxImgFs,
+		Size:  sdkConstants.ImgSize,
 	}
 
 	spec := &spec.InstallSpec{
@@ -166,20 +162,75 @@ func NewInstallSpec(cfg *sdkConfig.Config) (*spec.InstallSpec, error) {
 		PowerOff:  cfg.Install.Poweroff,
 	}
 
-	// Honor install.allow-insecure-registries before any image is fetched
-	if err := applyAllowInsecureRegistries(cfg, "install"); err != nil {
+	// Resolve the source override before sizing or scoping credentials. The
+	// unmarshal after sizing still preserves explicitly configured sizes.
+	if err := unmarshallFullSpec(cfg, "install", spec); err != nil {
+		return nil, fmt.Errorf("failed unmarshalling the full spec: %w", err)
+	}
+	if spec.Active.Source == nil || spec.Active.Source.IsEmpty() {
+		if isoRootExists {
+			spec.Active.Source = sdkImages.NewDirSrc(constants.IsoBaseTree)
+		} else {
+			// If we dont have any just an empty source so the sanitation fails
+			// TODO: Should we directly fail here if we got no source instead of waiting for the Sanitize() to fail?
+			spec.Active.Source = sdkImages.NewEmptySrc()
+		}
+	}
+	if spec.Recovery.Source == nil || spec.Recovery.Source.IsEmpty() {
+		if recoveryExists {
+			spec.Recovery.Source = sdkImages.NewFileSrc(recoveryImgFile)
+		} else {
+			spec.Recovery.Source = sdkImages.NewFileSrc(spec.Active.File)
+		}
+	}
+	if spec.Passive.Source == nil || spec.Passive.Source.IsEmpty() {
+		spec.Passive.Source = sdkImages.NewFileSrc(spec.Active.File)
+	}
+	// Honor install registry options before any image is fetched
+	if err := applyRegistryOptions(cfg, "install", spec.Active.Source, spec.Passive.Source, spec.Recovery.Source); err != nil {
+		return nil, err
+	}
+	if err := applyNodeSourceOptions(cfg, "install", spec.Active.Source, spec.Passive.Source, spec.Recovery.Source); err != nil {
+		return nil, err
+	}
+	if err := checkP2PInstallImages(spec.Active.Source, spec.Passive.Source, spec.Recovery.Source); err != nil {
 		return nil, err
 	}
 
 	// Get the actual source size to calculate the image size and partitions size
 	size, err := GetSourceSize(cfg, spec.Active.Source)
+	if err != nil && (spec.Active.Source.IsSSH() || spec.Active.Source.IsP2P()) {
+		return nil, fmt.Errorf("could not read the size of %s: %w", spec.Active.Source.String(), err)
+	}
 	if err != nil {
 		cfg.Logger.Warnf("Failed to infer size for images: %s", err.Error())
 	} else {
 		cfg.Logger.Infof("Setting image size to %dMiB", size)
 		spec.Active.Size = uint(size)
-		spec.Passive.Size = uint(size)
-		spec.Recovery.Size = uint(size)
+		for _, img := range []*sdkImages.Image{&spec.Passive, &spec.Recovery} {
+			if sharesActiveSource(spec.Active, *img) {
+				img.Size = uint(size)
+			}
+		}
+	}
+	for _, img := range []struct {
+		name  string
+		image *sdkImages.Image
+	}{{"passive", &spec.Passive}, {"recovery", &spec.Recovery}} {
+		if sharesActiveSource(spec.Active, *img.image) {
+			continue
+		}
+		ownSize, err := GetSourceSize(cfg, img.image.Source)
+		if err != nil {
+			cfg.Logger.Warnf("Failed to infer size for the %s image: %s", img.name, err.Error())
+			continue
+		}
+		if ownSize <= 0 {
+			cfg.Logger.Warnf("Failed to infer size for the %s image: no data found in %s", img.name, img.image.Source.String())
+			continue
+		}
+		cfg.Logger.Infof("Setting %s image size to %dMiB", img.name, ownSize)
+		img.image.Size = uint(ownSize)
 	}
 
 	err = unmarshallFullSpec(cfg, "install", spec)
@@ -190,6 +241,20 @@ func NewInstallSpec(cfg *sdkConfig.Config) (*spec.InstallSpec, error) {
 	// resolve also the target of the spec so we can partition properly
 	spec.Target, err = resolveTarget(spec.Target)
 	if err != nil {
+		return nil, err
+	}
+
+	// install.partitions decodes a name, a label and a filesystem onto every
+	// system partition, and the call below rebuilds those partitions from
+	// Kairos constants, reading only the size. Refuse a value that would be
+	// dropped rather than installing something other than what was asked for.
+	if err := checkSystemPartitions([]systemPartition{
+		{key: "install.partitions.efi", name: sdkConstants.EfiPartName, label: sdkConstants.EfiLabel, fs: sdkConstants.EfiFs, got: spec.Partitions.EFI},
+		{key: "install.partitions.oem", name: sdkConstants.OEMPartName, label: sdkConstants.OEMLabel, fs: sdkConstants.LinuxFs, got: spec.Partitions.OEM},
+		{key: "install.partitions.recovery", name: sdkConstants.RecoveryPartName, label: sdkConstants.RecoveryLabel, fs: sdkConstants.LinuxFs, got: spec.Partitions.Recovery},
+		{key: "install.partitions.state", name: sdkConstants.StatePartName, label: sdkConstants.StateLabel, fs: sdkConstants.LinuxFs, got: spec.Partitions.State},
+		{key: "install.partitions.persistent", name: sdkConstants.PersistentPartName, label: sdkConstants.PersistentLabel, fs: sdkConstants.LinuxFs, got: spec.Partitions.Persistent},
+	}); err != nil {
 		return nil, err
 	}
 
@@ -219,19 +284,7 @@ func NewInstallElementalPartitions(log sdkLogger.KairosLogger, spec *spec.Instal
 	// Double the space for recovery, as upgrades use the recovery partition to create the transition image for upgrades
 	// so we need twice the space to do a proper upgrade
 	// Check if the default/user provided values are enough to fit the images sizes
-	var recoverySize uint
-	if spec.Partitions.Recovery == nil { // This means its not configured by user so use the default
-		recoverySize = (spec.Recovery.Size * 2) + 200
-	} else {
-		if spec.Partitions.Recovery.Size < (spec.Recovery.Size*2)+200 { // Configured by user but not enough space
-			// If we had the logger here we could log a message saying that space is not enough and we are auto increasing it
-			recoverySize = (spec.Recovery.Size * 2) + 200
-			log.Warnf("Not enough space set for recovery partition(%dMiB), increasing it to fit the recovery images(%dMiB)", spec.Partitions.Recovery.Size, recoverySize)
-		} else {
-			recoverySize = spec.Partitions.Recovery.Size
-		}
-	}
-	log.Infof("Setting recovery partition size to %dMiB", recoverySize)
+	recoverySize := recoveryPartitionSize(log, spec.Partitions.Recovery, spec.Recovery.Size)
 	pt.Recovery = &sdkPartitions.Partition{
 		FilesystemLabel: sdkConstants.RecoveryLabel,
 		Size:            recoverySize,
@@ -246,18 +299,7 @@ func NewInstallElementalPartitions(log sdkLogger.KairosLogger, spec *spec.Instal
 	// Also multiply the space for active, as upgrades use the state partition to create the transition image for upgrades
 	// so we need twice the space to do a proper upgrade
 	// Check if the default/user provided values are enough to fit the images sizes
-	var stateSize uint
-	if spec.Partitions.State == nil { // This means its not configured by user so use the default
-		stateSize = (spec.Active.Size * 2) + spec.Passive.Size + 1000
-	} else {
-		if spec.Partitions.State.Size < (spec.Active.Size*2)+spec.Passive.Size+1000 { // Configured by user but not enough space
-			stateSize = (spec.Active.Size * 2) + spec.Passive.Size + 1000
-			log.Warnf("Not enough space set for state partition(%dMiB), increasing it to fit the state images(%dMiB)", spec.Partitions.State.Size, stateSize)
-		} else {
-			stateSize = spec.Partitions.State.Size
-		}
-	}
-	log.Infof("Setting state partition size to %dMiB", stateSize)
+	stateSize := statePartitionSize(log, spec.Partitions.State, spec.Active.Size, spec.Passive.Size)
 	pt.State = &sdkPartitions.Partition{
 		FilesystemLabel: sdkConstants.StateLabel,
 		Size:            stateSize,
@@ -292,6 +334,123 @@ func NewInstallElementalPartitions(log sdkLogger.KairosLogger, spec *spec.Instal
 		log.Infof("Setting EFI partition size to %dMiB", spec.Partitions.EFI.Size)
 	}
 	return pt
+}
+
+// recoveryPartitionSize returns the recovery partition size for a recovery
+// image of imgSize MiB. A size configured by the user is kept when it fits the
+// image, and raised otherwise.
+func recoveryPartitionSize(log sdkLogger.KairosLogger, configured *sdkPartitions.Partition, imgSize uint) uint {
+	var recoverySize uint
+	if configured == nil { // This means its not configured by user so use the default
+		recoverySize = (imgSize * 2) + 200
+	} else {
+		if configured.Size < (imgSize*2)+200 { // Configured by user but not enough space
+			recoverySize = (imgSize * 2) + 200
+			log.Warnf("Not enough space set for recovery partition(%dMiB), increasing it to fit the recovery images(%dMiB)", configured.Size, recoverySize)
+		} else {
+			recoverySize = configured.Size
+		}
+	}
+	log.Infof("Setting recovery partition size to %dMiB", recoverySize)
+	return recoverySize
+}
+
+// statePartitionSize returns the state partition size for the given active
+// and passive image sizes in MiB. A size configured by the user is kept when
+// it fits the images, and raised otherwise.
+func statePartitionSize(log sdkLogger.KairosLogger, configured *sdkPartitions.Partition, activeSize, passiveSize uint) uint {
+	var stateSize uint
+	if configured == nil { // This means its not configured by user so use the default
+		stateSize = (activeSize * 2) + passiveSize + 1000
+	} else {
+		if configured.Size < (activeSize*2)+passiveSize+1000 { // Configured by user but not enough space
+			stateSize = (activeSize * 2) + passiveSize + 1000
+			log.Warnf("Not enough space set for state partition(%dMiB), increasing it to fit the state images(%dMiB)", configured.Size, stateSize)
+		} else {
+			stateSize = configured.Size
+		}
+	}
+	log.Infof("Setting state partition size to %dMiB", stateSize)
+	return stateSize
+}
+
+// sharesActiveSource reports whether img is deployed from the same source as
+// the active image, either a copy of the active image file or the active
+// source itself, so it takes the size of the active image.
+func sharesActiveSource(active, img sdkImages.Image) bool {
+	src := img.Source
+	if src == nil || src.IsEmpty() {
+		return true
+	}
+	if src.IsFile() && active.File != "" && src.Value() == active.File {
+		return true
+	}
+	return active.Source != nil && src.String() == active.Source.String()
+}
+
+// ResizeInstallSpecForSource measures the image sources of the spec again and
+// recalculates the image sizes and the recovery and state partition sizes from
+// them. The passive and recovery images are sized from their own source unless
+// they are copied from the active image. Sizes set in the install config are
+// kept as minimums, sizes calculated earlier from another source are replaced.
+// If a source cannot be measured or the config cannot be read, the spec is left
+// unchanged.
+func ResizeInstallSpecForSource(cfg *sdkConfig.Config, sp *spec.InstallSpec) error {
+	size, err := GetSourceSize(cfg, sp.Active.Source)
+	if err != nil {
+		return fmt.Errorf("measuring the install source: %w", err)
+	}
+	if size <= 0 {
+		return fmt.Errorf("measuring the install source %s: no data found", sp.Active.Source.String())
+	}
+
+	measure := func(name string, img sdkImages.Image) (uint, error) {
+		if sharesActiveSource(sp.Active, img) {
+			return uint(size), nil
+		}
+		own, err := GetSourceSize(cfg, img.Source)
+		if err != nil {
+			return 0, fmt.Errorf("measuring the %s image source: %w", name, err)
+		}
+		if own <= 0 {
+			return 0, fmt.Errorf("measuring the %s image source %s: no data found", name, img.Source.String())
+		}
+		return uint(own), nil
+	}
+	passiveMeasured, err := measure("passive", sp.Passive)
+	if err != nil {
+		return err
+	}
+	recoveryMeasured, err := measure("recovery", sp.Recovery)
+	if err != nil {
+		return err
+	}
+
+	// Decode the install config on its own to tell the sizes the user asked
+	// for apart from the ones calculated before.
+	configured := &spec.InstallSpec{}
+	if err := unmarshallFullSpec(cfg, "install", configured); err != nil {
+		return fmt.Errorf("failed unmarshalling the full spec: %w", err)
+	}
+
+	activeSize := max(uint(size), configured.Active.Size)
+	passiveSize := max(passiveMeasured, configured.Passive.Size)
+	recoverySize := max(recoveryMeasured, configured.Recovery.Size)
+	cfg.Logger.Infof("Setting image sizes to %dMiB (active), %dMiB (passive) and %dMiB (recovery)", activeSize, passiveSize, recoverySize)
+
+	recoveryPart := recoveryPartitionSize(cfg.Logger, configured.Partitions.Recovery, recoverySize)
+	statePart := statePartitionSize(cfg.Logger, configured.Partitions.State, activeSize, passiveSize)
+
+	sp.Active.Size = activeSize
+	sp.Passive.Size = passiveSize
+	sp.Recovery.Size = recoverySize
+	if sp.Partitions.Recovery != nil {
+		sp.Partitions.Recovery.Size = recoveryPart
+	}
+	if sp.Partitions.State != nil {
+		sp.Partitions.State.Size = statePart
+	}
+	return nil
 }
 
 // NewUpgradeSpec returns an UpgradeSpec struct all based on defaults and current host state
@@ -411,8 +570,25 @@ func NewUpgradeSpec(cfg *sdkConfig.Config) (*spec.UpgradeSpec, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed unmarshalling the full spec: %w", err)
 	}
-	// Honor upgrade.allow-insecure-registries before any image is fetched
-	if err := applyAllowInsecureRegistries(cfg, "upgrade"); err != nil {
+	// Honor upgrade registry options before any image is fetched
+	source := spec.Active.Source
+	if spec.RecoveryUpgrade() {
+		source = spec.Recovery.Source
+	}
+	if err := applyRegistryOptions(cfg, "upgrade", source); err != nil {
+		return nil, err
+	}
+	if source != nil && source.IsSSH() && spec.RecoveryUpgrade() {
+		// The recovery image is another filesystem than the one a node serves.
+		return nil, fmt.Errorf("an ssh source can only upgrade the active system, the recovery system is not served")
+	}
+	if err := applySSHOptions(cfg, "upgrade", source); err != nil {
+		return nil, err
+	}
+	if err := applyP2POptions(cfg, source); err != nil {
+		return nil, err
+	}
+	if err := checkP2PImage(source, spec.RecoveryUpgrade()); err != nil {
 		return nil, err
 	}
 	err = setUpgradeSourceSize(cfg, spec)
@@ -464,6 +640,64 @@ func setUpgradeSourceSize(cfg *sdkConfig.Config, spec *spec.UpgradeSpec) error {
 	cfg.Logger.Infof("Setting image size to %dMiB", targetSpec.Size)
 
 	return nil
+}
+
+// applyResetSSHSource reads the ssh options for reset.system.source when it
+// names an ssh source, and measures it: the sizes set before the source could
+// be overridden came from the recovery image.
+func applyResetSSHSource(cfg *sdkConfig.Config, spec *spec.ResetSpec) error {
+	if err := applySSHOptions(cfg, "reset", spec.Active.Source); err != nil {
+		return err
+	}
+	if spec.Active.Source == nil || !spec.Active.Source.IsSSH() {
+		return nil
+	}
+	size, err := GetSourceSize(cfg, spec.Active.Source)
+	if err != nil {
+		return fmt.Errorf("could not read the size of %s: %w", spec.Active.Source.String(), err)
+	}
+	cfg.Logger.Infof("Setting image size to %dMiB", size)
+	spec.Active.Size = uint(size)
+	spec.Passive.Size = uint(size)
+	return nil
+}
+
+// applyResetP2PSource measures a p2p reset.system.source, as the sizes of the
+// spec came from the recovery image.
+func applyResetP2PSource(cfg *sdkConfig.Config, spec *spec.ResetSpec) error {
+	if err := applyP2POptions(cfg, spec.Active.Source); err != nil {
+		return err
+	}
+	if err := checkP2PImage(spec.Active.Source, false); err != nil {
+		return err
+	}
+	if spec.Active.Source != nil && spec.Active.Source.IsP2P() {
+		size, err := GetSourceSize(cfg, spec.Active.Source)
+		if err != nil {
+			return fmt.Errorf("could not read the size of %s: %w", spec.Active.Source.String(), err)
+		}
+		cfg.Logger.Infof("Setting image size to %dMiB", size)
+		spec.Active.Size = uint(size)
+		spec.Passive.Size = uint(size)
+	}
+	return nil
+}
+
+// applyNodeSourceOptions reads the options of the sources that come from other
+// nodes, ssh and p2p. A source of any other type is left alone.
+func applyNodeSourceOptions(cfg *sdkConfig.Config, action string, sources ...*sdkImages.ImageSource) error {
+	if err := applySSHOptions(cfg, action, sources...); err != nil {
+		return err
+	}
+	return applyP2POptions(cfg, sources...)
+}
+
+// applyResetNodeSource measures a reset.system.source that is an ssh or p2p one.
+func applyResetNodeSource(cfg *sdkConfig.Config, spec *spec.ResetSpec) error {
+	if err := applyResetSSHSource(cfg, spec); err != nil {
+		return err
+	}
+	return applyResetP2PSource(cfg, spec)
 }
 
 // NewResetSpec returns a ResetSpec struct all based on defaults and current host state
@@ -580,26 +814,63 @@ func NewResetSpec(cfg *sdkConfig.Config) (*spec.ResetSpec, error) {
 		return nil, fmt.Errorf("failed unmarshalling the full spec: %w", err)
 	}
 
+	if err := applyResetNodeSource(cfg, spec); err != nil {
+		return nil, err
+	}
+
 	if ep.OEM == nil && spec.FormatOEM {
+		if err := lockedContainerError(sdkConstants.OEMLabel, "reset-oem"); err != nil {
+			return nil, err
+		}
 		cfg.Logger.Warnf("no OEM partition found, won't format it")
 	}
 
 	if ep.Persistent == nil && spec.FormatPersistent {
+		if err := lockedContainerError(sdkConstants.PersistentLabel, "reset-persistent"); err != nil {
+			return nil, err
+		}
 		cfg.Logger.Warnf("no Persistent partition found, won't format it")
 	}
 
 	// If we mount partitions by the /dev/disk/by-label stanza, their mountpoints wont show up due to ghw not
 	// accounting for them. Normally this is not an issue but in this case, if we are formatting a given partition we
 	// want to unmount it first. Thus we need to make sure that if its mounted we have the mountpoint info
-	if ep.Persistent.MountPoint == "" {
+	//
+	// Both are optional, as the warnings above already state, so guard the
+	// lookup the same way NewUpgradeSpec does.
+	if ep.Persistent != nil && ep.Persistent.MountPoint == "" {
 		ep.Persistent.MountPoint = partitions.GetMountPointByLabel(ep.Persistent.FilesystemLabel)
 	}
 
-	if ep.OEM.MountPoint == "" {
+	if ep.OEM != nil && ep.OEM.MountPoint == "" {
 		ep.OEM.MountPoint = partitions.GetMountPointByLabel(ep.OEM.FilesystemLabel)
 	}
 
 	return spec, nil
+}
+
+// lockedContainerError tells an absent partition from one that is there but
+// locked. Both reach the caller as a nil entry in ElementalPartitions: the ghw
+// walk matches the plaintext label, which lives inside the container, and
+// GetPartitionViaDM only finds a mapper that is already open. Warning for the
+// locked case would format nothing and still return a usable spec, so reset
+// would redeploy the OS, exit 0, and leave the operator believing the
+// partition had been reset. Returning an error names the one action that makes
+// the reset they asked for possible.
+func lockedContainerError(label, resetKey string) error {
+	container, err := lookup.FindLUKSContainerByLabel(label)
+	if err != nil || container == nil {
+		return nil
+	}
+
+	device := container.Path
+	if device == "" {
+		device = container.Name
+	}
+
+	return fmt.Errorf("%s is an encrypted container (%s) with no open mapper, so it cannot be formatted; "+
+		"unlock it first with `kairos-agent kcrypt unlock-all` and retry, or set `%s: false` to reset without it",
+		label, device, resetKey)
 }
 
 // ReadResetSpecFromConfig will return a proper ResetSpec based on an agent Config
@@ -701,7 +972,11 @@ func NewUkiInstallSpec(cfg *sdkConfig.Config) (*spec.InstallUkiSpec, error) {
 	}
 	// Then any user provided source
 	if cfg.Install.Source != "" {
-		activeImg.Source, _ = sdkImages.NewSrcFromURI(cfg.Install.Source)
+		src, err := sdkImages.NewSrcFromURI(cfg.Install.Source)
+		if err != nil {
+			return nil, fmt.Errorf("invalid install.source %q: %w", cfg.Install.Source, err)
+		}
+		activeImg.Source = src
 	}
 	// If we dont have any just an empty source so the sanitation fails
 	// TODO: Should we directly fail here if we got no source instead of waiting for the Sanitize() to fail?
@@ -740,8 +1015,19 @@ func NewUkiInstallSpec(cfg *sdkConfig.Config) (*spec.InstallUkiSpec, error) {
 		Flags:           []string{},
 	}
 
-	// Honor install.allow-insecure-registries before any image is fetched
-	if err := applyAllowInsecureRegistries(cfg, "install"); err != nil {
+	// Resolve the source override before sizing or scoping credentials. The
+	// unmarshal after sizing still preserves explicitly configured sizes.
+	if err := unmarshallFullSpec(cfg, "install", spec); err != nil {
+		return nil, fmt.Errorf("failed unmarshalling the full spec: %w", err)
+	}
+	// Honor install registry options before any image is fetched
+	if spec.Active.Source != nil && spec.Active.Source.IsSSH() {
+		return nil, fmt.Errorf("an ssh source is not supported on trusted boot")
+	}
+	if spec.Active.Source != nil && spec.Active.Source.IsP2P() {
+		return nil, fmt.Errorf("a p2p source is not supported on trusted boot")
+	}
+	if err := applyRegistryOptions(cfg, "install", spec.Active.Source); err != nil {
 		return nil, err
 	}
 
@@ -759,10 +1045,22 @@ func NewUkiInstallSpec(cfg *sdkConfig.Config) (*spec.InstallUkiSpec, error) {
 	cfg.Logger.Infof("Setting image size to %dMiB", spec.Partitions.EFI.Size)
 
 	err = unmarshallFullSpec(cfg, "install", spec)
+	if err != nil {
+		return nil, fmt.Errorf("failed unmarshalling the full spec: %w", err)
+	}
+
+	// resolve also the target of the spec so we can partition properly, the same
+	// way NewInstallSpec does it. Without this a script:// device is handed to
+	// the partitioner as a literal path, and a /dev/disk/by-X device is never
+	// resolved nor rejected when it names a partition.
+	spec.Target, err = resolveTarget(spec.Target)
+	if err != nil {
+		return nil, err
+	}
 
 	// Add default values for the skip partitions for our default entries
 	spec.SkipEntries = append(spec.SkipEntries, constants.UkiDefaultSkipEntries()...)
-	return spec, err
+	return spec, nil
 }
 
 // ReadUkiInstallSpecFromConfig will return a proper v1.InstallUkiSpec based on an agent Config
@@ -785,8 +1083,27 @@ func NewUkiUpgradeSpec(cfg *sdkConfig.Config) (*spec.UpgradeUkiSpec, error) {
 	if err := unmarshallFullSpec(cfg, "upgrade", spec); err != nil {
 		return nil, fmt.Errorf("failed unmarshalling full spec: %w", err)
 	}
-	// Honor upgrade.allow-insecure-registries before any image is fetched
-	if err := applyAllowInsecureRegistries(cfg, "upgrade"); err != nil {
+	// upgrade.efi-partition decodes onto this spec and is overwritten below by
+	// the ESP the host reports, so whatever the config said is thrown away. It
+	// cannot be honored either: the upgrade mounts the partition by Path and
+	// MountPoint, and neither of those is settable from cloud-config. Refuse
+	// the key rather than upgrading a partition the user did not name.
+	if spec.EfiPartition != nil {
+		return nil, fmt.Errorf("upgrade.efi-partition is not configurable: the EFI partition is the one labeled %s on the running system", sdkConstants.EfiLabel)
+	}
+	// Without a source there is nothing to upgrade to. Fail the same way the
+	// regular upgrade does instead of dereferencing a nil source below.
+	if spec.Active.Source == nil || spec.Active.Source.IsEmpty() {
+		return nil, fmt.Errorf(constants.UpgradeNoSourceError)
+	}
+	// Honor upgrade registry options before any image is fetched
+	if spec.Active.Source.IsSSH() {
+		return nil, fmt.Errorf("an ssh source is not supported on trusted boot")
+	}
+	if spec.Active.Source.IsP2P() {
+		return nil, fmt.Errorf("a p2p source is not supported on trusted boot")
+	}
+	if err := applyRegistryOptions(cfg, "upgrade", spec.Active.Source); err != nil {
 		return nil, err
 	}
 	// Get the actual source size to calculate the image size and partitions size.
@@ -796,7 +1113,7 @@ func NewUkiUpgradeSpec(cfg *sdkConfig.Config) (*spec.UpgradeUkiSpec, error) {
 	// other source types a size error is non-fatal and we fall back to a default.
 	size, err := GetSourceSize(cfg, spec.Active.Source)
 	if err != nil {
-		if spec.Active.Source.IsDocker() {
+		if spec.Active.Source.IsDocker() || spec.Active.Source.IsSSH() {
 			return nil, fmt.Errorf("could not resolve image %s: %w", spec.Active.Source.Value(), err)
 		}
 		cfg.Logger.Warnf("Failed to infer size for images: %s", err.Error())
@@ -816,7 +1133,7 @@ func NewUkiUpgradeSpec(cfg *sdkConfig.Config) (*spec.UpgradeUkiSpec, error) {
 	// sizes, which are also in MiB.
 	var stat unix.Statfs_t
 	_ = unix.Statfs(spec.EfiPartition.MountPoint, &stat)
-	freeSize := stat.Bfree * uint64(stat.Bsize) / 1024 / 1024
+	freeSize := stat.Bfree*uint64(stat.Bsize)/1024/1024 + staleUpgradeStagingMiB(spec.EfiPartition.MountPoint)
 	cfg.Logger.Debugf("Partition on mountpoint %s has %dMiB free", spec.EfiPartition.MountPoint, freeSize)
 	// Check if the source is over the free size
 	if spec.Active.Size > uint(freeSize) {
@@ -877,6 +1194,22 @@ func getSize(vfs sdkFS.KairosFS, size *int64, fileList map[string]bool, path str
 	return nil
 }
 
+// isExcludedSourcePath reports whether path, found while walking the directory source root,
+// is one of the constants.SourceDirExcludes or lies below one of them.
+func isExcludedSourcePath(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		return false
+	}
+	rel = "/" + filepath.ToSlash(rel)
+	for _, exclude := range constants.SourceDirExcludes {
+		if rel == exclude || strings.HasPrefix(rel, exclude+"/") {
+			return true
+		}
+	}
+	return false
+}
+
 // GetSourceSize will try to gather the actual size of the source
 // Useful to create the exact size of images and by side effect the partition size
 // This helps adjust the size to be juuuuust right.
@@ -886,6 +1219,10 @@ func GetSourceSize(config *sdkConfig.Config, source *sdkImages.ImageSource) (int
 	var size int64
 	var err error
 	var filesVisited map[string]bool
+
+	if source == nil {
+		return 0, fmt.Errorf("no source to measure")
+	}
 
 	switch {
 	case source.IsDocker():
@@ -903,18 +1240,21 @@ func GetSourceSize(config *sdkConfig.Config, source *sdkImages.ImageSource) (int
 		// This is always set for pods running under kubernetes
 		_, underKubernetes := os.LookupEnv("KUBERNETES_SERVICE_HOST")
 		// Try to get the HOST_DIR in case we are not using the default one
-		hostDir := k8sutils.GetHostDirForK8s()
+		hostDir := k8sutils.GetHostDirForK8s(config.Fs)
 		config.Logger.Logger.Debug().Bool("status", underKubernetes).Str("hostdir", hostDir).Msg("Kubernetes check")
 		err = fsutils.WalkDirFs(config.Fs, source.Value(), func(path string, d fs.DirEntry, err error) error {
 			// If its empty we are just not setting it, so probably out of the k8s upgrade path
 			if hostDir != "" && strings.HasPrefix(path, hostDir) {
 				config.Logger.Logger.Debug().Str("path", path).Str("hostDir", hostDir).Msg("Skipping dir as it is a host directory")
 				return fs.SkipDir
-			} else if underKubernetes && (strings.HasPrefix(path, "/proc") || strings.HasPrefix(path, "/dev") || strings.HasPrefix(path, "/run")) {
-				// If under kubernetes, the upgrade will check the size of / which includes the host dir mounted under /host
-				// But it also can bind the host mounts into / so we want to skip those runtime dirs
-				// During install or upgrade outside kubernetes, we dont care about those dirs as they are not expected to be in the source dir
-				config.Logger.Logger.Debug().Str("path", path).Str("hostDir", hostDir).Msg("Skipping dir as it is a runtime directory under kubernetes (/proc, /dev or /run)")
+			} else if isExcludedSourcePath(source.Value(), path) {
+				// Skip what the copy skips. Under kubernetes the source is / and the host mounts are bound into it,
+				// where /sys can even hold entries that cannot be read.
+				if d != nil && !d.IsDir() {
+					// SkipDir on a file would also skip its remaining siblings.
+					return nil
+				}
+				config.Logger.Logger.Debug().Str("path", path).Msg("Skipping dir as it is excluded from the copy")
 				return fs.SkipDir
 			} else {
 				v := getSize(config.Fs, &size, filesVisited, path, d, err)
@@ -933,6 +1273,16 @@ func GetSourceSize(config *sdkConfig.Config, source *sdkImages.ImageSource) (int
 		// Similar to Docker images but more conservative since it's a local file
 		size = int64(float64(file.Size()) * 2.0)
 
+	case source.IsSSH():
+		size, err = sshSourceSize(config, source)
+		if err != nil {
+			return 0, err
+		}
+	case source.IsP2P():
+		size, err = p2pSourceSize(config, source)
+		if err != nil {
+			return 0, err
+		}
 	case source.IsFile():
 		file, err := config.Fs.Stat(source.Value())
 		if err != nil {
@@ -1159,48 +1509,6 @@ func configBool(value interface{}) (bool, error) {
 	}
 }
 
-// applyAllowInsecureRegistries switches the config's ImageExtractor to one that
-// allows pulling from registries served over plain HTTP or presenting an
-// untrusted/self-signed TLS certificate, when the given cloud-config subkey
-// requests it (install.allow-insecure-registries / upgrade.allow-insecure-registries).
-// It is called before any image pull or size calculation so the whole flow honors
-// the setting. Only the default OCIImageExtractor is swapped, so extractors
-// injected by tests or providers are left untouched.
-func applyAllowInsecureRegistries(cfg *sdkConfig.Config, subkey string) error {
-	allow, err := readAllowInsecureRegistries(cfg, subkey)
-	if err != nil {
-		return err
-	}
-	if !allow {
-		return nil
-	}
-	if _, ok := cfg.ImageExtractor.(imageextractor.OCIImageExtractor); ok {
-		cfg.Logger.Infof("Allowing insecure registry pulls via %s.allow-insecure-registries", subkey)
-		cfg.ImageExtractor = imageextractor.OCIImageExtractor{Insecure: true}
-	}
-	return nil
-}
-
-// readAllowInsecureRegistries peeks the boolean <subkey>.allow-insecure-registries
-// value from the merged cloud config. It uses a fresh viper instance so the global
-// viper state used by unmarshallFullSpec is not disturbed.
-func readAllowInsecureRegistries(cfg *sdkConfig.Config, subkey string) (bool, error) {
-	ccString, err := cfg.Collector.String()
-	if err != nil {
-		return false, err
-	}
-	v := viper.New()
-	v.SetConfigType("yaml")
-	if err := v.ReadConfig(strings.NewReader(ccString)); err != nil {
-		return false, err
-	}
-	sub := v.Sub(subkey)
-	if sub == nil {
-		return false, nil
-	}
-	return sub.GetBool("allow-insecure-registries"), nil
-}
-
 // checkDeprecatedURIUsage checks if any Image structs in the spec have the deprecated URI field set
 // and logs a warning if found, also converts URI to Source for backwards compatibility
 func checkDeprecatedURIUsage(logger sdkLogger.KairosLogger, sp sdkSpec.Spec) {
@@ -1208,6 +1516,7 @@ func checkDeprecatedURIUsage(logger sdkLogger.KairosLogger, sp sdkSpec.Spec) {
 	case *spec.InstallSpec:
 		checkImageURI(&s.Active, logger, "install.system")
 		checkImageURI(&s.Recovery, logger, "install.recovery-system")
+		checkImageURI(&s.Passive, logger, "install.passive")
 	case *spec.UpgradeSpec:
 		checkImageURI(&s.Active, logger, "upgrade.system")
 		checkImageURI(&s.Recovery, logger, "upgrade.recovery-system")
@@ -1276,7 +1585,7 @@ func DetectPreConfiguredDevice(logger sdkLogger.KairosLogger) (string, error) {
 // aliased on purpose: a user who wrote the old key got nothing, and quietly
 // turning it on now would change what an existing config does.
 var deprecatedKeys = map[string]map[string]string{
-	"install": {"no_format": "no-format"},
+	"install": {"no_format": "no-format", "image": "source"},
 }
 
 // warnDeprecatedKeys tells the user when a block carries a key that is parsed

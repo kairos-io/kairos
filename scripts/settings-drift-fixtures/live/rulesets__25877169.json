@@ -1,0 +1,44 @@
+{
+  "status": 200,
+  "body": {
+    "id": 25877169,
+    "name": "lock-master-merges",
+    "target": "branch",
+    "source_type": "Repository",
+    "source": "kairos-io/kairos",
+    "enforcement": "disabled",
+    "conditions": {
+      "ref_name": {
+        "exclude": [],
+        "include": [
+          "~DEFAULT_BRANCH"
+        ]
+      }
+    },
+    "rules": [
+      {
+        "type": "non_fast_forward"
+      },
+      {
+        "type": "update"
+      },
+      {
+        "type": "deletion"
+      },
+      {
+        "type": "creation"
+      }
+    ],
+    "node_id": "RRS_lACqUmVwb3NpdG9yec4XUCF-zgGK2rE",
+    "created_at": "2026-10-26T12:15:55.385Z",
+    "updated_at": "2026-10-26T14:25:56.586Z",
+    "_links": {
+      "self": {
+        "href": "https://api.github.com/repos/kairos-io/kairos/rulesets/25877169"
+      },
+      "html": {
+        "href": "https://github.com/kairos-io/kairos/rules/25877169"
+      }
+    }
+  }
+}
