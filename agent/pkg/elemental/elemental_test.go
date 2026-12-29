@@ -516,7 +516,7 @@ var _ = Describe("Elemental", Label("elemental"), func() {
 		var err error
 		var el *elemental.Elemental
 		var tmpDir string
-		var prevPartitionDevice func(disk, name string) (string, error)
+		var prevPartitionDevice func(disk string, part *gpt.Partition) (string, error)
 
 		BeforeEach(func() {
 			cInit = &v1mock.FakeCloudInitRunner{ExecStages: []string{}, Error: false}
@@ -532,10 +532,10 @@ var _ = Describe("Elemental", Label("elemental"), func() {
 			install.Target = filepath.Join(tmpDir, "/test.img")
 			el = elemental.NewElemental(config)
 			// The target is an image file, so the host has no partition
-			// links for it.
+			// devices for it.
 			prevPartitionDevice = elemental.PartitionDevice
-			elemental.PartitionDevice = func(_, name string) (string, error) {
-				return "/dev/" + name, nil
+			elemental.PartitionDevice = func(_ string, part *gpt.Partition) (string, error) {
+				return "/dev/" + part.Name, nil
 			}
 		})
 
@@ -545,8 +545,8 @@ var _ = Describe("Elemental", Label("elemental"), func() {
 		})
 
 		It("fails without formatting when a partition is not found on the target (kairos-io/kairos#5731)", func() {
-			elemental.PartitionDevice = func(_, name string) (string, error) {
-				return "", fmt.Errorf("partition label %s: /dev/sdz2 is on /dev/sdz, not on the install target", name)
+			elemental.PartitionDevice = func(_ string, part *gpt.Partition) (string, error) {
+				return "", fmt.Errorf("partition %s not found on the install target", part.Name)
 			}
 			runner.ClearCmds()
 			install.PartTable = sdkConstants.GPT
@@ -554,9 +554,28 @@ var _ = Describe("Elemental", Label("elemental"), func() {
 			Expect(install.Partitions.SetFirmwarePartitions(sdkConstants.EFI, sdkConstants.GPT)).To(BeNil())
 
 			err := el.PartitionAndFormatDevice(install)
-			Expect(err).To(MatchError(ContainSubstring("not on the install target")))
+			Expect(err).To(MatchError(ContainSubstring("not found on the install target")))
 			for _, cmd := range runner.Cmds() {
 				Expect(cmd[0]).ToNot(HavePrefix("mkfs"), "ran %v", cmd)
+			}
+		})
+
+		It("mounts the devices it formatted without looking them up by label (kairos-io/kairos#5731)", func() {
+			install.PartTable = sdkConstants.GPT
+			install.Firmware = sdkConstants.EFI
+			Expect(install.Partitions.SetFirmwarePartitions(sdkConstants.EFI, sdkConstants.GPT)).To(BeNil())
+			Expect(el.PartitionAndFormatDevice(install)).To(Succeed())
+
+			toMount := install.Partitions.PartitionsByMountPoint(false)
+			Expect(toMount).ToNot(BeEmpty())
+			Expect(el.MountPartitions(toMount)).To(Succeed())
+			mounts, err := mounter.List()
+			Expect(err).ToNot(HaveOccurred())
+			for _, part := range toMount {
+				Expect(mounts).To(ContainElement(And(
+					HaveField("Path", part.MountPoint),
+					HaveField("Device", "/dev/"+part.Name),
+				)))
 			}
 		})
 

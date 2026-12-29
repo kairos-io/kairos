@@ -178,18 +178,17 @@ func (e *Elemental) PartitionAndFormatDevice(i sdkSpec.SharedInstallSpec) error 
 					continue
 				}
 				e.config.Logger.Debugf("Formatting partition: %s", configPart.FilesystemLabel)
-				// Get full partition path by the /dev/disk/by-partlabel/ facility
-				// So we don't need to infer the actual device under it but get udev to tell us
-				// So this works for "normal" devices that have the "expected" partitions (i.e. /dev/sda has /dev/sda1, /dev/sda2)
-				// And "weird" devices that have special subdevices like mmc or nvme
-				// i.e. /dev/mmcblk0 has /dev/mmcblk0p1, /dev/mmcblk0p2
-				// The link is system wide, so another disk carrying the same GPT
-				// names can own it. Only format it when it is on the target.
-				device, err := PartitionDevice(i.GetTarget(), configPart.Name)
+				// The /dev/disk/by-partlabel links are system wide, so another
+				// disk carrying the same GPT names can own them. Look the
+				// partition up on the target instead.
+				device, err := PartitionDevice(i.GetTarget(), p.(*gpt.Partition))
 				if err != nil {
 					e.config.Logger.Errorf("Failed finding partition %s: %s", configPart.Name, err)
 					return err
 				}
+				// Mounting looks an empty path up by filesystem label, which
+				// another disk can carry too.
+				configPart.Path = device
 				err = partitioner.FormatDevice(e.config.Logger, e.config.Runner, device, fs, configPart.FilesystemLabel)
 				if err != nil {
 					e.config.Logger.Errorf("Failed formatting partition: %s", err)
@@ -230,49 +229,51 @@ func (e *Elemental) createDeviceMapperPartitions(target string) error {
 var isDeviceMapper = partitioner.IsDeviceMapper
 
 // PartitionDevice is the lookup PartitionAndFormatDevice uses to find the
-// partition named name on disk after writing the partition table. It resolves
-// /dev/disk/by-partlabel/<name> and returns the device only when it is a
-// partition of disk. Replace it where the target is not a host block device,
-// such as an image file.
-var PartitionDevice = func(disk, name string) (string, error) {
-	device, err := filepath.EvalSymlinks(fmt.Sprintf("/dev/disk/by-partlabel/%s", name))
+// device of a partition it just wrote to the partition table of disk. Replace
+// it where the target is not a host block device, such as an image file.
+var PartitionDevice = func(disk string, part *gpt.Partition) (string, error) {
+	device, err := findPartitionOnDisk("/sys/class/block", disk, part.Index)
 	if err != nil {
-		return "", fmt.Errorf("looking up partition label %s: %w", name, err)
-	}
-	if err := checkPartitionOnDisk("/sys/class/block", device, disk); err != nil {
-		return "", fmt.Errorf("partition label %s: %w", name, err)
+		return "", fmt.Errorf("looking up partition %s: %w", part.Name, err)
 	}
 	return device, nil
 }
 
-// checkPartitionOnDisk returns an error unless partition is a partition of
-// disk. sysClassBlock is the /sys/class/block directory, whose entry for a
-// partition links into the directory of the disk that holds it. A partition
-// kpartx created on a device-mapper disk is a map of its own instead, and
-// lists the disk under slaves.
-func checkPartitionOnDisk(sysClassBlock, partition, disk string) error {
+// findPartitionOnDisk returns the device of partition number on disk.
+// sysClassBlock is the /sys/class/block directory. The kernel lists the
+// partitions of a disk as directories inside the disk's own, each with its
+// number in a file named partition. A partition kpartx created on a
+// device-mapper disk is a map of its own instead: the disk lists it under
+// holders, and its uuid starts with "part<number>-".
+func findPartitionOnDisk(sysClassBlock, disk string, number int) (string, error) {
 	diskDevice, err := filepath.EvalSymlinks(disk)
 	if err != nil {
-		return fmt.Errorf("resolving install target %s: %w", disk, err)
+		return "", fmt.Errorf("resolving install target %s: %w", disk, err)
 	}
-	sysPartition, err := filepath.EvalSymlinks(filepath.Join(sysClassBlock, filepath.Base(partition)))
+	sysDisk := filepath.Join(sysClassBlock, filepath.Base(diskDevice))
+	if _, err := os.Stat(sysDisk); err != nil {
+		return "", fmt.Errorf("reading the sysfs entry of %s: %w", disk, err)
+	}
+	want := strconv.Itoa(number)
+	partitions, err := filepath.Glob(filepath.Join(sysDisk, "*", "partition"))
 	if err != nil {
-		return fmt.Errorf("reading the sysfs entry of %s: %w", partition, err)
+		return "", err
 	}
-	diskName := filepath.Base(diskDevice)
-	slaves, err := os.ReadDir(filepath.Join(sysPartition, "slaves"))
-	if err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("reading the disks under %s: %w", partition, err)
+	for _, file := range partitions {
+		if got, err := os.ReadFile(file); err == nil && strings.TrimSpace(string(got)) == want {
+			return filepath.Join("/dev", filepath.Base(filepath.Dir(file))), nil
+		}
 	}
-	owner := filepath.Base(filepath.Dir(sysPartition))
-	if len(slaves) > 0 {
-		// A partition map sits on exactly one disk.
-		owner = slaves[0].Name()
+	maps, err := filepath.Glob(filepath.Join(sysDisk, "holders", "*", "dm", "uuid"))
+	if err != nil {
+		return "", err
 	}
-	if len(slaves) > 1 || owner != diskName {
-		return fmt.Errorf("%s is on /dev/%s, not on the install target %s", partition, owner, disk)
+	for _, file := range maps {
+		if uuid, err := os.ReadFile(file); err == nil && strings.HasPrefix(string(uuid), "part"+want+"-") {
+			return filepath.Join("/dev", filepath.Base(filepath.Dir(filepath.Dir(file)))), nil
+		}
 	}
-	return nil
+	return "", fmt.Errorf("partition %d not found on the install target %s", number, disk)
 }
 
 // MountPartitions mounts configured partitions. Partitions with an unset mountpoint are not mounted.

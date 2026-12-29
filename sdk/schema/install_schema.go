@@ -98,7 +98,7 @@ type Partition struct {
 // label of oem, state, recovery and persistent with the constant an installed
 // system looks itself up by.
 type ExtraPartition struct {
-	Name  string `json:"name" required:"true" description:"GPT partition name. The installer looks the device up at /dev/disk/by-partlabel/<name> to format it"`
+	Name  string `json:"name" required:"true" description:"GPT partition name. Shown by udev as /dev/disk/by-partlabel/<name>"`
 	Size  uint   `json:"size,omitempty" description:"Size in MiB. 0, which is also the default, means take whatever is left on the disk, so at most one extra partition can omit it"`
 	FS    string `json:"fs,omitempty" description:"Filesystem to create, e.g. ext4. Use \"-\", \"none\" or \"noformat\" to partition the disk but leave the partition unformatted"`
 	Label string `json:"label,omitempty" description:"Filesystem label to give the partition. Also what the partition UUID is derived from, so two extra partitions that share a label share a PARTUUID"`

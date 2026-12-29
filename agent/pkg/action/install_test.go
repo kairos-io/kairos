@@ -25,6 +25,7 @@ import (
 	"strings"
 
 	fileBackend "github.com/diskfs/go-diskfs/backend/file"
+	"github.com/diskfs/go-diskfs/partition/gpt"
 	"github.com/kairos-io/kairos/v4/agent/pkg/action"
 	agentConfig "github.com/kairos-io/kairos/v4/agent/pkg/config"
 	"github.com/kairos-io/kairos/v4/agent/pkg/constants"
@@ -104,14 +105,14 @@ var _ = Describe("Install action tests", func() {
 		var err error
 		var spec *v1.InstallSpec
 		var installer *action.InstallAction
-		var prevPartitionDevice func(disk, name string) (string, error)
+		var prevPartitionDevice func(disk string, part *gpt.Partition) (string, error)
 
 		BeforeEach(func() {
 			// The target is an image file, so the host has no partition
-			// links for it.
+			// devices for it.
 			prevPartitionDevice = elemental.PartitionDevice
-			elemental.PartitionDevice = func(_, name string) (string, error) {
-				return "/dev/" + name, nil
+			elemental.PartitionDevice = func(_ string, part *gpt.Partition) (string, error) {
+				return "/dev/" + part.Name, nil
 			}
 			tmpdir, err = os.MkdirTemp("", "install-*")
 			Expect(err).Should(BeNil())
