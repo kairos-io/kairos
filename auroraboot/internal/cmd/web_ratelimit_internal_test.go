@@ -13,10 +13,11 @@ import (
 // hand-built flag set is what makes a dropped flag fail here.
 func TestWebRateLimitBurstFlags(t *testing.T) {
 	tests := []struct {
-		name          string
-		args          []string
-		wantNodeBurst int
-		wantRegBurst  int
+		name           string
+		args           []string
+		wantNodeBurst  int
+		wantRegBurst   int
+		wantAdminBurst int
 	}{
 		{name: "unset -> 0, so the limiters apply their own default", args: []string{"web"}},
 		{
@@ -30,11 +31,16 @@ func TestWebRateLimitBurstFlags(t *testing.T) {
 			args:          []string{"web", "--node-rate-limit-burst", "11"},
 			wantNodeBurst: 11,
 		},
+		{
+			name:           "the admin authentication burst, which throttles wrong passwords",
+			args:           []string{"web", "--admin-auth-rate-limit-burst", "5"},
+			wantAdminBurst: 5,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			var gotNode, gotReg int
+			var gotNode, gotReg, gotAdmin int
 			app := &cli.App{
 				Commands: []*cli.Command{{
 					Name:  "web",
@@ -42,6 +48,7 @@ func TestWebRateLimitBurstFlags(t *testing.T) {
 					Action: func(c *cli.Context) error {
 						gotNode = c.Int("node-rate-limit-burst")
 						gotReg = c.Int("register-rate-limit-burst")
+						gotAdmin = c.Int("admin-auth-rate-limit-burst")
 						return nil
 					},
 				}},
@@ -54,6 +61,9 @@ func TestWebRateLimitBurstFlags(t *testing.T) {
 			}
 			if gotReg != tt.wantRegBurst {
 				t.Errorf("register-rate-limit-burst = %d, want %d", gotReg, tt.wantRegBurst)
+			}
+			if gotAdmin != tt.wantAdminBurst {
+				t.Errorf("admin-auth-rate-limit-burst = %d, want %d", gotAdmin, tt.wantAdminBurst)
 			}
 		})
 	}

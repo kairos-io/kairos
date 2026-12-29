@@ -59,6 +59,11 @@ func RequireNodeMatch(next echo.HandlerFunc) echo.HandlerFunc {
 
 // AdminMiddleware lets through a request that AdminAuth accepts: the admin
 // password as a Bearer header, or a live session cookie.
+//
+// A Bearer token that it rejects is marked as a failed authentication, so a
+// FailedAuthLimiter wrapping this middleware can throttle the client that sent
+// it. The password is the only credential these routes take in that header, so
+// a Bearer reaching the rejection below is a password guess.
 func AdminMiddleware(a *AdminAuth) echo.MiddlewareFunc {
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(c echo.Context) error {
@@ -66,7 +71,13 @@ func AdminMiddleware(a *AdminAuth) echo.MiddlewareFunc {
 			case isAdmin:
 				return next(c)
 			case foreignOrigin:
+				// Not a wrong password: the credential was good and the
+				// request was refused for coming from another origin. Marking
+				// it would let a hostile page spend a real admin's budget.
 				return forbidden(c)
+			}
+			if BearerToken(c) != "" {
+				MarkAuthFailure(c)
 			}
 			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 		}

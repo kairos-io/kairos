@@ -15,6 +15,9 @@ function loginErrorMessage(result: LoginResult | null): string {
     if (result.status === 403) {
       return "Sign-in refused: this page's address does not match the server's public URL (--url / AURORABOOT_URL).";
     }
+    if (result.status === 429) {
+      return "Too many failed sign-ins from this address. Wait a moment and try again.";
+    }
   }
   return "Sign-in failed";
 }

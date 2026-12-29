@@ -2639,7 +2639,8 @@ paths:
       - application/json
       description: Exchanges the admin password for an HttpOnly session cookie that
         lasts 12 hours. A request carrying an Origin header must come from this server's
-        origin.
+        origin. Wrong passwords are rate-limited per client IP; a client that has
+        spent its budget is answered 429 without its password being read.
       parameters:
       - description: Admin password
         in: body
@@ -2664,6 +2665,10 @@ paths:
             $ref: '#/definitions/handlers.APIError'
         "413":
           description: Request Entity Too Large
+          schema:
+            $ref: '#/definitions/handlers.APIError'
+        "429":
+          description: Too Many Requests
           schema:
             $ref: '#/definitions/handlers.APIError'
       summary: Sign in

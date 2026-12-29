@@ -90,7 +90,11 @@ rate-limited **on by default** so a single misbehaving node, or a leaked
 registration token, can't flood the fleet server. Registration is limited per
 client IP; heartbeat and command polling are limited per node. Admin/UI/API
 traffic (including the CAPI infra provider, which authenticates as admin) is
-**never** rate-limited.
+**never** rate-limited, as long as the credential it presents is the right one.
+A wrong one is: a failed admin authentication, on the login route or with the
+admin password as a Bearer header, spends a per-IP budget of its own, so the
+password cannot be guessed at network speed. Only failures count against it, so
+a signed-in admin and the CAPI infra provider never see it.
 
 The defaults are generous and only ever bite a runaway or a flood. Tune or
 disable them if needed:
@@ -99,6 +103,8 @@ disable them if needed:
 - `--register-rate-limit <rps>` / `AURORABOOT_REGISTER_RATE_LIMIT` — per-IP requests/sec
 - `--node-rate-limit-burst <n>` / `AURORABOOT_NODE_RATE_LIMIT_BURST` — per-node burst
 - `--register-rate-limit-burst <n>` / `AURORABOOT_REGISTER_RATE_LIMIT_BURST` — per-IP burst
+- `--admin-auth-rate-limit <rps>` / `AURORABOOT_ADMIN_AUTH_RATE_LIMIT` — per-IP failed admin authentications/sec
+- `--admin-auth-rate-limit-burst <n>` / `AURORABOOT_ADMIN_AUTH_RATE_LIMIT_BURST` — per-IP burst of failed admin authentications
 - `--disable-rate-limit` / `AURORABOOT_DISABLE_RATE_LIMIT` — turn it off entirely
 
 Rate is the sustained refill; burst is how many requests one identity may make in
@@ -107,6 +113,13 @@ configured rate, so raising a rate raises the peak with it and the generous
 defaults keep their 20. Set a burst explicitly to go either way — for example a
 low `--register-rate-limit` paired with a low `--register-rate-limit-burst` to
 leave a token brute-force no free instant allowance.
+
+A client that has spent its admin-authentication budget is answered `429` before
+its credential is read at all, so the throttle costs nothing to enforce. A
+request that carries no credential, such as a signed-out browser asking
+`GET /api/v1/session` whether it has a session, is not a guess and is never
+counted. Neither is a request refused for coming from a foreign origin, since
+that one presented a real admin's cookie.
 
 If a whole rack of nodes registers at once from behind a single NAT egress IP,
 they share one per-IP registration bucket; raise `--register-rate-limit` or

@@ -2210,7 +2210,7 @@ const docTemplate = `{
                 }
             },
             "post": {
-                "description": "Exchanges the admin password for an HttpOnly session cookie that lasts 12 hours. A request carrying an Origin header must come from this server's origin.",
+                "description": "Exchanges the admin password for an HttpOnly session cookie that lasts 12 hours. A request carrying an Origin header must come from this server's origin. Wrong passwords are rate-limited per client IP; a client that has spent its budget is answered 429 without its password being read.",
                 "consumes": [
                     "application/json"
                 ],
@@ -2253,6 +2253,12 @@ const docTemplate = `{
                     },
                     "413": {
                         "description": "Request Entity Too Large",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.APIError"
+                        }
+                    },
+                    "429": {
+                        "description": "Too Many Requests",
                         "schema": {
                             "$ref": "#/definitions/handlers.APIError"
                         }

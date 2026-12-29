@@ -227,4 +227,152 @@ var _ = Describe("Rate limiting", func() {
 			expectAllowance(fireFromIP(mw, "203.0.113.5", 2+spentBurstProbe), 40, 2)
 		})
 	})
+
+	Describe("FailedAuthLimiter", func() {
+		const adminPassword = "admin-pass"
+
+		var (
+			sessions *auth.SessionStore
+			admin    *auth.AdminAuth
+		)
+
+		BeforeEach(func() {
+			sessions = auth.NewSessionStore()
+			admin = auth.NewAdminAuth(adminPassword, sessions, "https://aurora.example.com")
+		})
+
+		// adminStack is the server's wiring: the failure throttle registered
+		// before AdminMiddleware, so it wraps it and sees whether the
+		// credential was rejected.
+		adminStack := func(l *auth.FailedAuthLimiter) echo.HandlerFunc {
+			return l.Middleware()(auth.AdminMiddleware(admin)(okHandler))
+		}
+
+		// fireBearer sends n GET requests from one IP with the given Bearer
+		// token, or with no Authorization header at all when token is empty.
+		fireBearer := func(handler echo.HandlerFunc, ip, token string, n int) []int {
+			codes := make([]int, 0, n)
+			for i := 0; i < n; i++ {
+				req := httptest.NewRequest(http.MethodGet, "/api/v1/nodes", nil)
+				req.RemoteAddr = ip + ":12345"
+				if token != "" {
+					req.Header.Set("Authorization", "Bearer "+token)
+				}
+				rec := httptest.NewRecorder()
+				_ = handler(e.NewContext(req, rec))
+				codes = append(codes, rec.Code)
+			}
+			return codes
+		}
+
+		countOf := func(codes []int, want int) int {
+			n := 0
+			for _, code := range codes {
+				if code == want {
+					n++
+				}
+			}
+			return n
+		}
+
+		It("never limits a credential that matches, however many requests it makes", func() {
+			handler := adminStack(auth.NewFailedAuthLimiter(0.5, 2))
+			codes := fireBearer(handler, "203.0.113.5", adminPassword, 50)
+			for i, code := range codes {
+				Expect(code).To(Equal(http.StatusOK), "request %d of a signed-in admin must be served", i+1)
+			}
+		})
+
+		It("refuses a client once it has spent its budget of wrong passwords", func() {
+			handler := adminStack(auth.NewFailedAuthLimiter(0.5, 2))
+			codes := fireBearer(handler, "203.0.113.5", "wrong", 2+spentBurstProbe)
+
+			// The budget is spent by the failures themselves, so the first
+			// requests past the burst still reach the credential check and
+			// answer 401. What must stop is the guessing going on for ever.
+			Expect(codes[0]).To(Equal(http.StatusUnauthorized))
+			Expect(codes).To(ContainElement(http.StatusTooManyRequests))
+			Expect(countOf(codes, http.StatusUnauthorized)).To(BeNumerically("<=", 3),
+				"a burst of 2 wrong passwords plus at most one refill may be checked: %v", codes)
+			Expect(codes[len(codes)-1]).To(Equal(http.StatusTooManyRequests))
+		})
+
+		It("lets the right password through again after wrong ones, while budget is left", func() {
+			limiter := auth.NewFailedAuthLimiter(0.5, 5)
+			handler := adminStack(limiter)
+			Expect(fireBearer(handler, "203.0.113.5", "wrong", 2)).To(Equal([]int{http.StatusUnauthorized, http.StatusUnauthorized}))
+			Expect(fireBearer(handler, "203.0.113.5", adminPassword, 1)).To(Equal([]int{http.StatusOK}))
+		})
+
+		It("does not count a request that presented no credential at all", func() {
+			handler := adminStack(auth.NewFailedAuthLimiter(0.5, 2))
+			codes := fireBearer(handler, "203.0.113.5", "", 2+spentBurstProbe)
+			// A signed-out browser probing the admin API sends nothing. That is
+			// not a password guess, so it must never turn into a 429 that the
+			// UI cannot tell apart from a real throttle.
+			for i, code := range codes {
+				Expect(code).To(Equal(http.StatusUnauthorized), "request %d without a credential must answer 401", i+1)
+			}
+		})
+
+		It("does not count a rejection that was about the origin, not the password", func() {
+			limiter := auth.NewFailedAuthLimiter(0.5, 2)
+			handler := adminStack(limiter)
+			id, _ := sessions.Create()
+
+			// A live session cookie with an unsafe method from another origin:
+			// the credential is a real admin's, so a hostile page must not be
+			// able to spend that admin's budget.
+			for i := 0; i < 2+spentBurstProbe; i++ {
+				req := httptest.NewRequest(http.MethodPost, "/api/v1/nodes", nil)
+				req.RemoteAddr = "203.0.113.5:12345"
+				req.Header.Set("Origin", "https://evil.example.com")
+				req.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: id})
+				rec := httptest.NewRecorder()
+				_ = handler(e.NewContext(req, rec))
+				Expect(rec.Code).To(Equal(http.StatusForbidden), "request %d from a foreign origin must answer 403", i+1)
+			}
+		})
+
+		It("keeps a separate budget per client IP", func() {
+			handler := adminStack(auth.NewFailedAuthLimiter(0.5, 2))
+			_ = fireBearer(handler, "203.0.113.5", "wrong", 2+spentBurstProbe) // exhaust one IP
+			codes := fireBearer(handler, "198.51.100.9", "wrong", 2)
+			Expect(codes).To(Equal([]int{http.StatusUnauthorized, http.StatusUnauthorized}))
+		})
+
+		It("passes through when disabled (non-positive rps)", func() {
+			handler := adminStack(auth.NewFailedAuthLimiter(0, 0))
+			codes := fireBearer(handler, "203.0.113.5", "wrong", 50)
+			for _, code := range codes {
+				Expect(code).To(Equal(http.StatusUnauthorized))
+			}
+		})
+
+		It("keeps the generous floor as the default burst at the shipped rate", func() {
+			handler := adminStack(auth.NewFailedAuthLimiter(auth.DefaultAdminAuthRateLimitRPS, 0))
+			codes := fireBearer(handler, "203.0.113.5", "wrong", auth.DefaultAdminAuthRateLimitBurst+spentBurstProbe)
+			Expect(countOf(codes, http.StatusUnauthorized)).To(BeNumerically(">=", auth.DefaultAdminAuthRateLimitBurst),
+				"the whole burst of %d must be checked before any throttle", auth.DefaultAdminAuthRateLimitBurst)
+			Expect(codes[len(codes)-1]).To(Equal(http.StatusTooManyRequests))
+		})
+
+		It("spends one budget per IP across both the login route and the Bearer header", func() {
+			// The server shares one limiter between the two paths, so a client
+			// cannot double its allowance by alternating between them.
+			limiter := auth.NewFailedAuthLimiter(0.5, 4)
+			bearer := adminStack(limiter)
+			// A handler standing in for the login route, which reports the
+			// wrong password itself because the password is in the body.
+			login := limiter.Middleware()(func(c echo.Context) error {
+				auth.MarkAuthFailure(c)
+				return c.NoContent(http.StatusUnauthorized)
+			})
+
+			codes := append(fireBearer(bearer, "203.0.113.5", "wrong", 2), fireBearer(login, "203.0.113.5", "", 2+spentBurstProbe)...)
+			Expect(countOf(codes, http.StatusUnauthorized)).To(BeNumerically("<=", 5),
+				"4 failures of either kind plus at most one refill: %v", codes)
+			Expect(codes[len(codes)-1]).To(Equal(http.StatusTooManyRequests))
+		})
+	})
 })

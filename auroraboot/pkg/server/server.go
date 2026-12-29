@@ -93,6 +93,13 @@ type Config struct {
 	NodeRateLimitBurst     int     // per-node instantaneous allowance
 	RegisterRateLimitRPS   float64 // per-IP requests/sec for registration
 	RegisterRateLimitBurst int     // per-IP instantaneous allowance
+	// Rate limiting of FAILED admin authentications, per client IP
+	// (kairos-io/kairos#5787). Only a credential that did not match spends
+	// budget, so a signed-in admin and the CAPI infra provider are never
+	// limited. Zero values fall back the same way as the fields above, and
+	// DisableRateLimit turns this limiter off too.
+	AdminAuthRateLimitRPS   float64 // per-IP failed admin authentications/sec
+	AdminAuthRateLimitBurst int     // per-IP instantaneous failure allowance
 	// TrustedProxies are the reverse proxies whose X-Forwarded-For is believed
 	// when working out a request's client IP (registration rate limit key, node
 	// remote IP). Empty means the TCP peer address is always the client IP.
@@ -298,8 +305,9 @@ func New(cfg Config) *echo.Echo {
 	// the UI and the CAPI infra provider — is never limited (see NodeRateLimiter).
 	nodeRateRPS := firstPositive(cfg.NodeRateLimitRPS, auth.DefaultNodeRateLimitRPS)
 	registerRateRPS := firstPositive(cfg.RegisterRateLimitRPS, auth.DefaultRegisterRateLimitRPS)
+	adminAuthRateRPS := firstPositive(cfg.AdminAuthRateLimitRPS, auth.DefaultAdminAuthRateLimitRPS)
 	if cfg.DisableRateLimit {
-		nodeRateRPS, registerRateRPS = 0, 0
+		nodeRateRPS, registerRateRPS, adminAuthRateRPS = 0, 0, 0
 	}
 	// Build the node limiter ONCE and share it across the heartbeat and shared-
 	// command groups, so a node draws heartbeats and command polls from a single
@@ -310,6 +318,14 @@ func New(cfg Config) *echo.Echo {
 	// Heartbeats over the agent websocket draw from the same bucket as the
 	// REST heartbeats and command polls (kairos-io/kairos#6001).
 	agentWSHandler.AllowHeartbeat = limiter.Allow
+
+	// Throttle of wrong admin credentials, per client IP
+	// (kairos-io/kairos#5787). Built ONCE and shared by the login route and the
+	// admin group, so guessing the password down both paths draws from a single
+	// bucket per address instead of one each. Only a credential that did not
+	// match spends a token, so no amount of correct admin or CAPI traffic is
+	// ever limited by it.
+	failedAdminAuth := auth.NewFailedAuthLimiter(adminAuthRateRPS, cfg.AdminAuthRateLimitBurst).Middleware()
 
 	// Agent registration (registration token auth). The per-IP rate limiter runs
 	// BEFORE the token check so it also throttles invalid-token (brute-force)
@@ -348,15 +364,20 @@ func New(cfg Config) *echo.Echo {
 	sharedCmd.GET("/commands", nodeHandler.GetCommands)
 	sharedCmd.PUT("/commands/:commandID/status", cmdHandler.UpdateStatus)
 
-	// Admin/UI endpoints (admin password auth)
+	// Admin/UI endpoints (admin password auth). The failed-authentication
+	// throttle is registered BEFORE the admin middleware, so it wraps it and
+	// can see whether the credential was rejected.
 	adminGroup := e.Group("/api/v1")
+	adminGroup.Use(failedAdminAuth)
 	adminGroup.Use(auth.AdminMiddleware(adminAuth))
 	adminGroup.Use(bodyLimit(maxRequestBodyBytes, skipOwnBodyLimit))
 
-	// Session: login reads a capped body before authentication; logout clears
-	// whatever cookie it is given; the check sits behind the admin middleware.
+	// Session: login reads a capped body before authentication, and is
+	// throttled per IP once a client has guessed the password enough times;
+	// logout clears whatever cookie it is given; the check sits behind the
+	// admin middleware.
 	sessionHandler := handlers.NewSessionHandler(adminAuth)
-	e.POST("/api/v1/session", sessionHandler.Login)
+	e.POST("/api/v1/session", sessionHandler.Login, failedAdminAuth)
 	e.DELETE("/api/v1/session", sessionHandler.Logout)
 	adminGroup.GET("/session", sessionHandler.Check)
 

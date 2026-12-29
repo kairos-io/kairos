@@ -3,6 +3,7 @@ package auth
 import (
 	"math"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/labstack/echo/v4"
@@ -28,6 +29,16 @@ const (
 	// ~30 sustained attempts/min with a burst of 20.
 	DefaultRegisterRateLimitRPS   = 0.5
 	DefaultRegisterRateLimitBurst = 20
+
+	// DefaultAdminAuthRateLimitRPS / DefaultAdminAuthRateLimitBurst cap FAILED
+	// admin authentications per client IP, so an operator-set --admin-password
+	// cannot be guessed at network speed (kairos-io/kairos#5787). Only a
+	// credential that did not match is counted, so an admin who is signed in,
+	// and the CAPI infra provider presenting the right password, are never
+	// limited however much traffic they make. Same numbers as registration:
+	// ~30 sustained wrong guesses/min with a burst of 20.
+	DefaultAdminAuthRateLimitRPS   = 0.5
+	DefaultAdminAuthRateLimitBurst = 20
 
 	// rateLimitExpiry is how long an idle per-key bucket is kept before the memory
 	// store evicts it. Comfortably longer than any real client's request cadence.
@@ -130,6 +141,155 @@ func RegistrationRateLimiter(rps float64, burst int) echo.MiddlewareFunc {
 		},
 		DenyHandler: rateLimitDenyHandler,
 	})
+}
+
+// contextKeyAuthFailure marks a request that presented an admin credential
+// which did not match. FailedAuthLimiter reads it once the wrapped middleware
+// or handler has run.
+const contextKeyAuthFailure = "authFailure"
+
+// MarkAuthFailure records that this request presented an admin credential that
+// did not match, so a FailedAuthLimiter wrapping it spends one token of the
+// client's budget. AdminMiddleware marks a Bearer password that did not match,
+// and the session handler marks a wrong login password, which no middleware
+// can see because it arrives in the request body.
+//
+// A request that presented no credential at all is never marked. A signed-out
+// browser probing GET /api/v1/session sends nothing, and that is not a guess.
+func MarkAuthFailure(c echo.Context) {
+	c.Set(contextKeyAuthFailure, true)
+}
+
+// authFailureMarked reports whether MarkAuthFailure ran for this request.
+func authFailureMarked(c echo.Context) bool {
+	marked, _ := c.Get(contextKeyAuthFailure).(bool)
+	return marked
+}
+
+// FailedAuthLimiter holds one token bucket per client IP, spent only by a
+// failed admin authentication (kairos-io/kairos#5787).
+//
+// It cannot use echo's rate limiter store, which spends a token on every
+// request it sees. The budget here has to survive any amount of successful
+// admin traffic and shrink only on a credential that did not match, so asking
+// whether a client has budget left and spending that budget are two separate
+// steps, which the store's single Allow cannot express.
+type FailedAuthLimiter struct {
+	mu sync.Mutex
+	// buckets is nil when limiting is disabled.
+	buckets   map[string]*failureBucket
+	rps       rate.Limit
+	burst     int
+	lastSweep time.Time
+}
+
+// failureBucket is one client IP's budget, with the time a request last touched
+// it so an idle one can be evicted.
+type failureBucket struct {
+	limiter  *rate.Limiter
+	lastSeen time.Time
+}
+
+// NewFailedAuthLimiter returns a limiter that lets one IP present burst wrong
+// credentials at once and rps more per second after that (a non-positive burst
+// picks one, see defaultBurst). A non-positive rps disables limiting, so the
+// server can turn it off without special-casing the wiring.
+func NewFailedAuthLimiter(rps float64, burst int) *FailedAuthLimiter {
+	if rps <= 0 {
+		return &FailedAuthLimiter{}
+	}
+	if burst <= 0 {
+		burst = defaultBurst(rps, DefaultAdminAuthRateLimitBurst)
+	}
+	return &FailedAuthLimiter{
+		buckets: map[string]*failureBucket{},
+		rps:     rate.Limit(rps),
+		burst:   burst,
+	}
+}
+
+// Blocked reports whether key has spent its whole failure budget, so the next
+// request from it is refused before any credential is checked. It never spends
+// a token itself, so it costs a client nothing to be asked about.
+func (l *FailedAuthLimiter) Blocked(key string) bool {
+	if l == nil || l.buckets == nil || key == "" {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	b, ok := l.buckets[key]
+	if !ok {
+		return false
+	}
+	b.lastSeen = time.Now()
+	return b.limiter.Tokens() < 1
+}
+
+// Fail spends one token of key's budget, after a credential from it did not
+// match. The first failure from an address is what creates its bucket, so an
+// address that only ever authenticates correctly costs no memory.
+func (l *FailedAuthLimiter) Fail(key string) {
+	if l == nil || l.buckets == nil || key == "" {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.sweepLocked()
+	b, ok := l.buckets[key]
+	if !ok {
+		b = &failureBucket{limiter: rate.NewLimiter(l.rps, l.burst)}
+		l.buckets[key] = b
+	}
+	b.lastSeen = time.Now()
+	b.limiter.Allow()
+}
+
+// Middleware returns the middleware that refuses a client with no failure
+// budget left and spends a token for every credential that did not match. It
+// must run OUTSIDE the middleware or handler that checks the credential, so
+// register it on the group BEFORE that one: it reads the MarkAuthFailure flag
+// only after the inner handler has returned.
+//
+// The key is echo's RealIP, so it is whatever the server's IPExtractor says:
+// the TCP peer by default, or the X-Forwarded-For client when the request
+// comes through a configured trusted proxy. A client cannot pick its own key,
+// but several admins behind one NAT share it, so this is a brute-force speed
+// bump, not the access control. The admin password is.
+func (l *FailedAuthLimiter) Middleware() echo.MiddlewareFunc {
+	if l == nil || l.buckets == nil {
+		return passthrough
+	}
+	return func(next echo.HandlerFunc) echo.HandlerFunc {
+		return func(c echo.Context) error {
+			key := c.RealIP()
+			if l.Blocked(key) {
+				return rateLimitDenyHandler(c, key, nil)
+			}
+			err := next(c)
+			if authFailureMarked(c) {
+				l.Fail(key)
+			}
+			return err
+		}
+	}
+}
+
+// sweepLocked drops the buckets no request has touched for rateLimitExpiry, and
+// does so at most once per that interval, so a flood from many addresses does
+// not walk the whole map on every request. A bucket idle that long has
+// refilled completely, so dropping it gives the client nothing it did not
+// already have.
+func (l *FailedAuthLimiter) sweepLocked() {
+	now := time.Now()
+	if now.Sub(l.lastSweep) < rateLimitExpiry {
+		return
+	}
+	l.lastSweep = now
+	for key, b := range l.buckets {
+		if now.Sub(b.lastSeen) >= rateLimitExpiry {
+			delete(l.buckets, key)
+		}
+	}
 }
 
 // defaultBurst picks the burst for a limiter whose caller did not set one: the
