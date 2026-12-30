@@ -63,6 +63,10 @@ func Bootstrap(e *pluggable.Event) pluggable.EventResponse {
 
 	logger := loggerpkg.NewKairosLogger("provider", logLevel, false)
 
+	// Before anything looks at the sentinel, so that it also reaches a node an
+	// older release bootstrapped.
+	tightenEnvFiles(logger, "/")
+
 	for _, deprecated := range prvConfig.DeprecatedKeys() {
 		logger.Warnf("%s is deprecated and will stop being read, use %s instead",
 			deprecated.Key, deprecated.Replacement)
