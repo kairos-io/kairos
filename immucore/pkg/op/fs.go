@@ -190,9 +190,14 @@ func MountWithBaseOverlay(mountpoint, root, base string) MountOperation {
 			if err := internalUtils.CreateIfNotExists(rootMount); err != nil {
 				return fmt.Errorf("%w: %s: %w", constants.ErrMountTargetMissing, rootMount, err)
 			}
-			// Make sure workdir and/or upper exists
-			_ = os.MkdirAll(upperdir, os.ModePerm)
-			_ = os.MkdirAll(workdir, os.ModePerm)
+			// The merged directory shows the mode and the owner of upperdir, not
+			// those of the lowerdir. Create upperdir with the mode and the owner
+			// the image gave the directory, the same way a bind mount does, so
+			// that a path the image keeps at 0700 does not come up 0755.
+			// Errors are still ignored, as they were before: a failure here does
+			// not abort the mount.
+			_ = internalUtils.CreateBindStateDir(rootMount, upperdir)
+			_ = internalUtils.CreateBindStateDir(rootMount, workdir)
 			return nil
 		},
 	}

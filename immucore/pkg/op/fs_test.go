@@ -232,6 +232,19 @@ var _ = Describe("MountWithBaseOverlay", func() {
 		Expect(filepath.Join(root, "mnt")).To(BeADirectory())
 	})
 
+	It("creates the upperdir with the mode the lowerdir has in the image", func() {
+		lowerdir := filepath.Join(root, "mnt")
+		Expect(os.Mkdir(lowerdir, 0o700)).To(Succeed())
+		Expect(os.Chmod(lowerdir, 0o700)).To(Succeed())
+
+		operation := op.MountWithBaseOverlay("mnt", root, base)
+		Expect(operation.PrepareCallback()).ToNot(HaveOccurred())
+
+		info, err := os.Stat(filepath.Join(base, "mnt", ".overlay", "upper"))
+		Expect(err).ToNot(HaveOccurred())
+		Expect(info.Mode().Perm()).To(Equal(os.FileMode(0o700)))
+	})
+
 	It("reports ErrMountTargetMissing when the lowerdir cannot be created", func() {
 		if os.Geteuid() == 0 {
 			Skip("root bypasses directory write permissions")
