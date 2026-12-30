@@ -2,6 +2,7 @@ package phonehome
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -116,9 +117,16 @@ func persistentMountPoint(config *sdkConfig.Config) (string, error) {
 func DefaultCommandHandler(serverURL string, apiKey func() string, isAllowed func(string) bool, stop func(), systemConfig *sdkConfig.Config, phonehomeConfig ...*Config) CommandHandler {
 	retries, retryInterval := artifactDownloadRetrySettings(nil)
 	requireDigest := false
+	downloads := http.DefaultClient
+	var tlsErr error
 	if len(phonehomeConfig) > 0 {
 		retries, retryInterval = artifactDownloadRetrySettings(phonehomeConfig[0])
 		requireDigest = phonehomeConfig[0] != nil && phonehomeConfig[0].RequireDigest
+		var tlsCfg *tls.Config
+		tlsCfg, tlsErr = phonehomeConfig[0].tlsConfig()
+		if tlsCfg != nil {
+			downloads = newHTTPClient(tlsCfg, 0)
+		}
 	}
 
 	return func(cmd CommandData) (string, error) {
@@ -144,7 +152,10 @@ func DefaultCommandHandler(serverURL string, apiKey func() string, isAllowed fun
 					return "", err
 				}
 			}
-			return handleUpgrade(ctx, cmd, serverURL, apiKey(), systemConfig, retries, retryInterval, isAllowed)
+			if tlsErr != nil {
+				return "", tlsErr
+			}
+			return handleUpgrade(ctx, cmd, downloads, serverURL, apiKey(), systemConfig, retries, retryInterval, isAllowed)
 
 		case commandReset:
 			return handleReset(cmd, systemConfig)
@@ -233,7 +244,7 @@ func handleUnregister(stop func()) (string, error) {
 // It is consulted a second time here because an upgrade carrying an
 // `extensions` argument performs the work of the separately named `extension`
 // command, which is not one of the safe defaults.
-func handleUpgrade(ctx context.Context, cmd CommandData, serverURL string, apiKey string, systemConfig *sdkConfig.Config, retries int, retryInterval time.Duration, isAllowed func(string) bool) (string, error) {
+func handleUpgrade(ctx context.Context, cmd CommandData, client *http.Client, serverURL string, apiKey string, systemConfig *sdkConfig.Config, retries int, retryInterval time.Duration, isAllowed func(string) bool) (string, error) {
 	source := cmd.Args[argSource]
 	if source == "" {
 		return "", fmt.Errorf("upgrade requires 'source' arg")
@@ -263,7 +274,7 @@ func handleUpgrade(ctx context.Context, cmd CommandData, serverURL string, apiKe
 			return "", fmt.Errorf("invalid artifact id %q", artifactID)
 		}
 
-		tarPath, err := downloadArtifact(ctx, serverURL, apiKey, artifactID, systemConfig, retries, retryInterval)
+		tarPath, err := downloadArtifact(ctx, client, serverURL, apiKey, artifactID, systemConfig, retries, retryInterval)
 		if err != nil {
 			return "", err
 		}
@@ -323,7 +334,7 @@ func isRecoveryUpgrade(cmd CommandData) bool {
 	return cmd.Command == commandUpgradeRecovery || cmd.Args[argRecovery] == argTrue
 }
 
-func downloadArtifact(ctx context.Context, serverURL, apiKey, artifactID string, systemConfig *sdkConfig.Config, retries int, retryInterval time.Duration) (string, error) {
+func downloadArtifact(ctx context.Context, client *http.Client, serverURL, apiKey, artifactID string, systemConfig *sdkConfig.Config, retries int, retryInterval time.Duration) (string, error) {
 	// The node API key travels in the Authorization header, never in the query
 	// string: the server accepts a node credential from the header only, since a
 	// key in a URL leaks through access logs, proxies and Referer headers.
@@ -337,7 +348,7 @@ func downloadArtifact(ctx context.Context, serverURL, apiKey, artifactID string,
 	var finalErr error
 	backoff := retryInterval
 	for attempt := 1; attempt <= attempts; attempt++ {
-		tarPath, transient, err := downloadArtifactAttempt(ctx, imageURL, apiKey, artifactID, systemConfig)
+		tarPath, transient, err := downloadArtifactAttempt(ctx, client, imageURL, apiKey, artifactID, systemConfig)
 		if err == nil {
 			return tarPath, nil
 		}
@@ -369,7 +380,7 @@ func downloadArtifact(ctx context.Context, serverURL, apiKey, artifactID string,
 	return "", fmt.Errorf("downloading artifact image after %d attempts: %w", attempts, finalErr)
 }
 
-func downloadArtifactAttempt(ctx context.Context, imageURL, apiKey, artifactID string, systemConfig *sdkConfig.Config) (string, bool, error) {
+func downloadArtifactAttempt(ctx context.Context, client *http.Client, imageURL, apiKey, artifactID string, systemConfig *sdkConfig.Config) (string, bool, error) {
 	// serverURL is operator-configured via cloud-config, not user input.
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, imageURL, nil) //nosec G107 -- URL derived from operator cloud-config
 	if err != nil {
@@ -378,7 +389,7 @@ func downloadArtifactAttempt(ctx context.Context, imageURL, apiKey, artifactID s
 	if apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return "", false, ctx.Err()

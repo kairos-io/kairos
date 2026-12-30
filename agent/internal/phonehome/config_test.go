@@ -36,6 +36,7 @@ var _ = Describe("LoadFromCollector", func() {
 			"artifact_download_retries":        7,
 			"artifact_download_retry_interval": "2s",
 			"require_digest":                   true,
+			"ca_cert":                          "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
 		})
 
 		cfg, ok, err := phonehome.LoadFromCollector(c)
@@ -50,6 +51,7 @@ var _ = Describe("LoadFromCollector", func() {
 		Expect(cfg.ArtifactDownloadRetries).To(Equal(7))
 		Expect(cfg.ArtifactDownloadRetryInterval).To(Equal(2 * time.Second))
 		Expect(cfg.RequireDigest).To(BeTrue())
+		Expect(cfg.CACert).To(Equal("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"))
 	})
 
 	It("withholds the extension command from the default policy", func() {

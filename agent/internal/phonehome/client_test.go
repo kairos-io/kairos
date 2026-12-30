@@ -46,6 +46,16 @@ func (ms *mockServer) getWSToken() string {
 }
 
 func newMockServer(validToken string) *mockServer {
+	return startMockServer(validToken, httptest.NewServer)
+}
+
+// newTLSMockServer is newMockServer over HTTPS, with httptest's self-signed
+// certificate.
+func newTLSMockServer(validToken string) *mockServer {
+	return startMockServer(validToken, httptest.NewTLSServer)
+}
+
+func startMockServer(validToken string, start func(http.Handler) *httptest.Server) *mockServer {
 	ms := &mockServer{
 		wsConnected: make(chan struct{}, 1),
 		wsToken:     "test-api-key",
@@ -141,7 +151,7 @@ func newMockServer(validToken string) *mockServer {
 		}
 	})
 
-	ms.server = httptest.NewServer(mux)
+	ms.server = start(mux)
 	return ms
 }
 

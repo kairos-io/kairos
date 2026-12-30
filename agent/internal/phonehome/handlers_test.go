@@ -2,6 +2,7 @@ package phonehome
 
 import (
 	"context"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net/http"
@@ -142,7 +143,7 @@ var _ = Describe("artifact upgrade download", func() {
 		defer server.Close()
 
 		tarPath, err := downloadArtifact(
-			context.Background(), server.URL, "node-api-key", "artifact-123",
+			context.Background(), http.DefaultClient, server.URL, "node-api-key", "artifact-123",
 			newMountedConfig(), 0, time.Millisecond,
 		)
 
@@ -152,6 +153,42 @@ var _ = Describe("artifact upgrade download", func() {
 		// No query string at all, so the key cannot reach an access log.
 		Expect(requestURI).To(Equal("/api/v1/artifacts/artifact-123/image"))
 		Expect(os.ReadFile(tarPath)).To(Equal([]byte("artifact image")))
+	})
+
+	It("downloads through the pinned CA when phonehome.ca_cert is set", func() {
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte("artifact image"))
+		}))
+		defer server.Close()
+		caCert := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}))
+		tlsCfg, err := (&Config{URL: server.URL, CACert: caCert}).tlsConfig()
+		Expect(err).ToNot(HaveOccurred())
+
+		tarPath, err := downloadArtifact(
+			context.Background(), newHTTPClient(tlsCfg, 0), server.URL, "api-key", "artifact-123",
+			newMountedConfig(), 0, time.Millisecond,
+		)
+
+		Expect(err).ToNot(HaveOccurred())
+		defer func() { _ = os.Remove(tarPath) }()
+		Expect(os.ReadFile(tarPath)).To(Equal([]byte("artifact image")))
+	})
+
+	It("refuses an upgrade without contacting the server when phonehome.ca_cert is unusable", func() {
+		var requests atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			requests.Add(1)
+			_, _ = w.Write([]byte("artifact image"))
+		}))
+		defer server.Close()
+		cfg := &Config{URL: server.URL, CACert: "not a certificate"}
+		handler := DefaultCommandHandler(server.URL, func() string { return "api-key" },
+			func(string) bool { return true }, nil, newMountedConfig(), cfg)
+
+		_, err := handler(CommandData{ID: "c1", Command: commandUpgrade, Args: map[string]string{argSource: "artifact:artifact-123"}})
+
+		Expect(err).To(HaveOccurred())
+		Expect(requests.Load()).To(BeZero())
 	})
 
 	It("retries transient HTTP failures and succeeds", func() {
@@ -166,7 +203,7 @@ var _ = Describe("artifact upgrade download", func() {
 		defer server.Close()
 
 		tarPath, err := downloadArtifact(
-			context.Background(), server.URL, "api-key", "artifact-123",
+			context.Background(), http.DefaultClient, server.URL, "api-key", "artifact-123",
 			newMountedConfig(), 2, time.Millisecond,
 		)
 
@@ -189,7 +226,7 @@ var _ = Describe("artifact upgrade download", func() {
 		defer server.Close()
 
 		tarPath, err := downloadArtifact(
-			context.Background(), server.URL, "api-key", "artifact-123",
+			context.Background(), http.DefaultClient, server.URL, "api-key", "artifact-123",
 			newMountedConfig(), 1, time.Millisecond,
 		)
 
@@ -208,7 +245,7 @@ var _ = Describe("artifact upgrade download", func() {
 		defer server.Close()
 
 		_, err := downloadArtifact(
-			context.Background(), server.URL, "api-key", "artifact-123",
+			context.Background(), http.DefaultClient, server.URL, "api-key", "artifact-123",
 			newMountedConfig(), 2, time.Millisecond,
 		)
 
@@ -228,7 +265,7 @@ var _ = Describe("artifact upgrade download", func() {
 		defer server.Close()
 
 		_, err := downloadArtifact(
-			context.Background(), server.URL, "api-key", "artifact-123",
+			context.Background(), http.DefaultClient, server.URL, "api-key", "artifact-123",
 			newMountedConfig(), 5, time.Millisecond,
 		)
 
