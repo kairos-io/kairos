@@ -59,8 +59,7 @@ var BuildUKICmd = cli.Command{
 		},
 		&cli.StringFlag{
 			Name:  "boot-branding",
-			Value: "Kairos",
-			Usage: "Boot title branding",
+			Usage: "Boot title branding. Defaults to KAIROS_BOOT_NAME (or GRUB_ENTRY_NAME) from the image's /etc/kairos-release or /etc/os-release, else Kairos",
 		},
 		&cli.BoolFlag{
 			Name:  "include-version-in-config",

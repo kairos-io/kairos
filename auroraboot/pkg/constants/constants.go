@@ -32,6 +32,10 @@ var Eltorito []byte
 //go:embed boot_hybrid.img
 var BootHybrid []byte
 
+// DefaultBootName is the name the boot menus carry when neither the command
+// line nor the image sets one.
+const DefaultBootName = "Kairos"
+
 // GrubLiveBiosCfg is the livecd config for BIOS boot
 //
 //go:embed grub_live_bios.cfg

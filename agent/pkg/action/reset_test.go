@@ -450,6 +450,8 @@ var _ = Describe("Reset action tests", func() {
 				})
 			})
 			It("Fails to set the default grub entry", func() {
+				// The spec leaves the name empty, so a failure needs one to write
+				spec.GrubDefEntry = "Kairos"
 				// Make the grub env file a directory so writing the default entry fails
 				Expect(fsutils.MkdirAll(fs, filepath.Join(spec.Partitions.State.MountPoint, constants.GrubOEMEnv), constants.DirPerm)).ToNot(HaveOccurred())
 				Expect(reset.Run()).NotTo(BeNil())

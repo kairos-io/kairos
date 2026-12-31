@@ -204,6 +204,19 @@ var _ = Describe("UEFI boot entry", Label("efibootentry"), func() {
 			Expect(fs.WriteFile("/img/etc/kairos-release", []byte("GRUB_ENTRY_NAME=\"Isotope\"\n"), 0o644)).To(Succeed())
 			Expect(efiBootEntryName(cfg, "/img", "")).To(Equal("Isotope"))
 		})
+		It("prefers KAIROS_BOOT_NAME over GRUB_ENTRY_NAME", func() {
+			Expect(fs.Mkdir("/img", 0o755)).To(Succeed())
+			Expect(fs.Mkdir("/img/etc", 0o755)).To(Succeed())
+			Expect(fs.WriteFile("/img/etc/kairos-release", []byte("GRUB_ENTRY_NAME=\"Old\"\nKAIROS_BOOT_NAME=\"New\"\n"), 0o644)).To(Succeed())
+			Expect(efiBootEntryName(cfg, "/img", "")).To(Equal("New"))
+		})
+		It("reads the name from os-release when kairos-release has none", func() {
+			Expect(fs.Mkdir("/img", 0o755)).To(Succeed())
+			Expect(fs.Mkdir("/img/etc", 0o755)).To(Succeed())
+			Expect(fs.WriteFile("/img/etc/kairos-release", []byte("KAIROS_FLAVOR=hadron\n"), 0o644)).To(Succeed())
+			Expect(fs.WriteFile("/img/etc/os-release", []byte("KAIROS_BOOT_NAME=FromOS\n"), 0o644)).To(Succeed())
+			Expect(efiBootEntryName(cfg, "/img", "")).To(Equal("FromOS"))
+		})
 		It("falls back to the default GRUB entry name", func() {
 			Expect(efiBootEntryName(cfg, "/img", "")).To(Equal(cnst.GrubDefEntry))
 		})

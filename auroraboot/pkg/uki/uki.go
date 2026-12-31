@@ -35,8 +35,10 @@ import (
 	sdkImages "github.com/kairos-io/kairos/v4/sdk/types/images"
 	installtypes "github.com/kairos-io/kairos/v4/sdk/types/install"
 	"github.com/kairos-io/kairos/v4/sdk/types/logger"
+	sdkutils "github.com/kairos-io/kairos/v4/sdk/utils"
 	imageutils "github.com/kairos-io/kairos/v4/sdk/utils/image"
 	"github.com/klauspost/compress/zstd"
+	"github.com/spf13/viper"
 	"github.com/u-root/u-root/pkg/cpio"
 	"golang.org/x/exp/maps"
 	"gopkg.in/yaml.v3"
@@ -86,7 +88,8 @@ type Options struct {
 	OverlayISO string
 
 	// BootBranding is the title string used for the systemd-boot entries.
-	// Defaults to "Kairos" when empty.
+	// When empty, the name the image sets (KAIROS_BOOT_NAME, else
+	// GRUB_ENTRY_NAME) is used, else "Kairos".
 	BootBranding string
 
 	// IncludeVersionInConfig adds the OS version to each .conf file.
@@ -244,10 +247,6 @@ func Build(opts Options) (err error) {
 	if outputDir == "" {
 		outputDir = "."
 	}
-	bootBranding := opts.BootBranding
-	if bootBranding == "" {
-		bootBranding = "Kairos"
-	}
 	secureBootEnroll := opts.SecureBootEnroll
 	if secureBootEnroll == "" {
 		secureBootEnroll = "if-safe"
@@ -291,6 +290,11 @@ func Build(opts Options) (err error) {
 			return fmt.Errorf("error copying overlay image: %s", err)
 		}
 	}
+
+	// Only now is the image's name readable. An explicit --boot-branding wins.
+	bootBranding := resolveBootBranding(opts.BootBranding, sourceDir)
+	// utils.GetUkiCmdline and utils.GetUkiSingleCmdlines read the title from here.
+	viper.Set("boot-branding", bootBranding)
 
 	kairosVersion, err := findKairosVersion(sourceDir)
 	if err != nil {
@@ -529,12 +533,25 @@ func (o Options) validate() error {
 	return nil
 }
 
+// resolveBootBranding returns the title of the boot entries: the explicit
+// --boot-branding, else the name the image under rootfs sets, else Kairos.
+func resolveBootBranding(explicit, rootfs string) string {
+	if explicit != "" {
+		return explicit
+	}
+	if name := sdkutils.BootName(rootfs); name != "" {
+		return name
+	}
+	return constants.DefaultBootName
+}
+
 // validateEntryFileNames rejects boot entries that would be written to the
 // same EFI file, as the later one would silently replace the earlier one.
 func (o Options) validateEntryFileNames() error {
+	// Only the file names matter here, and they do not depend on the title.
 	bootBranding := o.BootBranding
 	if bootBranding == "" {
-		bootBranding = "Kairos"
+		bootBranding = constants.DefaultBootName
 	}
 	entries := append(
 		getUkiCmdline(constants.UkiCmdline, o.ExtendCmdline, bootBranding, o.ExtraCmdlines, o.CmdLinesV2),

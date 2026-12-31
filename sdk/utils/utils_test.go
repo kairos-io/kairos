@@ -325,3 +325,39 @@ func TestOSReleaseWithoutFileFallsBackToOSRelease(t *testing.T) {
 		t.Fatalf("want KeyNotFoundErr, got %v", err)
 	}
 }
+
+func TestBootName(t *testing.T) {
+	tests := []struct {
+		name  string
+		files map[string]string
+		want  string
+	}{
+		{"KAIROS_BOOT_NAME in kairos-release", map[string]string{"kairos-release": "KAIROS_BOOT_NAME=\"A\"\n"}, "A"},
+		{"GRUB_ENTRY_NAME in kairos-release", map[string]string{"kairos-release": "GRUB_ENTRY_NAME=\"B\"\n"}, "B"},
+		{"KAIROS_BOOT_NAME in os-release", map[string]string{"os-release": "KAIROS_BOOT_NAME=C\n"}, "C"},
+		{"GRUB_ENTRY_NAME in os-release", map[string]string{"os-release": "GRUB_ENTRY_NAME=D\n"}, "D"},
+		{"KAIROS_BOOT_NAME wins over GRUB_ENTRY_NAME", map[string]string{"kairos-release": "GRUB_ENTRY_NAME=old\nKAIROS_BOOT_NAME=new\n"}, "new"},
+		{"kairos-release wins over os-release", map[string]string{"kairos-release": "GRUB_ENTRY_NAME=k\n", "os-release": "KAIROS_BOOT_NAME=o\n"}, "k"},
+		{"kairos-release without either key falls through to os-release", map[string]string{"kairos-release": "KAIROS_FLAVOR=hadron\n", "os-release": "GRUB_ENTRY_NAME=o\n"}, "o"},
+		{"an empty value falls through", map[string]string{"kairos-release": "KAIROS_BOOT_NAME=\"\"\nGRUB_ENTRY_NAME=g\n"}, "g"},
+		{"nothing set", map[string]string{"kairos-release": "KAIROS_FLAVOR=hadron\n", "os-release": "ID=hadron\n"}, ""},
+		{"no files", nil, ""},
+		{"quote, newline and spaces are cleaned", map[string]string{"kairos-release": "GRUB_ENTRY_NAME=\"  My\\\"OS\\nX  \"\n"}, "MyOSX"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(root, "etc"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			for f, c := range tt.files {
+				if err := os.WriteFile(filepath.Join(root, "etc", f), []byte(c), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := BootName(root); got != tt.want {
+				t.Errorf("BootName = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}

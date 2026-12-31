@@ -195,6 +195,26 @@ var _ = Describe("Utils", Label("utils"), func() {
 			viper.Set("single-efi-cmdline", []string{})
 		})
 
+		// build-uki stores the name it resolved from the flag or the image
+		// under boot-branding; without one the title is Kairos.
+		It("titles every entry with boot-branding, Kairos when it is empty", func() {
+			viper.Set("extra-cmdline", []string{"key=value"})
+			viper.Set("single-efi-cmdline", []string{"Debug: a=b", "c=d"})
+			defer viper.Set("boot-branding", "")
+
+			titles := func() []string {
+				var out []string
+				for _, e := range append(utils.GetUkiCmdline(), utils.GetUkiSingleCmdlines(sdkLogger.NewNullLogger())...) {
+					out = append(out, e.Title)
+				}
+				return out
+			}
+			viper.Set("boot-branding", "MyOS")
+			Expect(titles()).To(Equal([]string{"MyOS", "MyOS", "MyOS (Debug)", "MyOS"}))
+			viper.Set("boot-branding", "")
+			Expect(titles()).To(Equal([]string{"Kairos", "Kairos", "Kairos (Debug)", "Kairos"}))
+		})
+
 		It("returns the default cmdline", func() {
 			entries := utils.GetUkiCmdline()
 			Expect(entries[0].Cmdline).To(Equal(defaultCmdline))
