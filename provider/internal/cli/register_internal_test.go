@@ -93,6 +93,53 @@ var _ = Describe("register", func() {
 
 		Expect(register("fatal", "", writeConfig(), "", false, false, time.Minute)).To(Succeed())
 	})
+
+	Describe("positional argument", func() {
+		var (
+			sent     bool
+			gotToken string
+		)
+
+		BeforeEach(func() {
+			sent = false
+			gotToken = ""
+			orig := sendPayload
+			sendPayload = func(_ context.Context, _ interface{}, opts ...nodepair.PairOption) error {
+				sent = true
+				c := &nodepair.PairConfig{}
+				// Appended last so it replaces the QR reader and records
+				// the token register handed over without decoding it.
+				opts = append(opts, nodepair.WithReader(func(s string) string {
+					gotToken = s
+					return s
+				}))
+				return c.Apply(opts...)
+			}
+			DeferCleanup(func() { sendPayload = orig })
+		})
+
+		It("passes an argument that is not a file to the pairing as the token", func() {
+			token := "b3RwOgogIGRodDoKICAgIGludGVydmFsOiA5MjIz"
+			Expect(register("fatal", token, writeConfig(), "", false, false, time.Minute)).To(Succeed())
+			Expect(sent).To(BeTrue())
+			Expect(gotToken).To(Equal(token))
+		})
+
+		It("passes an existing image file to the pairing", func() {
+			image := filepath.Join(GinkgoT().TempDir(), "qr.png")
+			Expect(os.WriteFile(image, []byte("png"), 0o600)).To(Succeed())
+
+			Expect(register("fatal", image, writeConfig(), "", false, false, time.Minute)).To(Succeed())
+			Expect(sent).To(BeTrue())
+			Expect(gotToken).To(Equal(image))
+		})
+
+		It("refuses a directory before sending anything", func() {
+			err := register("fatal", GinkgoT().TempDir(), writeConfig(), "", false, false, time.Minute)
+			Expect(err).To(MatchError(ContainSubstring("cannot register with a directory")))
+			Expect(sent).To(BeFalse())
+		})
+	})
 })
 
 // The default is what ends the hang for a user who passes no --timeout, so it
