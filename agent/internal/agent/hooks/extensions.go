@@ -10,11 +10,14 @@ import (
 
 	"github.com/kairos-io/kairos/v4/agent/pkg/constants"
 	installer "github.com/kairos-io/kairos/v4/agent/pkg/extensions"
+	v1 "github.com/kairos-io/kairos/v4/agent/pkg/implementations/spec"
+	internalutils "github.com/kairos-io/kairos/v4/agent/pkg/utils"
 	fsutils "github.com/kairos-io/kairos/v4/agent/pkg/utils/fs"
 	"github.com/kairos-io/kairos/v4/sdk/machine"
 	sdkConfig "github.com/kairos-io/kairos/v4/sdk/types/config"
 	extensiontypes "github.com/kairos-io/kairos/v4/sdk/types/extensions"
 	sdkSpec "github.com/kairos-io/kairos/v4/sdk/types/spec"
+	"github.com/kairos-io/kairos/v4/sdk/utils"
 	"github.com/mudler/yip/pkg/schema"
 )
 
@@ -136,7 +139,70 @@ func (ExtensionsPostInstall) Run(c sdkConfig.Config, _ sdkSpec.Spec) error {
 	}
 	c.Logger.Logger.Info().Int("declared", len(declared)).Int("on_media", len(onMedia)).Msg("Running ExtensionsPostInstall hook")
 
-	// BundlePostInstall may have left these mounted; start from a known state.
+	if err := installOnPersistent(c, declared, true); err != nil {
+		return err
+	}
+
+	c.Logger.Logger.Info().Msg("Finish ExtensionsPostInstall hook")
+	return nil
+}
+
+// ExtensionsPostReset installs the extensions declared under
+// install.extensions again after a reset formatted the persistent partition,
+// which is where ExtensionsPostInstall put them.
+//
+// Only the GRUB reset runs it: under UKI the extensions live in the EFI
+// partition, which a reset does not format. There is no live media on a
+// reset, so only the declared extensions are installed.
+//
+// A failure is logged and the reset still succeeds, the same contract the
+// install follows, unless fail_on_bundles_errors is set or the declaration
+// could not be read at all.
+type ExtensionsPostReset struct{}
+
+func (ExtensionsPostReset) Run(c sdkConfig.Config, spec sdkSpec.Spec) error {
+	reset, ok := spec.(*v1.ResetSpec)
+	if !ok || reset == nil || !reset.FormatPersistent || internalutils.IsUki() {
+		return nil
+	}
+
+	err := installDeclaredAfterReset(c)
+	if err != nil {
+		c.Logger.Logger.Warn().Err(err).Msg("could not install the declared extensions after the reset")
+		if c.FailOnBundleErrors || IsInvalidDeclaration(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+func installDeclaredAfterReset(c sdkConfig.Config) error {
+	declared, err := DeclaredExtensions(c)
+	if err != nil {
+		return err
+	}
+	if len(declared) == 0 {
+		return nil
+	}
+	c.Logger.Logger.Info().Int("declared", len(declared)).Msg("Running ExtensionsPostReset hook")
+
+	// The reset may have just encrypted and unlocked persistent again, so
+	// let udev settle on the mapper before resolving the label.
+	_, _ = utils.SH("udevadm trigger --type=all || udevadm trigger")
+
+	if err := installOnPersistent(c, declared, false); err != nil {
+		return err
+	}
+
+	c.Logger.Logger.Info().Msg("Finish ExtensionsPostReset hook")
+	return nil
+}
+
+// installOnPersistent mounts the persistent partition at /usr/local, installs
+// declared into PersistentExtensionsDir, optionally stages the extensions on
+// the live media next to them, and enables everything for boot.
+func installOnPersistent(c sdkConfig.Config, declared extensiontypes.Extensions, stageLiveMedia bool) error {
+	// An earlier hook may have left these mounted; start from a known state.
 	_ = machine.Umount(constants.PersistentDir) //nolint:errcheck
 
 	if err := machine.Mount(constants.PersistentLabel, constants.UsrLocalPath); err != nil {
@@ -155,16 +221,14 @@ func (ExtensionsPostInstall) Run(c sdkConfig.Config, _ sdkSpec.Spec) error {
 	if err != nil {
 		return err
 	}
-	staged, err := StageLiveMediaExtensions(c, installed, PersistentExtensionsDir)
-	if err != nil {
-		return fmt.Errorf("staging the extensions on the live media: %w", err)
+	if stageLiveMedia {
+		staged, err := StageLiveMediaExtensions(c, installed, PersistentExtensionsDir)
+		if err != nil {
+			return fmt.Errorf("staging the extensions on the live media: %w", err)
+		}
+		installed = append(installed, staged...)
 	}
-	if err := EnableExtensionsForBoot(c, PersistentExtensionsDir, append(installed, staged...)); err != nil {
-		return err
-	}
-
-	c.Logger.Logger.Info().Msg("Finish ExtensionsPostInstall hook")
-	return nil
+	return EnableExtensionsForBoot(c, PersistentExtensionsDir, installed)
 }
 
 // BootStatesEnabledOnInstall are the boot states an extension declared under
