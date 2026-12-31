@@ -9,14 +9,6 @@ import (
 	sdkImages "github.com/kairos-io/kairos/v4/sdk/types/images"
 )
 
-// SetPartLabelDevice replaces the /dev/disk/by-partlabel lookup used by
-// PartitionAndFormatDevice and returns a restorer for the host lookup.
-func SetPartLabelDevice(fn func(name string) (string, error)) func() {
-	prev := partLabelDevice
-	partLabelDevice = fn
-	return func() { partLabelDevice = prev }
-}
-
 // SetIsDeviceMapper replaces the device-mapper detection used by
 // PartitionAndFormatDevice and returns a restorer.
 func SetIsDeviceMapper(fn func(device string) bool) func() {

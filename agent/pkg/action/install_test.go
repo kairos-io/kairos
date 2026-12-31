@@ -25,9 +25,11 @@ import (
 	"strings"
 
 	fileBackend "github.com/diskfs/go-diskfs/backend/file"
+	"github.com/diskfs/go-diskfs/partition/gpt"
 	"github.com/kairos-io/kairos/v4/agent/pkg/action"
 	agentConfig "github.com/kairos-io/kairos/v4/agent/pkg/config"
 	"github.com/kairos-io/kairos/v4/agent/pkg/constants"
+	"github.com/kairos-io/kairos/v4/agent/pkg/elemental"
 	v1 "github.com/kairos-io/kairos/v4/agent/pkg/implementations/spec"
 	fsutils "github.com/kairos-io/kairos/v4/agent/pkg/utils/fs"
 	v1mock "github.com/kairos-io/kairos/v4/agent/tests/mocks"
@@ -103,8 +105,15 @@ var _ = Describe("Install action tests", func() {
 		var err error
 		var spec *v1.InstallSpec
 		var installer *action.InstallAction
+		var prevPartitionDevice func(disk string, part *gpt.Partition) (string, error)
 
 		BeforeEach(func() {
+			// The target is an image file, so the host has no partition
+			// devices for it.
+			prevPartitionDevice = elemental.PartitionDevice
+			elemental.PartitionDevice = func(_ string, part *gpt.Partition) (string, error) {
+				return "/dev/" + part.Name, nil
+			}
 			tmpdir, err = os.MkdirTemp("", "install-*")
 			Expect(err).Should(BeNil())
 			device = filepath.Join(tmpdir, "test.img")
@@ -225,6 +234,7 @@ var _ = Describe("Install action tests", func() {
 			Expect(os.RemoveAll(device)).ToNot(HaveOccurred())
 			ghwTest.Clean()
 			Expect(os.RemoveAll(tmpdir)).ToNot(HaveOccurred())
+			elemental.PartitionDevice = prevPartitionDevice
 		})
 
 		It("Records a valid sha256 next to every image and the policy when create is on", Label("imagesum"), func() {
