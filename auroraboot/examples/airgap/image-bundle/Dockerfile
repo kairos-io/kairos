@@ -1,6 +1,6 @@
-FROM alpine as build
+FROM alpine AS build
 WORKDIR /build
-RUN wget https://github.com/k3s-io/k3s/releases/download/v1.23.16%2Bk3s1/k3s-airgap-images-amd64.tar.gz
+RUN wget https://github.com/k3s-io/k3s/releases/download/v1.37.3%2Bk3s1/k3s-airgap-images-amd64.tar.gz
 
 FROM scratch
 COPY ./run.sh /
