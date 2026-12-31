@@ -21,8 +21,8 @@ import (
 	"github.com/twpayne/go-vfs/v5"
 )
 
-// These specs run on the real file system under a temporary directory, because
-// the entry upgrade copies files with the os package.
+// These specs run on the OS filesystem under a temporary directory. The specs
+// in upgrade_test.go cover the same upgrade on a virtual one.
 var _ = Describe("Uki recovery and single entry upgrade", func() {
 	var (
 		efiDir   string
