@@ -139,11 +139,18 @@ func readESPPartition(sysBlock, dev string) (espPartition, error) {
 	if err != nil {
 		return p, fmt.Errorf("%s has no sysfs entry: %w", dev, err)
 	}
+	diskName := filepath.Base(filepath.Dir(sysPart))
 	num, err := readSysUint(filepath.Join(sysPart, "partition"), 32)
+	onDM := false
+	if errors.Is(err, os.ErrNotExist) {
+		diskName, num, onDM = kpartxPartition(sysPart)
+		if onDM {
+			err = nil
+		}
+	}
 	if err != nil {
 		return p, fmt.Errorf("%s is not a partition: %w", dev, err)
 	}
-	diskName := filepath.Base(filepath.Dir(sysPart))
 	lbs, err := readSysUint(filepath.Join(sysBlock, diskName, "queue", "logical_block_size"), 32)
 	if err != nil || lbs == 0 {
 		lbs = 512
@@ -163,11 +170,47 @@ func readESPPartition(sysBlock, dev string) (espPartition, error) {
 	p.startLBA, p.sizeLBA, p.signature = first, last-first+1, unique
 
 	// sysfs counts in 512-byte sectors whatever the block size. The GPT is
-	// the source of truth; this only catches reading the wrong disk.
+	// the source of truth; this only catches reading the wrong disk. A map has
+	// no start in sysfs, so its size is compared instead.
+	if onDM {
+		size, err := readSysUint(filepath.Join(sysPart, "size"), 64)
+		if err != nil {
+			return p, fmt.Errorf("%s: %w", dev, err)
+		}
+		if size*512 != p.sizeLBA*lbs {
+			return p, fmt.Errorf("%s: the GPT gives partition %d %d blocks, the kernel %d sectors", p.disk, p.number, p.sizeLBA, size)
+		}
+		return p, nil
+	}
 	if start, err := readSysUint(filepath.Join(sysPart, "start"), 64); err == nil && start*512 != p.startLBA*lbs {
 		return p, fmt.Errorf("%s: the GPT puts partition %d at LBA %d, the kernel at sector %d", p.disk, p.number, p.startLBA, start)
 	}
 	return p, nil
+}
+
+// kpartxPartition returns the disk and the partition number of a partition
+// kpartx created. The kernel does not scan a device-mapper disk (a multipath
+// map) for partitions, so kpartx makes each one a map of its own on top of the
+// disk and gives it the uuid "part<number>-<uuid of the disk>". ok is false for
+// any other device, such as a logical or an encrypted volume.
+func kpartxPartition(sysPart string) (disk string, num uint64, ok bool) {
+	uuid, err := os.ReadFile(filepath.Join(sysPart, "dm", "uuid"))
+	if err != nil {
+		return "", 0, false
+	}
+	prefix, _, found := strings.Cut(string(uuid), "-")
+	digits, isPart := strings.CutPrefix(prefix, "part")
+	if !found || !isPart {
+		return "", 0, false
+	}
+	if num, err = strconv.ParseUint(digits, 10, 32); err != nil {
+		return "", 0, false
+	}
+	slaves, err := os.ReadDir(filepath.Join(sysPart, "slaves"))
+	if err != nil || len(slaves) != 1 {
+		return "", 0, false
+	}
+	return slaves[0].Name(), num, true
 }
 
 // readSysUint parses a sysfs integer, rejecting values wider than bitSize.

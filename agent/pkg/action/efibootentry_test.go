@@ -3,6 +3,7 @@ package action
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"os"
 	"path/filepath"
 
@@ -86,6 +87,37 @@ func (f efiBootFixture) run() string {
 	var out bytes.Buffer
 	ExpectWithOffset(1, WriteEFIBootEntry(f.paths, f.esp, fixLoader, "Kairos", &out)).To(Succeed())
 	return out.String()
+}
+
+// onMultipath turns the fixture's disk into a multipath map, dm-0, whose
+// partitions are the maps kpartx creates: they live next to the disk in sysfs,
+// not under it, and have no "partition" or "start" file. dmUUID is the uuid of
+// the ESP's map and sectors its size in 512-byte sectors.
+func (f *efiBootFixture) onMultipath(dmUUID string, sectors uint64) {
+	dev := filepath.Dir(f.esp)
+	root := filepath.Dir(dev)
+	ExpectWithOffset(1, os.Rename(filepath.Join(dev, "vda"), filepath.Join(dev, "dm-0"))).To(Succeed())
+	ExpectWithOffset(1, os.Rename(f.esp, filepath.Join(dev, "dm-1"))).To(Succeed())
+	ExpectWithOffset(1, os.MkdirAll(filepath.Join(dev, "mapper"), 0o755)).To(Succeed())
+	f.esp = filepath.Join(dev, "mapper", "mpatha-part1")
+	ExpectWithOffset(1, os.Symlink("../dm-1", f.esp)).To(Succeed())
+
+	virtual := filepath.Join(root, "sys", "devices", "virtual", "block")
+	for p, content := range map[string]string{
+		"dm-0/queue/logical_block_size": "512\n",
+		"dm-0/dm/uuid":                  "mpath-35000c500a1b2c3d4\n",
+		"dm-1/dm/uuid":                  dmUUID + "\n",
+		"dm-1/size":                     fmt.Sprintf("%d\n", sectors),
+	} {
+		p = filepath.Join(virtual, p)
+		ExpectWithOffset(1, os.MkdirAll(filepath.Dir(p), 0o755)).To(Succeed())
+		ExpectWithOffset(1, os.WriteFile(p, []byte(content), 0o644)).To(Succeed())
+	}
+	ExpectWithOffset(1, os.MkdirAll(filepath.Join(virtual, "dm-1", "slaves"), 0o755)).To(Succeed())
+	ExpectWithOffset(1, os.Symlink("../../dm-0", filepath.Join(virtual, "dm-1", "slaves", "dm-0"))).To(Succeed())
+	for _, d := range []string{"dm-0", "dm-1"} {
+		ExpectWithOffset(1, os.Symlink(filepath.Join(virtual, d), filepath.Join(f.paths.SysBlock, d))).To(Succeed())
+	}
 }
 
 // otherOption is a load option for a partition this fixture's disk does not
@@ -172,6 +204,33 @@ var _ = Describe("UEFI boot entry", Label("efibootentry"), func() {
 		ents, _ := os.ReadDir(f.paths.EFIVars)
 		Expect(ents).To(BeEmpty())
 	})
+
+	It("writes the same entry for an ESP on a multipath disk", func() {
+		plain := newEFIBootFixture()
+		plain.run()
+		want, err := readEFIVar(plain.paths.EFIVars, "Boot0000")
+		Expect(err).ToNot(HaveOccurred())
+
+		f := newEFIBootFixture()
+		f.onMultipath("part1-mpath-35000c500a1b2c3d4", fixSizeLBA)
+		Expect(f.run()).To(ContainSubstring("dm-0 partition 1"))
+		Expect(readEFIVar(f.paths.EFIVars, "Boot0000")).To(Equal(want))
+		Expect(f.order()).To(Equal([]uint16{0}))
+	})
+
+	DescribeTable("writes nothing for a device-mapper device that is not the GPT partition",
+		func(dmUUID string, sectors int, message string) {
+			f := newEFIBootFixture()
+			f.onMultipath(dmUUID, uint64(sectors))
+			err := WriteEFIBootEntry(f.paths, f.esp, fixLoader, "Kairos", &bytes.Buffer{})
+			Expect(err).To(MatchError(ContainSubstring(message)))
+			Expect(os.ReadDir(f.paths.EFIVars)).To(BeEmpty())
+		},
+		Entry("a logical volume", "LVM-abcdef", fixSizeLBA, "is not a partition"),
+		Entry("an encrypted volume", "CRYPT-LUKS2-abcdef-esp", fixSizeLBA, "is not a partition"),
+		Entry("a partition the GPT does not have", "part2-mpath-35000c500a1b2c3d4", fixSizeLBA, "GPT entry 2 is empty"),
+		Entry("a map that no longer matches the GPT", "part1-mpath-35000c500a1b2c3d4", fixSizeLBA-1, "the GPT gives partition 1"),
+	)
 
 	It("formats a GPT GUID the way udev names it", func() {
 		g := [16]byte{0x82, 0x2e, 0x44, 0x81, 0xb6, 0x66, 0xd2, 0x5e, 0x96, 0x1b, 0x76, 0x65, 0xf5, 0x12, 0xbe, 0x2e}
