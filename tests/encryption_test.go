@@ -499,7 +499,7 @@ kcrypt:
 		When("the certificate is pinned on the configuration", Label("encryption-remote-https-pinned"), func() {
 			BeforeEach(func() {
 				cert := getChallengerServerCert()
-				kcryptConfig := createConfigWithCert(fmt.Sprintf("https://%s", os.Getenv("KMS_ADDRESS")), cert)
+				kcryptConfig := createConfigWithCert(fmt.Sprintf("https://%s", kmsHTTPSAddress()), cert)
 				kcryptConfigBytes, err := yaml.Marshal(kcryptConfig)
 				Expect(err).ToNot(HaveOccurred())
 				config = fmt.Sprintf(`#cloud-config
@@ -564,7 +564,7 @@ kcrypt:
     nv_index: ""
     c_index: ""
     tpm_device: ""
-`, os.Getenv("KMS_ADDRESS"))
+`, kmsHTTPSAddress())
 			})
 
 			It("fails to talk to the server", func() {
@@ -594,6 +594,16 @@ func kubectlApplyYaml(yamlData string) {
 	cmd := exec.Command("kubectl", "apply", "-f", yamlFile.Name())
 	out, err := cmd.CombinedOutput()
 	Expect(err).ToNot(HaveOccurred(), string(out))
+}
+
+// kmsHTTPSAddress is where the challenger answers HTTPS. encryption-tests.sh
+// publishes it on host port 443 when that port is free and on another one
+// otherwise, and sets KMS_HTTPS_ADDRESS to host:port in that case.
+func kmsHTTPSAddress() string {
+	if addr := os.Getenv("KMS_HTTPS_ADDRESS"); addr != "" {
+		return addr
+	}
+	return os.Getenv("KMS_ADDRESS")
 }
 
 func getChallengerServerCert() string {
