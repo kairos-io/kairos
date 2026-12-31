@@ -1,0 +1,45 @@
+# Older Kairos images on the SUSE family persisted /usr/share/pki/trust, or its
+# anchors directory, as a bind mount whose source lives on the persistent
+# partition under /usr/local/.state. That bind was dropped (kairos-io/kairos#4747),
+# and the anchor directory the SUSE tools read from now is /etc/pki/trust/anchors,
+# which 00_rootfs.yaml persists. A machine upgraded from the old layout still has
+# its own certificates in the old source directories, where nothing reads them
+# any more.
+#
+# This stage copies them over once, so an operator does not have to find them
+# by hand after the upgrade. It never overwrites a file that is already in
+# /etc/pki/trust/anchors, never touches the old directories, and only runs
+# update-ca-certificates when it copied something. 01_ca_anchors.yaml re-extracts
+# the bundle on every boot from the same directory, so a copy made here is also
+# picked up there on the next boot.
+#
+# The whole stage is skipped unless the system is SUSE family (ID or ID_LIKE in
+# /etc/os-release contains "suse", which covers Leap, Tumbleweed, MicroOS and
+# SLES) and one of the old source directories exists. The bind must also be gone:
+# a live mount on /usr/share/pki/trust/anchors is a different problem and is left
+# alone. Other distributions never match the first test, and a machine that never
+# had the old layout never matches the second.
+name: "Migrate certificates from the old SUSE pki trust binds"
+stages:
+  boot:
+    - name: "Migrate certs from the old /usr/share/pki/trust persistent binds"
+      if: >-
+        grep -qiE '^(ID|ID_LIKE)=.*suse' /etc/os-release &&
+        { [ -d /usr/local/.state/usr-share-pki-trust-anchors.bind ] ||
+        [ -d /usr/local/.state/usr-share-pki-trust.bind/anchors ]; } &&
+        ! mountpoint -q /usr/share/pki/trust/anchors
+      commands:
+        - |
+          S=/usr/local/.state
+          moved=0
+          mkdir -p /etc/pki/trust/anchors
+          for d in "$S/usr-share-pki-trust-anchors.bind" "$S/usr-share-pki-trust.bind/anchors"; do
+            [ -d "$d" ] || continue
+            for f in "$d"/*; do
+              [ -f "$f" ] || continue
+              [ -e "/etc/pki/trust/anchors/$(basename "$f")" ] && continue
+              cp -p "$f" /etc/pki/trust/anchors/ && moved=1
+            done
+          done
+          [ "$moved" = 1 ] && update-ca-certificates
+          exit 0
