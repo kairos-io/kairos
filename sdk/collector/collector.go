@@ -36,6 +36,10 @@ var ErrCmdlineTokensSkipped = errors.New("skipped cmdline tokens")
 // node gives up and boots without the remote config.
 const configURLAttempts = 3
 
+// maxConfigURLDepth is how many config_url hops one chain may fetch before
+// the rest of the chain is skipped.
+const maxConfigURLDepth = 10
+
 // warnOut is where the collector writes its non-fatal warnings. It is stderr
 // rather than stdout because the kcrypt discovery plugin speaks JSON over
 // stdout, and it is a package var so tests can capture what was written.
@@ -92,7 +96,8 @@ type Config struct {
 	Sources []string
 	Values  ConfigValues
 	// UnmergedConfigURLs lists the config_url values whose remote config
-	// could not be fetched or had no valid header, so Values lacks them.
+	// could not be fetched, had no valid header or was past
+	// maxConfigURLDepth, so Values lacks them.
 	UnmergedConfigURLs []string
 }
 
@@ -107,7 +112,15 @@ type Config struct {
 // empty config and a nil error. Both are marked TODO there. Each dropped URL
 // is recorded in UnmergedConfigURLs so a caller can tell the merge is
 // incomplete.
+// A chain that names a URL it already fetched, or that is longer than
+// maxConfigURLDepth, is not followed further: a warning names the URL and
+// the configs fetched so far are still merged. Only the too-long case records
+// the URL in UnmergedConfigURLs, a repeated one is already part of the merge.
 func (c *Config) MergeConfigURL() error {
+	return c.mergeConfigURL(map[string]bool{})
+}
+
+func (c *Config) mergeConfigURL(seen map[string]bool) error {
 	// If there is no config_url, just return (do nothing)
 	configURL := c.ConfigURL()
 	if configURL == "" {
@@ -123,6 +136,19 @@ func (c *Config) MergeConfigURL() error {
 		return fmt.Errorf("rendering config_url template: %w", err)
 	}
 
+	// A config that names its own URL, or two that name each other, would
+	// otherwise be fetched forever while the fs stage blocks the boot.
+	if seen[rendered] {
+		warnf("config_url %s was already fetched in this chain, not following it again\n", redactURL(rendered))
+		return nil
+	}
+	if len(seen) >= maxConfigURLDepth {
+		warnf("config_url chain is longer than %d, not following %s\n", maxConfigURLDepth, redactURL(rendered))
+		c.UnmergedConfigURLs = append(c.UnmergedConfigURLs, rendered)
+		return nil
+	}
+	seen[rendered] = true
+
 	// fetch the remote config
 	remoteConfig, err := fetchRemoteConfig(rendered)
 	if err != nil {
@@ -130,7 +156,7 @@ func (c *Config) MergeConfigURL() error {
 	}
 
 	// recursively fetch remote configs
-	if err := remoteConfig.MergeConfigURL(); err != nil {
+	if err := remoteConfig.mergeConfigURL(seen); err != nil {
 		return err
 	}
 
