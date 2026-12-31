@@ -57,8 +57,12 @@ var _ = Describe("kairos microvm boot mode", Label("microvm"), func() {
 			m.ISO = ""
 			m.DataSource = ""
 			m.Drives = []string{image, seed}
+			// The serial port goes to serial.log and nothing answers on it,
+			// so without the systemd.tty arguments systemd waits about 1 s
+			// for replies to its terminal queries. This is the command line
+			// that immucore/README.md recommends for the mode.
 			m.Args = append(m.Args, "-kernel", kernel, "-initrd", initramfs,
-				"-append", "console=ttyS0 root=/dev/vda ro rd.immucore.microvm")
+				"-append", "console=ttyS0 systemd.tty.term.console=vt220 systemd.tty.rows.console=24 systemd.tty.columns.console=80 root=/dev/vda ro rd.immucore.microvm")
 			return nil
 		})
 		m, err := machine.New(opts...)
