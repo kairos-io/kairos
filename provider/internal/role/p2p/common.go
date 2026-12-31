@@ -71,6 +71,20 @@ func interfaceIP(name string) string {
 	return ""
 }
 
+// appendUserArgs folds the `args:` a Kubernetes block carries into the ones
+// the role generated for it. `replace_args: true` means the block takes the
+// command line over, so the generated ones are dropped.
+//
+// Every path that builds a k3s or k0s command line goes through here, so the
+// two distributions cannot drift apart on what `args:` means.
+func appendUserArgs(generated, user []string, replace bool) []string {
+	if replace {
+		return user
+	}
+
+	return append(generated, user...)
+}
+
 // guessInterface returns the kube-vip interface if set, otherwise the first
 // non-loopback interface with a usable address. If none has one, it falls back
 // to the first non-loopback interface.
