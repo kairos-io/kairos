@@ -83,6 +83,41 @@ var _ = Describe("SessionHandler", func() {
 		Expect(sessionCookie(rec)).To(BeNil())
 	})
 
+	It("throttles repeated wrong passwords on the login route", func() {
+		// The real wiring: the server registers the failure throttle as
+		// middleware on this route, and Login is what reports a wrong password
+		// to it, since the password is in the body (kairos-io/kairos#5787).
+		limiter := auth.NewFailedAuthLimiter(0.5, 3)
+		throttled := echo.New()
+		admin := auth.NewAdminAuth("admin-pass", auth.NewSessionStore(), "https://aurora.example.com")
+		h := handlers.NewSessionHandler(admin)
+		throttled.POST("/api/v1/session", h.Login, limiter.Middleware())
+
+		fire := func(password string) int {
+			req := login(`{"password":"` + password + `"}`)
+			req.RemoteAddr = "203.0.113.5:12345"
+			rec := httptest.NewRecorder()
+			throttled.ServeHTTP(rec, req)
+			return rec.Code
+		}
+
+		codes := []int{}
+		for i := 0; i < 20; i++ {
+			codes = append(codes, fire("nope"))
+		}
+		Expect(codes[0]).To(Equal(http.StatusUnauthorized))
+		Expect(codes[len(codes)-1]).To(Equal(http.StatusTooManyRequests),
+			"guessing must stop being answered at all: %v", codes)
+
+		checked := 0
+		for _, code := range codes {
+			if code == http.StatusUnauthorized {
+				checked++
+			}
+		}
+		Expect(checked).To(BeNumerically("<=", 4), "a burst of 3 plus at most one refill: %v", codes)
+	})
+
 	It("refuses a body that is not JSON", func() {
 		Expect(do(login(`password=admin-pass`)).Code).To(Equal(http.StatusBadRequest))
 	})

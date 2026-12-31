@@ -157,6 +157,13 @@ describe("session", () => {
     expect(screen.queryByText("Invalid password")).not.toBeInTheDocument();
   });
 
+  it("tells the operator to wait when the sign-in was throttled", async () => {
+    fetchMock.mockResolvedValue(new Response(null, { status: 429 }));
+    renderLogin();
+    expect(await screen.findByText(/Too many failed sign-ins/)).toBeInTheDocument();
+    expect(screen.queryByText("Invalid password")).not.toBeInTheDocument();
+  });
+
   it("shows a generic failure for other statuses and network errors", async () => {
     fetchMock.mockResolvedValue(new Response(null, { status: 500 }));
     renderLogin();

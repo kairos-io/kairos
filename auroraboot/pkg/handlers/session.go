@@ -32,7 +32,7 @@ type LoginRequest struct {
 // Login handles POST /api/v1/session.
 //
 //	@Summary		Sign in
-//	@Description	Exchanges the admin password for an HttpOnly session cookie that lasts 12 hours. A request carrying an Origin header must come from this server's origin.
+//	@Description	Exchanges the admin password for an HttpOnly session cookie that lasts 12 hours. A request carrying an Origin header must come from this server's origin. Wrong passwords are rate-limited per client IP; a client that has spent its budget is answered 429 without its password being read.
 //	@Tags			session
 //	@Accept			json
 //	@Param			body	body	LoginRequest	true	"Admin password"
@@ -41,6 +41,7 @@ type LoginRequest struct {
 //	@Failure		401	{object}	APIError
 //	@Failure		403	{object}	APIError
 //	@Failure		413	{object}	APIError
+//	@Failure		429	{object}	APIError
 //	@Router			/api/v1/session [post]
 func (h *SessionHandler) Login(c echo.Context) error {
 	if !h.auth.OriginAllowed(c.Request()) {
@@ -62,6 +63,9 @@ func (h *SessionHandler) Login(c echo.Context) error {
 		return c.JSON(http.StatusBadRequest, APIError{Error: "invalid JSON body"})
 	}
 	if !h.auth.PasswordMatches(body.Password) {
+		// A password arrives in the body, which no middleware can read, so the
+		// handler is what reports the guess to a FailedAuthLimiter wrapping it.
+		auth.MarkAuthFailure(c)
 		return c.JSON(http.StatusUnauthorized, APIError{Error: "unauthorized"})
 	}
 	id, expires := h.auth.Sessions().Create()

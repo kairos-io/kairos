@@ -116,6 +116,8 @@ var WebCMD = cli.Command{
 		&cli.Float64Flag{Name: "register-rate-limit", Usage: "Per-client-IP registration requests/sec (0 = generous default)", EnvVars: []string{"AURORABOOT_REGISTER_RATE_LIMIT"}},
 		&cli.IntFlag{Name: "node-rate-limit-burst", Usage: "Per-node instantaneous allowance for heartbeat and command polling (0 = the larger of 20 and one second of --node-rate-limit)", EnvVars: []string{"AURORABOOT_NODE_RATE_LIMIT_BURST"}},
 		&cli.IntFlag{Name: "register-rate-limit-burst", Usage: "Per-client-IP instantaneous registration allowance (0 = the larger of 20 and one second of --register-rate-limit). Lower it to tighten a token brute-force at a low sustained rate", EnvVars: []string{"AURORABOOT_REGISTER_RATE_LIMIT_BURST"}},
+		&cli.Float64Flag{Name: "admin-auth-rate-limit", Usage: "Per-client-IP failed admin authentications/sec, for the login route and the admin Bearer header (0 = generous default). A credential that matches is never limited", EnvVars: []string{"AURORABOOT_ADMIN_AUTH_RATE_LIMIT"}},
+		&cli.IntFlag{Name: "admin-auth-rate-limit-burst", Usage: "Per-client-IP instantaneous allowance of failed admin authentications (0 = the larger of 20 and one second of --admin-auth-rate-limit). Lower it to tighten a password brute-force at a low sustained rate", EnvVars: []string{"AURORABOOT_ADMIN_AUTH_RATE_LIMIT_BURST"}},
 		&cli.StringSliceFlag{Name: "trusted-proxy", Usage: "Reverse proxy address or CIDR whose X-Forwarded-For header is trusted for the client IP, repeatable. Unset means the TCP peer address is always the client IP", EnvVars: []string{"AURORABOOT_TRUSTED_PROXY"}},
 		&cli.BoolFlag{Name: "require-tpm", Usage: "Refuse to register a node that does not pass a TPM challenge. The EK is not checked against a manufacturer certificate, so a software TPM passes too", EnvVars: []string{"AURORABOOT_REQUIRE_TPM"}},
 		&cli.DurationFlag{Name: "reset-timeout", Value: handlers.DefaultResetTimeout, Usage: "Fail pending or in-progress resets that have not returned within this duration. The clock restarts when a node re-registers mid-reset, so a long wipe is not reported failed; set a negative duration to disable", EnvVars: []string{"AURORABOOT_RESET_TIMEOUT"}},
@@ -469,14 +471,16 @@ func runWeb(c *cli.Context) error {
 
 		ExtensionCatalogs: c.StringSlice("extensions-catalog"),
 
-		DisableRateLimit:       c.Bool("disable-rate-limit"),
-		NodeRateLimitRPS:       c.Float64("node-rate-limit"),
-		NodeRateLimitBurst:     c.Int("node-rate-limit-burst"),
-		RegisterRateLimitRPS:   c.Float64("register-rate-limit"),
-		RegisterRateLimitBurst: c.Int("register-rate-limit-burst"),
-		TrustedProxies:         trustedProxies,
-		ResetTimeout:           resetTimeout,
-		RequireTPM:             c.Bool("require-tpm"),
+		DisableRateLimit:        c.Bool("disable-rate-limit"),
+		NodeRateLimitRPS:        c.Float64("node-rate-limit"),
+		NodeRateLimitBurst:      c.Int("node-rate-limit-burst"),
+		RegisterRateLimitRPS:    c.Float64("register-rate-limit"),
+		RegisterRateLimitBurst:  c.Int("register-rate-limit-burst"),
+		AdminAuthRateLimitRPS:   c.Float64("admin-auth-rate-limit"),
+		AdminAuthRateLimitBurst: c.Int("admin-auth-rate-limit-burst"),
+		TrustedProxies:          trustedProxies,
+		ResetTimeout:            resetTimeout,
+		RequireTPM:              c.Bool("require-tpm"),
 	})
 
 	fmt.Fprintf(os.Stderr, "AuroraBoot fleet server starting on %s\n", listenAddr)
