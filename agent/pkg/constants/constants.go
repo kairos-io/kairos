@@ -140,7 +140,6 @@ const (
 	// UkiUpgradeBackupDir holds the files an upgrade replaces until it has
 	// replaced them all, so that a failure part way can put them back.
 	UkiUpgradeBackupDir = ".kairos-upgrade-backup"
-	UkiMaxEntries       = 3
 
 	// Upgrade-finalize handoff constants. See the block comment on
 	// UpgradeAction.handoffFinalizeToTarget for the shape of the handoff.
