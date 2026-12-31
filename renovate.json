@@ -137,6 +137,8 @@
       ]
     },
     {
+      "description": "The major version of these tags is a timestamp, so every new snapshot is far beyond the default maxMajorIncrement of 500 and Renovate drops it without a warning. 0 turns that limit off. See #6413.",
+      "maxMajorIncrement": 0,
       "versioning": "regex:^(?<major>\\d{12})-git(?<patch>[a-f0-9]{8})-repository\\.yaml$",
       "matchPackageNames": [
         "/^quay.io/kairos/packages*/"
