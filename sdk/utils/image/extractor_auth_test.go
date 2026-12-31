@@ -111,6 +111,31 @@ var _ = Describe("OCIImageExtractor registry authentication", func() {
 		expectUnauthorized(err)
 	})
 
+	It("resolves a digest with explicit credentials on every registry it is scoped to", func() {
+		second := httptest.NewServer(requireBasicAuth(ggcrregistry.New(), testRegistryUser, testRegistryPass))
+		DeferCleanup(second.Close)
+		secondRef := seedRegistryImage(second, false)
+		third := httptest.NewServer(requireBasicAuth(ggcrregistry.New(), testRegistryUser, testRegistryPass))
+		DeferCleanup(third.Close)
+		thirdRef := seedRegistryImage(third, false)
+
+		extractor := image.OCIImageExtractor{
+			Insecure:            true,
+			Auth:                testAuth(),
+			AuthRegistry:        serverHost(server),
+			ExtraAuthRegistries: []string{serverHost(second)},
+		}
+		for _, ref := range []string{imageRef, secondRef} {
+			digest, err := extractor.ResolveDigest(ref)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(digest).To(HavePrefix("sha256:"))
+		}
+
+		// A registry that is not listed still gets no explicit credentials
+		_, err := extractor.ResolveDigest(thirdRef)
+		expectUnauthorized(err)
+	})
+
 	It("fails extraction and size when auth is absent or wrong", func() {
 		for _, extractor := range []image.OCIImageExtractor{
 			{Insecure: true},
