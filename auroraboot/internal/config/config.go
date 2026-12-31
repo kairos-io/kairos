@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"text/template"
+	"time"
 
 	"github.com/kairos-io/kairos/auroraboot/deployer"
 	"github.com/kairos-io/kairos/auroraboot/internal"
@@ -27,27 +28,35 @@ func isUrl(s string) bool {
 	return err == nil && u.Scheme != "" && u.Host != ""
 }
 
+const maxConfigDownloadSize = 10 << 20
+
+var configDownloadTimeout = 60 * time.Second
+
 func downloadFile(url string) (content string, err error) {
-	b := bytes.NewBuffer([]byte{})
-	// Get the data
-	resp, err := http.Get(url)
+	client := &http.Client{Timeout: configDownloadTimeout}
+	resp, err := client.Get(url)
 	if err != nil {
-		return b.String(), err
+		return "", err
 	}
 	defer resp.Body.Close()
 
-	// Check server response
 	if resp.StatusCode != http.StatusOK {
-		return b.String(), fmt.Errorf("bad status: %s", resp.Status)
+		return "", fmt.Errorf("bad status: %s", resp.Status)
 	}
 
-	// Writer the body to file
-	_, err = io.Copy(b, resp.Body)
+	if resp.ContentLength > maxConfigDownloadSize {
+		return "", fmt.Errorf("%s is %d bytes, over the %d byte limit", url, resp.ContentLength, maxConfigDownloadSize)
+	}
+
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxConfigDownloadSize+1))
 	if err != nil {
-		return b.String(), err
+		return "", err
+	}
+	if len(b) > maxConfigDownloadSize {
+		return "", fmt.Errorf("%s is over the %d byte limit", url, maxConfigDownloadSize)
 	}
 
-	return b.String(), nil
+	return string(b), nil
 }
 
 func render(data string, foo any) (string, error) {
