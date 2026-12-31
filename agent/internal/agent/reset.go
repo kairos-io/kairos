@@ -188,7 +188,10 @@ func sharedReset(reboot, unattended, resetOem, strictValidations bool, dir ...st
 		}
 	})
 
-	bus.Manager.Publish(sdk.EventBeforeReset, sdk.EventPayload{}) //nolint:errcheck
+	// Nothing has been touched yet, so a provider that fails here stops the reset.
+	if _, err := bus.Manager.Publish(sdk.EventBeforeReset, sdk.EventPayload{}); err != nil {
+		return c, fmt.Errorf("before-reset provider failed, not resetting: %w", err)
+	}
 
 	// Prepare a config from the cli flags
 	r := ExtraConfigReset{}

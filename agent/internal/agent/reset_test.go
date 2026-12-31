@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/kairos-io/kairos/v4/agent/internal/bus"
 	sdkPartitions "github.com/kairos-io/kairos/v4/sdk/types/partitions"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -68,5 +69,37 @@ var _ = Describe("reset on a node without a recovery partition", func() {
 		if err != nil {
 			Expect(err.Error()).ToNot(ContainSubstring("no recovery partition"))
 		}
+	})
+})
+
+var _ = Describe("sharedReset with a before-reset provider", func() {
+	// withProvider puts a single provider, answering every event with response,
+	// on the bus the reset uses.
+	withProvider := func(response string) {
+		dir := GinkgoT().TempDir()
+		script := "#!/bin/bash\ncat > /dev/null\necho '" + response + "'\n"
+		Expect(os.WriteFile(filepath.Join(dir, "agent-provider-reset"), []byte(script), 0755)).To(Succeed())
+
+		orig := bus.Manager
+		DeferCleanup(func() { bus.Manager = orig })
+		bus.Manager = bus.NewBus()
+		bus.Manager.Initialize(dir)
+	}
+
+	It("stops the reset when the provider fails", func() {
+		withProvider(`{"error": "backup failed"}`)
+
+		_, err := sharedReset(false, true, false, false, GinkgoT().TempDir())
+
+		Expect(err).To(MatchError(ContainSubstring("backup failed")))
+	})
+
+	It("goes on with the options of a provider that succeeds", func() {
+		withProvider(`{"data": "{\"strict\": \"true\"}"}`)
+
+		c, err := sharedReset(false, true, false, false, GinkgoT().TempDir())
+
+		Expect(err).ToNot(HaveOccurred())
+		Expect(c.Strict).To(BeTrue())
 	})
 })

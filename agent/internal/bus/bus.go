@@ -34,11 +34,12 @@ type Bus struct {
 	// providers from, so that a later Initialize can tell whether it is asking
 	// for something different.
 	loadedPaths []string
-
-	// collecting holds, for each event being published through
-	// PublishCollectingErrors, the errors its providers answered with so far.
-	collecting   map[pluggable.EventType][]error
-	collectingMu sync.Mutex
+	// mu guards providerErrs. Providers run concurrently, so the response
+	// handler that appends to it runs on several goroutines at once.
+	mu sync.Mutex
+	// providerErrs holds the errors providers reported during the most recent
+	// Publish. Publish returns them so the caller can decide what to do.
+	providerErrs []error
 }
 
 // LoadProviders autoloads the agent providers from the given paths. When no
@@ -60,6 +61,30 @@ func (b *Bus) LoadedPaths() []string {
 
 func (b *Bus) HasRegisteredPlugins() bool {
 	return len(b.Plugins) > 0
+}
+
+// Publish sends the event to every registered provider and returns the
+// publishing error, if any, joined with the errors the providers themselves
+// reported.
+//
+// A provider that fails must not end the process: that would skip every other
+// provider and every deferred cleanup the caller has in flight, in the middle
+// of an install, an upgrade or a reset.
+//
+// The underlying Publish runs every provider in its own goroutine and only
+// returns once all of them have answered, so the errors are complete by the
+// time it does, but they are collected under b.mu rather than in order.
+func (b *Bus) Publish(event pluggable.EventType, obj interface{}) (*pluggable.Manager, error) {
+	b.mu.Lock()
+	b.providerErrs = nil
+	b.mu.Unlock()
+
+	m, err := b.Manager.Publish(event, obj)
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return m, errors.Join(append([]error{err}, b.providerErrs...)...)
 }
 
 // Initialize loads the providers found in paths, or in the default provider
@@ -96,12 +121,11 @@ func (b *Bus) Initialize(paths ...string) {
 				)
 			}
 			if r.Errored() {
-				err := fmt.Sprintf("Provider %s at %s had an error: %s", p.Name, p.Executable, r.Error)
-				if b.collectError(e, errors.New(err)) {
-					return
-				}
+				err := fmt.Errorf("provider %s at %s had an error: %s", p.Name, p.Executable, r.Error)
 				fmt.Println(err)
-				os.Exit(1)
+				b.mu.Lock()
+				b.providerErrs = append(b.providerErrs, err)
+				b.mu.Unlock()
 			}
 
 			if r.State != "" {
@@ -110,40 +134,4 @@ func (b *Bus) Initialize(paths ...string) {
 		})
 	}
 	b.registered = true
-}
-
-// PublishCollectingErrors publishes event like Publish does, except that a
-// provider answering with an error does not end the process. The errors of
-// every provider that failed are returned together once all of them have
-// answered. Any other publish of any event keeps ending the process on a
-// provider error.
-func (b *Bus) PublishCollectingErrors(event pluggable.EventType, obj any) error {
-	b.collectingMu.Lock()
-	if b.collecting == nil {
-		b.collecting = map[pluggable.EventType][]error{}
-	}
-	b.collecting[event] = []error{}
-	b.collectingMu.Unlock()
-
-	_, err := b.Publish(event, obj)
-
-	b.collectingMu.Lock()
-	errs := b.collecting[event]
-	delete(b.collecting, event)
-	b.collectingMu.Unlock()
-
-	return errors.Join(append([]error{err}, errs...)...)
-}
-
-// collectError records err for event when the event is being published
-// through PublishCollectingErrors, and reports whether it did.
-func (b *Bus) collectError(event pluggable.EventType, err error) bool {
-	b.collectingMu.Lock()
-	defer b.collectingMu.Unlock()
-	errs, ok := b.collecting[event]
-	if !ok {
-		return false
-	}
-	b.collecting[event] = append(errs, err)
-	return true
 }

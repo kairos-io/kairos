@@ -2,33 +2,41 @@ package bus_test
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sync"
 
 	"github.com/kairos-io/kairos/v4/agent/internal/bus"
-	events "github.com/kairos-io/kairos/v4/sdk/bus"
+	sdkbus "github.com/kairos-io/kairos/v4/sdk/bus"
 	"github.com/mudler/go-pluggable"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
 
+// writeProvider drops an executable provider in dir that answers every event
+// with the given JSON response body.
+func writeProvider(dir, name, response string) string {
+	path := filepath.Join(dir, name)
+	script := "#!/bin/bash\ncat > /dev/null\necho '" + response + "'\n"
+	Expect(os.WriteFile(path, []byte(script), 0777)).To(Succeed())
+
+	return path
+}
+
 var _ = Describe("Bus", func() {
+	var providerDir string
+
+	BeforeEach(func() {
+		var err error
+		providerDir, err = os.MkdirTemp("", "providers")
+		Expect(err).ToNot(HaveOccurred())
+
+		DeferCleanup(func() { _ = os.RemoveAll(providerDir) })
+	})
+
 	Context("LoadProviders", func() {
-		var providerDir string
-
 		BeforeEach(func() {
-			var err error
-			providerDir, err = os.MkdirTemp("", "providers")
-			Expect(err).ToNot(HaveOccurred())
-
-			err = os.WriteFile(filepath.Join(providerDir, "agent-provider-foo"), []byte("#!/bin/bash\n"), 0777)
-			Expect(err).ToNot(HaveOccurred())
-		})
-
-		AfterEach(func() {
-			_ = os.RemoveAll(providerDir)
+			writeProvider(providerDir, "agent-provider-foo", "{}")
 		})
 
 		It("loads providers from the given override paths", func() {
@@ -117,53 +125,73 @@ var _ = Describe("Bus", func() {
 		})
 	})
 
-	Context("provider errors", func() {
-		var providerDir string
+	Context("Publish, when a provider fails", func() {
+		It("returns the error instead of ending the process", func() {
+			writeProvider(providerDir, "agent-provider-broken", `{"error":"the provider is unhappy"}`)
 
-		BeforeEach(func() {
-			providerDir = GinkgoT().TempDir()
-			Expect(os.WriteFile(filepath.Join(providerDir, "agent-provider-failing"),
-				[]byte("#!/bin/sh\ncat >/dev/null\necho '{\"error\": \"no token supplied\"}'\n"), 0o755)).To(Succeed())
-			Expect(os.WriteFile(filepath.Join(providerDir, "agent-provider-answering"),
-				[]byte("#!/bin/sh\ncat >/dev/null\necho '{\"data\": \"answered\"}'\n"), 0o755)).To(Succeed())
-		})
-
-		It("returns the error of a failing provider from PublishCollectingErrors and lets the others answer", func() {
 			b := bus.NewBus()
 			b.Initialize(providerDir)
 
-			var (
-				mu      sync.Mutex
-				answers []string
-			)
-			b.Response(events.EventInstall, func(_ *pluggable.Plugin, r *pluggable.EventResponse) {
+			_, err := b.Publish(sdkbus.EventBootstrap, struct{}{})
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("the provider is unhappy"))
+			Expect(err.Error()).To(ContainSubstring("broken"))
+		})
+
+		It("still asks the other providers", func() {
+			writeProvider(providerDir, "agent-provider-a-broken", `{"error":"down"}`)
+			writeProvider(providerDir, "agent-provider-b-good", `{"state":"reached"}`)
+
+			b := bus.NewBus()
+			b.Initialize(providerDir)
+
+			// Providers answer on their own goroutines, in no fixed order, so
+			// the listener has to guard what it records.
+			var mu sync.Mutex
+			var answered []string
+			b.Response(sdkbus.EventBootstrap, func(p *pluggable.Plugin, _ *pluggable.EventResponse) {
 				mu.Lock()
 				defer mu.Unlock()
-				if !r.Errored() {
-					answers = append(answers, r.Data)
-				}
+				answered = append(answered, p.Name)
 			})
 
-			err := b.PublishCollectingErrors(events.EventInstall, events.InstallPayload{})
-			Expect(err).To(MatchError(ContainSubstring("no token supplied")))
-			Expect(err).To(MatchError(ContainSubstring("agent-provider-failing")))
-			Expect(answers).To(ConsistOf("answered"))
+			_, err := b.Publish(sdkbus.EventBootstrap, struct{}{})
+			Expect(err).To(HaveOccurred())
+
+			mu.Lock()
+			defer mu.Unlock()
+			Expect(answered).To(ConsistOf("a-broken", "b-good"))
 		})
 
-		It("returns no error from PublishCollectingErrors when every provider answers", func() {
-			Expect(os.Remove(filepath.Join(providerDir, "agent-provider-failing"))).To(Succeed())
+		It("reports every provider that failed, not just the first", func() {
+			// Two failures in one Publish. Their responses are handled
+			// concurrently, so this is the spec that catches an unguarded
+			// append to the error slice.
+			writeProvider(providerDir, "agent-provider-a-broken", `{"error":"down"}`)
+			writeProvider(providerDir, "agent-provider-b-broken", `{"error":"also down"}`)
+
 			b := bus.NewBus()
 			b.Initialize(providerDir)
 
-			Expect(b.PublishCollectingErrors(events.EventInstall, events.InstallPayload{})).To(Succeed())
+			_, err := b.Publish(sdkbus.EventBootstrap, struct{}{})
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("down"))
+			Expect(err.Error()).To(ContainSubstring("also down"))
 		})
 
-		It("still ends the process on a provider error for a plain Publish", func() {
-			cmd := exec.Command(os.Args[0], "-test.run=^TestBus$")
-			cmd.Env = append(os.Environ(), "BUS_TEST_PUBLISH_CHILD="+providerDir)
-			out, err := cmd.CombinedOutput()
-			Expect(err).To(HaveOccurred(), string(out))
-			Expect(string(out)).To(ContainSubstring("no token supplied"))
+		It("reports nothing once a later Publish succeeds", func() {
+			writeProvider(providerDir, "agent-provider-broken", `{"error":"transient"}`)
+
+			b := bus.NewBus()
+			b.Initialize(providerDir)
+
+			_, err := b.Publish(sdkbus.EventBootstrap, struct{}{})
+			Expect(err).To(HaveOccurred())
+
+			writeProvider(providerDir, "agent-provider-broken", `{"state":"recovered"}`)
+
+			_, err = b.Publish(sdkbus.EventBootstrap, struct{}{})
+			Expect(err).ToNot(HaveOccurred())
 		})
 	})
 })

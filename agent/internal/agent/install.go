@@ -172,7 +172,7 @@ func publishInstall(payload events.InstallPayload) ([]string, error) {
 		}
 	})
 
-	err := bus.Manager.PublishCollectingErrors(events.EventInstall, payload)
+	_, err := bus.Manager.Publish(events.EventInstall, payload)
 
 	mu.Lock()
 	defer mu.Unlock()
