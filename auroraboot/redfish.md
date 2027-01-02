@@ -21,24 +21,33 @@ downloads the image from it and mounts it as a virtual CD/DVD. There is no byte-
 
 The full deployment flow, as executed by `pkg/redfish.Deployer`:
 
-1. Authenticate: POST a JSON credential body to create a Redfish session; keep the
-   `X-Auth-Token` for all subsequent requests.
-2. Discover: list the `Systems` collection and take the first `ComputerSystem`. No
-   resource IDs are hardcoded.
+1. Authenticate, as `--auth-mode` says. With `session`, POST a JSON credential body to
+   create a Redfish session and keep the `X-Auth-Token` for all subsequent requests.
+   With `basic`, send HTTP Basic credentials on every request; no session is created.
+   With `auto` (the default), read the unauthenticated ServiceRoot first: use a session
+   when it advertises a `SessionService`, and fall back to Basic auth when it does not.
+2. Discover: list the `Systems` collection and pick the `ComputerSystem` to act on. With
+   `--system-id`, it is the member whose Redfish `Id` matches exactly. Without it, it is
+   the only member when there is one; when there are several, the deploy stops with an
+   error that lists their Ids, so that it never resets an arbitrary machine. No resource
+   IDs are hardcoded.
 3. Find virtual media: search `VirtualMedia` on the `ComputerSystem` first, then on each
    `Manager`, for a CD/DVD-capable slot. (HPE iLO exposes it under the Manager; the
    generic path finds it either way.)
 4. Insert media (`VirtualMedia.InsertMedia`): pass the ISO URL and set
    `TransferProtocolType` to HTTP or HTTPS. The BMC begins fetching.
-5. Set one-time boot: PATCH `ComputerSystem.Boot` with `BootSourceOverrideEnabled: Once`,
-   `BootSourceOverrideTarget: Cd`, and `BootSourceOverrideMode: UEFI`.
+5. Set one-time boot: PATCH `ComputerSystem.Boot` with `BootSourceOverrideEnabled: Once`
+   and `BootSourceOverrideTarget: Cd`. `BootSourceOverrideMode` is sent only when
+   `--boot-mode` is set (`UEFI` or `Legacy`); without it the system keeps its current
+   firmware mode.
 6. Reset: POST `ComputerSystem.Actions.#ComputerSystem.Reset` with an appropriate
    `ResetType` (`On` when the system is off; `ForceRestart` otherwise), selected from the
    system's advertised allowable values.
 7. Poll: if the BMC returned a `202` with a `Task` location, GET that task every three
    seconds until it reaches a terminal state (`Completed`, `Exception`, `Killed`, or
    `Cancelled`).
-8. Clean up: DELETE the Redfish session. This happens on both success and error paths.
+8. Clean up: DELETE the Redfish session, when one was created. This happens on both
+   success and error paths. Basic auth creates no session, so there is nothing to delete.
 
 AuroraBoot does not stay in the loop after step 6/7. Once the boot override and reset are
 confirmed, the node boots the ISO and runs the Kairos installer autonomously.
@@ -130,7 +139,11 @@ Precedence when multiple are set: `--password` > `--password-file` > env var > `
 | `--serve-tls` | false | Use HTTPS for the local ISO server. Requires `--serve-tls-cert`, `--serve-tls-key`, and an `https://` `--redfish-serve-url`. Not valid with `--image-url`, which bypasses the local server. |
 | `--serve-tls-cert` | | TLS certificate file for the local ISO server. Only valid with `--serve-tls`. |
 | `--serve-tls-key` | | TLS key file for the local ISO server. Only valid with `--serve-tls`. |
-| `--vendor` | `generic` | Hardware profile: `generic`, `dmtf`, `ilo`, `supermicro`. |
+| `--system-id` | | Redfish `ComputerSystem` Id to target. Required when the BMC exposes more than one system. |
+| `--vendor` | `generic` | Quirk profile: a built-in one (`generic`, `dmtf`, `ilo`, `supermicro`) or the name of a profile loaded from `--quirks-dir`. An unknown name falls back to `generic`. |
+| `--quirks-dir` | | Also `AURORABOOT_REDFISH_QUIRKS_DIR`. Directory of operator quirk profiles (`*.yaml`, `*.yml`) loaded at start and selected by name with `--vendor`. A profile with the name of a built-in one replaces it. A malformed profile is skipped. See [docs/CONTRIBUTING-vendor-profiles.md](docs/CONTRIBUTING-vendor-profiles.md). |
+| `--boot-mode` | | Force the one-time boot firmware mode: `uefi` or `legacy`. Leave it unset to keep the current mode and send no mode change, which suits most BMCs: forcing a mode makes some BMCs and emulators reconfigure the firmware and fail. |
+| `--auth-mode` | `auto` | `session` (a session that is deleted at the end; needs a `SessionService`), `basic` (HTTP Basic credentials on every request, no session), or `auto` (use a session when the ServiceRoot advertises a `SessionService`, Basic auth otherwise). |
 | `--verify-ssl` | true | Verify TLS certificates when connecting to the BMC endpoint. |
 | `--min-memory` | 4 | Minimum required system memory in GiB. Deploy aborts if below this. |
 | `--min-cpus` | 2 | Minimum required CPU count. Deploy aborts if below this. |
